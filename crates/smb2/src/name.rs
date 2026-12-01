@@ -65,6 +65,23 @@
 //!
 //! Every other name round-trips exactly, in both directions.
 //!
+//! # Names that aren't valid UTF-16
+//!
+//! NTFS stores a name as raw UTF-16 units, so a Windows share can hold one
+//! with an unpaired surrogate, which no Rust `String` can spell. Such a name
+//! comes back in a lossless escape ([`from_utf16`]): each unpaired unit
+//! becomes a NUL followed by U+10E800 + (unit − 0xD800). Every path this
+//! crate sends is encoded with [`to_utf16`], which turns the escape back into
+//! the unit, so a listed name opens, renames, and deletes like any other, and
+//! names that are valid text are untouched. A NUL can't be part of a real
+//! file name, which is what keeps the escape from ever meaning a different
+//! file. [`has_unpaired_surrogate`] says whether a name carries one, and
+//! [`to_utf16`] gives its units.
+//!
+//! The escape sits below the private-use table and is independent of it:
+//! the table never maps NUL, a surrogate, or plane 16, so the two compose in
+//! either order and the symmetry above holds for these names too.
+//!
 //! # Separators
 //!
 //! In this crate a `/` is the only path separator a caller can write, and a
@@ -253,6 +270,122 @@ pub fn decode_path(path: &str) -> String {
         out.push_str(&decode_name(component));
     }
     out
+}
+
+/// The first unit escape: unpaired surrogate `u` is spelled
+/// `UNIT_ESCAPE_BASE + (u - 0xD800)`, one plane-16 private-use code point per
+/// unit, U+10E800–U+10EFFF.
+const UNIT_ESCAPE_BASE: u32 = 0x10_E800;
+
+/// The unit-escape range, one code point for each of U+D800–U+DFFF.
+const UNIT_ESCAPES: std::ops::RangeInclusive<u32> = 0x10_E800..=0x10_EFFF;
+
+/// The surrogate a unit-escape code point stands for, if it is one.
+fn escaped_unit(c: char) -> Option<u16> {
+    let v = c as u32;
+    UNIT_ESCAPES
+        .contains(&v)
+        .then(|| (v - UNIT_ESCAPE_BASE + 0xD800) as u16)
+}
+
+/// Push the escape for one UTF-16 unit: the NUL marker and its code point.
+fn push_unit_escape(out: &mut String, unit: u16) {
+    out.push('\0');
+    out.push(
+        char::from_u32(UNIT_ESCAPE_BASE + u32::from(unit) - 0xD800)
+            .expect("plane 16 private use is a scalar value"),
+    );
+}
+
+/// Decode UTF-16 units into a `String`, losslessly, even when they aren't
+/// valid UTF-16.
+///
+/// Valid text comes back as itself. An unpaired surrogate (which NTFS will
+/// store, and which no `String` can hold) comes back as a NUL followed by
+/// U+10E800 + (unit − 0xD800), so a listing can hand the name out and the
+/// next call can send exactly those units back: [`to_utf16`] undoes this, and
+/// every `Tree` method that takes a path runs its argument through it on the
+/// way out. Nothing else changes, so a name without an unpaired surrogate
+/// decodes as it always did.
+///
+/// Why NUL as the marker: no file name can contain one, so the two-character
+/// escape can't collide with a name a server really holds. The code point
+/// after it is the unit escape Cmdr uses for the same names, without the
+/// marker. One more case keeps the decode one-to-one: a real U+10E800–U+10EFFF
+/// right after a real NUL (which only a misbehaving server can send) is
+/// escaped through its own two units, so [`to_utf16`] can't read it as an
+/// escape.
+///
+/// This is the inbound half of the codec, applied before [`decode_name`] and
+/// independent of it: the private-use table never touches NUL, surrogates, or
+/// plane 16.
+///
+/// ```
+/// # use smb2::name::{from_utf16, to_utf16};
+/// assert_eq!(from_utf16(&[0x61, 0x62]), "ab");
+/// let lone = from_utf16(&[0x61, 0xD83D, 0x62]);
+/// assert_eq!(lone, "a\u{0}\u{10E83D}b");
+/// assert_eq!(to_utf16(&lone), [0x61, 0xD83D, 0x62]);
+/// ```
+pub fn from_utf16(units: &[u16]) -> String {
+    let mut out = String::with_capacity(units.len());
+    for decoded in char::decode_utf16(units.iter().copied()) {
+        match decoded {
+            Ok(c) if escaped_unit(c).is_some() && out.ends_with('\0') => {
+                let mut pair = [0u16; 2];
+                for &unit in c.encode_utf16(&mut pair).iter() {
+                    push_unit_escape(&mut out, unit);
+                }
+            }
+            Ok(c) => out.push(c),
+            Err(e) => push_unit_escape(&mut out, e.unpaired_surrogate()),
+        }
+    }
+    out
+}
+
+/// Encode a `String` as UTF-16 units, turning each escape [`from_utf16`]
+/// writes back into the unit it stands for.
+///
+/// A NUL followed by U+10E800–U+10EFFF becomes the one unit
+/// 0xD800 + (code point − U+10E800); everything else encodes as ordinary
+/// UTF-16. A string with no NUL in it encodes exactly as
+/// [`str::encode_utf16`] would, so every name that worked before goes out
+/// unchanged, and that includes a real U+10E800 that isn't behind a NUL.
+///
+/// Escapes are per unit, so a caller can spell any unit sequence, valid or
+/// not. Two escapes that happen to form a valid surrogate pair encode as that
+/// pair, which is the character [`from_utf16`] would have returned for it.
+pub fn to_utf16(s: &str) -> Vec<u16> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        let escaped = if c == '\0' {
+            chars.peek().copied().and_then(escaped_unit)
+        } else {
+            None
+        };
+        if let Some(unit) = escaped {
+            chars.next();
+            out.push(unit);
+            continue;
+        }
+        let mut buf = [0u16; 2];
+        out.extend_from_slice(c.encode_utf16(&mut buf));
+    }
+    out
+}
+
+/// Whether `name` carries an unpaired UTF-16 surrogate in [`from_utf16`]'s
+/// escape, so it has no faithful text form: [`to_utf16`] gives its units.
+///
+/// ```
+/// # use smb2::name::{from_utf16, has_unpaired_surrogate};
+/// assert!(!has_unpaired_surrogate("plain.txt"));
+/// assert!(has_unpaired_surrogate(&from_utf16(&[0xDC00])));
+/// ```
+pub fn has_unpaired_surrogate(name: &str) -> bool {
+    name.contains('\0') && String::from_utf16(&to_utf16(name)).is_err()
 }
 
 #[cfg(test)]
@@ -523,6 +656,75 @@ mod tests {
 }
 
 #[cfg(test)]
+mod unpaired_surrogate_tests {
+    use super::*;
+
+    #[test]
+    fn valid_text_decodes_and_encodes_as_plain_utf16() {
+        for name in ["", "plain.txt", "日本語", "\u{1F600}", "a\u{10E800}b"] {
+            let units: Vec<u16> = name.encode_utf16().collect();
+            assert_eq!(from_utf16(&units), name);
+            assert_eq!(to_utf16(name), units);
+            assert!(!has_unpaired_surrogate(name));
+        }
+    }
+
+    #[test]
+    fn each_unpaired_surrogate_becomes_a_nul_and_its_unit_escape() {
+        assert_eq!(from_utf16(&[0xD800]), "\u{0}\u{10E800}");
+        assert_eq!(from_utf16(&[0xDFFF]), "\u{0}\u{10EFFF}");
+        // A low before a high is two lone units, not a pair.
+        assert_eq!(
+            from_utf16(&[0xDC00, 0xD800]),
+            "\u{0}\u{10EC00}\u{0}\u{10E800}"
+        );
+        // A high at the very end, after a complete pair.
+        assert_eq!(
+            from_utf16(&[0xD83D, 0xDE00, 0xD83D]),
+            "\u{1F600}\u{0}\u{10E83D}"
+        );
+        assert!(has_unpaired_surrogate(&from_utf16(&[0x61, 0xDC00])));
+    }
+
+    #[test]
+    fn a_real_escape_range_character_keeps_its_meaning() {
+        // Not behind a NUL: travels as itself, both ways, as it always did.
+        let units: Vec<u16> = "\u{10E800}".encode_utf16().collect();
+        assert_eq!(to_utf16("\u{10E800}"), units);
+        assert_eq!(from_utf16(&units), "\u{10E800}");
+        // Behind a real NUL (only a misbehaving server sends one), it is
+        // spelled through its two units so the encode can't read an escape.
+        let mut wire = vec![0x0000];
+        wire.extend_from_slice(&units);
+        let decoded = from_utf16(&wire);
+        assert_eq!(to_utf16(&decoded), wire);
+        assert!(!has_unpaired_surrogate(&decoded));
+    }
+
+    #[test]
+    fn a_nul_not_followed_by_an_escape_is_a_plain_nul() {
+        assert_eq!(to_utf16("a\u{0}b"), [0x61, 0x0, 0x62]);
+        assert_eq!(to_utf16("\u{0}"), [0x0]);
+        assert_eq!(from_utf16(&[0x0, 0xDC00]), "\u{0}\u{0}\u{10EC00}");
+        assert_eq!(to_utf16(&from_utf16(&[0x0, 0xDC00])), [0x0, 0xDC00]);
+    }
+
+    #[test]
+    fn the_private_use_table_leaves_the_escape_alone() {
+        let name = from_utf16(&[0x61, 0xD800, 0x3F, 0x20]);
+        assert_eq!(name, "a\u{0}\u{10E800}? ");
+        let wire = encode_name(&name);
+        assert_eq!(wire, "a\u{0}\u{10E800}\u{F025}\u{F028}");
+        assert_eq!(to_utf16(&wire), [0x61, 0xD800, 0xF025, 0xF028]);
+        assert_eq!(decode_name(&from_utf16(&to_utf16(&wire))), name);
+        assert_eq!(
+            decode_path(&encode_path(&format!("d/{name}"))),
+            format!("d/{name}")
+        );
+    }
+}
+
+#[cfg(test)]
 mod round_trip_props {
     use super::*;
     use proptest::prelude::*;
@@ -570,6 +772,38 @@ mod round_trip_props {
             prop_assert!(!has_illegal);
             prop_assert!(!has_control);
             prop_assert!(!ends_illegally);
+        }
+
+        /// Any unit sequence a server can send comes back unchanged, and its
+        /// string form is the only one that does.
+        #[test]
+        fn any_units_survive_a_decode_and_encode(
+            units in proptest::collection::vec(
+                prop_oneof![
+                    any::<u16>(),
+                    0xD800u16..=0xDFFF,
+                    Just(0u16),
+                    Just(0xDBFAu16),
+                ],
+                0..24,
+            ),
+        ) {
+            let decoded = from_utf16(&units);
+            prop_assert_eq!(to_utf16(&decoded), units.clone());
+            prop_assert_eq!(from_utf16(&to_utf16(&decoded)), decoded.clone());
+            prop_assert_eq!(
+                has_unpaired_surrogate(&decoded),
+                String::from_utf16(&units).is_err()
+            );
+        }
+
+        /// A string without a NUL encodes exactly as `encode_utf16`, so no
+        /// name that worked before reaches the wire any differently.
+        #[test]
+        fn a_string_without_a_nul_encodes_unchanged(name in any::<String>()) {
+            prop_assume!(!name.contains('\0'));
+            let plain: Vec<u16> = name.encode_utf16().collect();
+            prop_assert_eq!(to_utf16(&name), plain);
         }
 
         #[test]

@@ -533,7 +533,9 @@ fn parse_notify_information(data: &[u8]) -> Result<Vec<FileNotifyEvent>> {
     Ok(events)
 }
 
-/// Decode a UTF-16LE byte slice into a Rust String.
+/// Decode a UTF-16LE byte slice into a Rust String, losslessly: an unpaired
+/// surrogate comes back in [`crate::name::from_utf16`]'s escape, so one odd
+/// name can't cost the whole batch.
 pub(super) fn decode_utf16le(bytes: &[u8]) -> Result<String> {
     if !bytes.len().is_multiple_of(2) {
         return Err(Error::invalid_data("UTF-16LE filename has odd byte count"));
@@ -546,8 +548,7 @@ pub(super) fn decode_utf16le(bytes: &[u8]) -> Result<String> {
         .map(|&pair| u16::from_le_bytes(pair))
         .collect();
 
-    String::from_utf16(&u16s)
-        .map_err(|e| Error::invalid_data(format!("invalid UTF-16LE filename: {e}")))
+    Ok(crate::name::from_utf16(&u16s))
 }
 
 #[cfg(test)]
@@ -653,6 +654,41 @@ mod tests {
     fn decode_utf16le_odd_bytes_is_error() {
         let result = decode_utf16le(&[0x41, 0x00, 0x42]);
         assert!(result.is_err());
+    }
+
+    /// #47: one name holding an unpaired UTF-16 surrogate (NTFS stores raw
+    /// units, and some tools write such names) used to make the whole batch
+    /// unparseable, so every event in it was lost. It now arrives in the
+    /// crate's lossless spelling (`crate::name::from_utf16`) beside the rest.
+    #[test]
+    fn a_batch_with_an_unpaired_surrogate_name_keeps_every_event() {
+        let entry = |units: &[u16], action: u32, is_last: bool| -> Vec<u8> {
+            let name: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+            let aligned = (12 + name.len() + 3) & !3;
+            let mut out = Vec::new();
+            out.extend_from_slice(&(if is_last { 0 } else { aligned as u32 }).to_le_bytes());
+            out.extend_from_slice(&action.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            out.extend_from_slice(&name);
+            out.resize(aligned, 0);
+            out
+        };
+        let plain: Vec<u16> = "added.txt".encode_utf16().collect();
+        // `dir\a<lone high surrogate>b`: a recursive watch reports a path.
+        let lone = [0x64, 0x69, 0x72, 0x5C, 0x61, 0xD83D, 0x62];
+
+        let mut data = entry(&plain, 1, false);
+        data.extend_from_slice(&entry(&lone, 3, true));
+
+        let events = parse_notify_information(&data).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].filename, "added.txt");
+        assert_eq!(events[1].action, FileNotifyAction::Modified);
+        assert_eq!(events[1].filename, "dir/a\u{0}\u{10E83D}b");
+        assert_eq!(
+            crate::name::to_utf16(events[1].filename.rsplit('/').next().unwrap()),
+            [0x61, 0xD83D, 0x62]
+        );
     }
 
     #[test]

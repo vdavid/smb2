@@ -452,8 +452,7 @@ fn read_null_terminated_utf16(cursor: &mut ReadCursor<'_>) -> Result<String> {
         }
         code_units.push(cu);
     }
-    String::from_utf16(&code_units)
-        .map_err(|_| Error::invalid_data("invalid UTF-16LE in DFS request file name"))
+    Ok(crate::name::from_utf16(&code_units))
 }
 
 /// Read a null-terminated UTF-16LE string from a raw byte buffer at a given absolute offset.
@@ -479,8 +478,7 @@ fn read_null_terminated_utf16_span(buf: &[u8], offset: usize) -> Result<(String,
         }
         code_units.push(cu);
     }
-    let s = String::from_utf16(&code_units)
-        .map_err(|_| Error::invalid_data("invalid UTF-16LE in DFS referral string"))?;
+    let s = crate::name::from_utf16(&code_units);
     Ok((s, pos))
 }
 

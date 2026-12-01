@@ -123,7 +123,7 @@ pub fn pack_entries(
     let mut w = WriteCursor::new();
     for (i, entry) in entries.iter().enumerate() {
         let start = w.position();
-        let name_len = entry.file_name.encode_utf16().count() * 2;
+        let name_len = crate::name::to_utf16(&entry.file_name).len() * 2;
         w.write_u32_le(0); // NextEntryOffset, set once the entry's length is known.
         w.write_u32_le(entry.file_index);
         entry.creation_time.pack(&mut w);

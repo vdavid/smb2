@@ -89,7 +89,10 @@ impl<'a> ReadCursor<'a> {
 
     /// Read `byte_len` bytes of UTF-16LE data and decode to a [`String`].
     ///
-    /// `byte_len` must be even (each code unit is 2 bytes).
+    /// `byte_len` must be even (each code unit is 2 bytes). Never fails on
+    /// the units themselves: an unpaired surrogate decodes to
+    /// [`crate::name::from_utf16`]'s lossless escape, which
+    /// [`WriteCursor::write_utf16_le`] turns back into the same unit.
     pub fn read_utf16_le(&mut self, byte_len: usize) -> Result<String> {
         if !byte_len.is_multiple_of(2) {
             return Err(Error::invalid_data(format!(
@@ -104,8 +107,7 @@ impl<'a> ReadCursor<'a> {
             .iter()
             .map(|&pair| u16::from_le_bytes(pair))
             .collect();
-        String::from_utf16(&code_units)
-            .map_err(|_| Error::invalid_data("invalid UTF-16LE encoding"))
+        Ok(crate::name::from_utf16(&code_units))
     }
 
     /// Skip `n` bytes without reading them.
@@ -221,9 +223,12 @@ impl WriteCursor {
         self.buf.extend_from_slice(data);
     }
 
-    /// Encode a string as UTF-16LE and write the bytes.
+    /// Encode a string as UTF-16LE and write the bytes, turning
+    /// [`crate::name::from_utf16`]'s escape back into the unit it stands for
+    /// (see [`crate::name::to_utf16`]). A string without one writes exactly
+    /// its `encode_utf16` units.
     pub fn write_utf16_le(&mut self, s: &str) {
-        for code_unit in s.encode_utf16() {
+        for code_unit in crate::name::to_utf16(s) {
             self.buf.extend_from_slice(&code_unit.to_le_bytes());
         }
     }
@@ -399,6 +404,20 @@ mod tests {
         let data = [0x68, 0x00, 0x65];
         let mut cursor = ReadCursor::new(&data);
         assert!(cursor.read_utf16_le(3).is_err());
+    }
+
+    #[test]
+    fn utf16_with_an_unpaired_surrogate_reads_and_writes_back_the_same_units() {
+        // `a`, a lone high surrogate, `b`: no `&str` spells it, so it reads
+        // into `crate::name`'s lossless form and writes back unit for unit.
+        let data = [0x61, 0x00, 0x3D, 0xD8, 0x62, 0x00];
+        let mut cursor = ReadCursor::new(&data);
+        let s = cursor.read_utf16_le(data.len()).unwrap();
+        assert_eq!(s, "a\u{0}\u{10E83D}b");
+
+        let mut w = WriteCursor::new();
+        w.write_utf16_le(&s);
+        assert_eq!(w.into_inner(), data);
     }
 
     // -- WriteCursor tests --

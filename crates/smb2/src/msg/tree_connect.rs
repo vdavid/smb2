@@ -81,8 +81,7 @@ impl Pack for TreeConnectRequest {
         cursor.write_u16_le(self.flags.0);
 
         // Compute path length in UTF-16LE bytes
-        let path_u16: Vec<u16> = self.path.encode_utf16().collect();
-        let path_byte_len = path_u16.len() * 2;
+        let path_byte_len = crate::name::to_utf16(&self.path).len() * 2;
 
         // PathOffset (2 bytes) -- offset from start of SMB2 header
         let offset = (Header::SIZE + 8) as u16; // 8 = fixed part of this struct

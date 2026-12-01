@@ -5,6 +5,16 @@ All notable changes to smb2 will be documented in this file.
 The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/), and we use
 [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A folder holding a name that isn't valid UTF-16 lists.** NTFS stores names as raw UTF-16 units, so a Windows share can hold one with an unpaired surrogate, and that one entry used to fail the whole listing with `Error::InvalidData` (and lose a watcher's whole batch of events). Such a name now comes back in a lossless escape: each unpaired unit becomes a NUL followed by U+10E800 + (unit − 0xD800). Every path you pass in is encoded the same way, so the listed name opens, renames, and deletes the exact file the server listed. Names that are valid text are untouched, both ways. The same holds for share names, DFS referral paths, and the names `resolve` and the readers report.
+
+### Added
+
+- **`smb2::name::from_utf16`, `to_utf16`, and `has_unpaired_surrogate`**: the codec behind the escape, for a consumer that wants a name's raw UTF-16 units (to spell it its own way) or wants to build a path from units.
+
 ## [0.43.2] - 2026-11-28
 
 ### Fixed

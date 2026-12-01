@@ -3902,7 +3902,7 @@ pub(crate) fn close_outcome(frame: &Frame) -> Result<()> {
 
 /// Build a FILE_RENAME_INFORMATION_TYPE_2 buffer (MS-FSCC 2.4.42.2).
 fn build_rename_info_buffer(new_name: &str, replace_if_exists: bool) -> Vec<u8> {
-    let name_u16: Vec<u16> = new_name.encode_utf16().collect();
+    let name_u16 = crate::name::to_utf16(new_name);
     let name_byte_len = name_u16.len() * 2;
 
     let mut buf = Vec::with_capacity(20 + name_byte_len);
@@ -4405,6 +4405,85 @@ mod tests {
             parse_directory_entries(FileInformationClass::FileBothDirectoryInformation, &data)
                 .unwrap();
         assert_eq!(entries[0].name, "a?b");
+    }
+
+    /// The UTF-16LE bytes of `a<unit>b`, which no `&str` can spell when
+    /// `unit` is an unpaired surrogate.
+    fn a_unit_b(unit: u16) -> Vec<u8> {
+        [0x61, unit, 0x62]
+            .iter()
+            .flat_map(|u: &u16| u.to_le_bytes())
+            .collect()
+    }
+
+    /// #47: NTFS stores names as raw UTF-16 units, so a Windows share can hold
+    /// one with an unpaired surrogate, and that one entry used to make the
+    /// whole QUERY_DIRECTORY response unparseable: the folder didn't list. It
+    /// now lists beside its siblings, in the crate's lossless spelling, and
+    /// that spelling goes back on the wire as the exact units the server
+    /// listed, for a delete and for both sides of a rename.
+    #[tokio::test]
+    async fn a_name_with_an_unpaired_surrogate_lists_and_round_trips() {
+        // `aXb`'s `X` is one unit, so swapping its bytes for a lone surrogate
+        // keeps every length and offset in the entry right.
+        let x = a_unit_b(u16::from(b'X'));
+        let with_lone = |next: u32| {
+            let mut entry = build_file_both_dir_info("aXb", 3, false, next);
+            let at = entry.windows(x.len()).position(|w| w == x).unwrap();
+            entry[at..at + x.len()].copy_from_slice(&a_unit_b(0xDC00));
+            entry
+        };
+        let first = build_file_both_dir_info("first.txt", 1, false, 0);
+        let first = build_file_both_dir_info("first.txt", 1, false, first.len() as u32);
+        let lone = with_lone(0);
+        let lone = with_lone(lone.len() as u32);
+        let mut data = first;
+        data.extend_from_slice(&lone);
+        data.extend_from_slice(&build_file_both_dir_info("last.txt", 2, false, 0));
+
+        let mock = Arc::new(MockTransport::new());
+        mock.queue_response(build_create_response(STAT_FILE, 0));
+        mock.queue_response(build_query_directory_response(NtStatus::SUCCESS, data));
+        mock.queue_response(build_query_directory_response(
+            NtStatus::NO_MORE_FILES,
+            vec![],
+        ));
+        mock.queue_response(build_close_response());
+        let ok_compound = || {
+            build_compound_response_frame(&[
+                build_create_response(STAT_FILE, 0),
+                build_set_info_response(),
+                build_close_response(),
+            ])
+        };
+        mock.queue_response(ok_compound());
+        mock.queue_response(ok_compound());
+        let mut conn = setup_connection(&mock);
+        let tree = stat_tree();
+
+        let entries = tree.list_directory(&mut conn, "dir").await.unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["first.txt", "a\u{0}\u{10EC00}b", "last.txt"]);
+        assert_eq!(crate::name::to_utf16(names[1]), [0x61, 0xDC00, 0x62]);
+
+        let sent_before = mock.sent_count();
+        let path = format!("dir/{}", names[1]);
+        tree.delete_file(&mut conn, &path).await.unwrap();
+        tree.rename(&mut conn, &path, &path).await.unwrap();
+
+        let lone_on_wire = a_unit_b(0xDC00);
+        for (index, what) in [(sent_before, "delete"), (sent_before + 1, "rename")] {
+            let create = sent_create(&mock, index);
+            assert_eq!(create.name, path.replace('/', "\\"), "{what}: CREATE name");
+            let sent = mock.sent_message(index).unwrap();
+            let hits = sent
+                .windows(lone_on_wire.len())
+                .filter(|w| *w == lone_on_wire)
+                .count();
+            // The rename names it twice: its CREATE and its new name.
+            let expected = if what == "rename" { 2 } else { 1 };
+            assert_eq!(hits, expected, "{what}: the listed units on the wire");
+        }
     }
 
     /// One listed entry with `attributes` and `ea_size` in the slot MS-FSCC

@@ -42,4 +42,5 @@ Offset: 11,644,473,600 seconds (116,444,736,000,000,000 ticks).
 
 - **Everything is little-endian**: Except TCP framing (see transport module). ReadCursor/WriteCursor only do LE.
 - **UTF-16LE byte length must be even**: `read_utf16_le` returns an error on odd byte counts.
+- **UTF-16 strings are decoded losslessly**: `read_utf16_le` never fails on the units, since an unpaired surrogate comes back in `crate::name::from_utf16`'s escape (NUL + U+10E800 + offset), and `write_utf16_le` writes it back as the unit (`crate::name::to_utf16`). So a length field must count `to_utf16(s).len()`, never `s.encode_utf16().count()`, or it disagrees with the bytes written. Credentials don't go through these (NTLM and Kerberos encode their own).
 - **Backpatching requires placeholder**: Write a zero first, then `set_u32_le_at` to overwrite once the real value is known. Common pattern for length-prefixed fields.

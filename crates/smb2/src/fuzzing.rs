@@ -31,8 +31,9 @@
 //!   whose wrong answer is a wrong classification, not a crash.
 //! - [`fuzz_dfs_referral_response_parse`] -- manual offset arithmetic,
 //!   obvious fuzzing target.
-//! - [`fuzz_name_round_trip`] -- the private-use-area filename mapping. The
-//!   only target here that asserts a property rather than "doesn't panic".
+//! - [`fuzz_name_round_trip`] -- the private-use-area filename mapping and
+//!   the lossless UTF-16 codec. The only target here that asserts a property
+//!   rather than "doesn't panic".
 
 use crate::msg::header::Header;
 use crate::msg::transform::{CompressionTransformHeader, TransformHeader};
@@ -273,7 +274,26 @@ pub fn fuzz_error_context_walk(data: &[u8]) {
 /// round-trip stable, and `encode_path` drops leading separators. Those
 /// inputs still have to encode without panicking and without emitting
 /// anything SMB2 rejects, so they are checked, just not for equality.
+///
+/// The same bytes, read as UTF-16LE units, also exercise the lossless
+/// UTF-16 codec, which has no exemption: any unit sequence a server sends,
+/// unpaired surrogates included, must come back out of
+/// [`crate::name::to_utf16`] exactly as it went into
+/// [`crate::name::from_utf16`].
 pub fn fuzz_name_round_trip(data: &[u8]) {
+    let units: Vec<u16> = data
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
+        .collect();
+    let decoded = crate::name::from_utf16(&units);
+    assert_eq!(
+        crate::name::to_utf16(&decoded),
+        units,
+        "to_utf16 did not undo from_utf16 for {decoded:?}"
+    );
+
     let Ok(name) = std::str::from_utf8(data) else {
         return;
     };

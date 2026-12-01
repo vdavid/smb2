@@ -687,6 +687,14 @@ fn generate_fuzz_seeds() {
     ] {
         write_seed("fuzz_name_round_trip", name, seed.as_bytes());
     }
+    // The same target reads its bytes as UTF-16LE units for the lossless
+    // codec, so one seed is a name no `&str` can spell: `a`, a lone high
+    // surrogate, a NUL, a lone low one, `b`.
+    let lone: Vec<u8> = [0x61u16, 0xD83D, 0x0000, 0xDC00, 0x62]
+        .iter()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    write_seed("fuzz_name_round_trip", "unpaired_surrogates", &lone);
 
     // Report out.
     let root = corpus_root();
