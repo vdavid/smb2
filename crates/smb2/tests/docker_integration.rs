@@ -6835,11 +6835,25 @@ async fn guest_a_download_resumes_after_a_reconnect_and_refuses_a_changed_file()
         .expect("seed");
 
     // ── Halfway, the session goes ─────────────────────────────────────
-    let mut download = client.open_file_download(&tree, path).await.expect("open");
+    // A pinned window of two READs, so most of the file is still unrequested
+    // when the session goes. The adaptive default may have up to 4 MiB out,
+    // which on loopback is the whole rest of the file, all landed before the
+    // reconnect, and the download then rightly finishes (smb2#45).
+    let mut download = client
+        .open_file_download(&tree, path)
+        .await
+        .expect("open")
+        .with_read_ahead(smb2::ReadAhead::Fixed(2));
     let mut got = Vec::new();
     while got.len() < 2 * 1024 * 1024 {
         got.extend(download.next_chunk().await.expect("more").expect("chunk"));
     }
+    assert!(
+        got.len() as u64 + download.peak_in_flight_bytes() < original.len() as u64,
+        "part of the file is still unrequested at the reconnect: got {}, up to {} in flight",
+        got.len(),
+        download.peak_in_flight_bytes()
+    );
     client.reconnect().await.expect("reconnect");
     // Whatever had already arrived is handed out; then the dead handle says so.
     loop {
