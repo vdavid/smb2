@@ -16,6 +16,7 @@ use smb2::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 
 use crate::auth::Credentials;
+use crate::escape;
 use crate::pool;
 use crate::remote::{self, RemoteKind};
 use crate::target::Target;
@@ -201,18 +202,24 @@ impl Download {
 
 /// Where `get` should write. A destination that's an existing local directory,
 /// or that's written with a trailing separator, takes the remote file's name
-/// inside it; anything else is the file to write.
+/// inside it; anything else is the file to write. The remote name becomes a
+/// local one through `escape::local_file_name`, since a name with an unpaired
+/// surrogate can't be a Unix file name as it is.
 fn download_path(destination: Option<&str>, remote_path: &str) -> Result<PathBuf> {
     let name = remote_file_name(remote_path)?;
+    let local_name = escape::local_file_name(name);
     let Some(destination) = destination else {
-        return Ok(PathBuf::from(name));
+        return Ok(PathBuf::from(local_name));
     };
     let path = PathBuf::from(destination);
     if path.is_dir() {
-        return Ok(path.join(name));
+        return Ok(path.join(local_name));
     }
     if destination.ends_with('/') || destination.ends_with(std::path::MAIN_SEPARATOR) {
-        bail!("{destination} is not a directory, so there's nowhere to put {name}");
+        bail!(
+            "{destination} is not a directory, so there's nowhere to put {}",
+            escape::display(name)
+        );
     }
     Ok(path)
 }
@@ -753,6 +760,19 @@ mod tests {
         let directory = std::env::temp_dir();
         let path = download_path(Some(directory.to_str().unwrap()), "photos/a.jpg").unwrap();
         assert_eq!(path, directory.join("a.jpg"));
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn downloads_a_name_with_an_unpaired_surrogate_under_its_text_form() {
+        let remote = format!("photos/{}", smb2::name::from_utf16(&[0x61, 0xD800, 0x62]));
+        let directory = std::env::temp_dir().join(format!("smb2-cli-lone-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = download_path(Some(directory.to_str().unwrap()), &remote).unwrap();
+        assert_eq!(path, directory.join(r"a\u{D800}b"));
+        // The point: the OS takes it, where the raw NUL would be refused.
+        std::fs::write(&path, b"x").unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

@@ -361,6 +361,8 @@ For when you want to do one thing and get the result:
 - `smb2::connect()`: Connect and authenticate (shorthand)
 - `SmbClient::connect()`: Connect with full config
 - `client.list_shares()`: List available shares
+- `client.list_shares_with(ShareListOptions::new().include_hidden(true))`: The same, plus hidden disk shares like
+  `C$` and `ADMIN$` (never `IPC$` or printers)
 - `client.connect_share()`: Connect to a share
 - `client.list_directory(&mut share, path)`: List a directory
 - `client.open_directory_reader(&mut share, path)`: List a directory one server batch at a time, so a huge folder

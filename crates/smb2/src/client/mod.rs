@@ -94,7 +94,7 @@ use log::{debug, info, trace};
 use crate::client::dfs::DfsResolver;
 use crate::error::Result;
 use crate::pack::Unpack;
-use crate::rpc::srvsvc::ShareInfo;
+use crate::rpc::srvsvc::{ShareInfo, ShareListOptions};
 use crate::types::status::NtStatus;
 use crate::types::{FileId, SessionId};
 use crate::Error;
@@ -701,6 +701,25 @@ impl SmbClient {
     /// ending with `$`).
     pub async fn list_shares(&mut self) -> Result<Vec<ShareInfo>> {
         shares::list_shares(self.connections.primary_mut()).await
+    }
+
+    /// [`list_shares`](Self::list_shares), returning the shares `options`
+    /// asks for (see [`ShareListOptions`]). With
+    /// [`include_hidden`](ShareListOptions::include_hidden), hidden disk
+    /// shares like `C$`, `ADMIN$`, or `Archive$` come back too; `IPC$`,
+    /// printers, and devices never do.
+    ///
+    /// ```no_run
+    /// # async fn example(client: &mut smb2::SmbClient) -> Result<(), smb2::Error> {
+    /// let options = smb2::ShareListOptions::new().include_hidden(true);
+    /// for share in client.list_shares_with(options).await? {
+    ///     println!("{}", share.name);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn list_shares_with(&mut self, options: ShareListOptions) -> Result<Vec<ShareInfo>> {
+        shares::list_shares_with(self.connections.primary_mut(), options).await
     }
 
     /// Connect to a share on the server.

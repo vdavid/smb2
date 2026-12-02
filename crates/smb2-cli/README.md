@@ -67,6 +67,7 @@ There's also `--password`, but your shell will remember it and so will the proce
 ```sh
 # Look around
 smb2 shares raspi
+smb2 shares -a raspi                             # hidden shares too, like C$
 smb2 df //raspi/PiHDD
 smb2 ls -l //raspi/PiHDD/photos
 smb2 ls -R --json //raspi/PiHDD/photos
@@ -118,6 +119,10 @@ Transfers stream in both directions, so size isn't a limit and neither is your m
 `get`, `cat`, and `put` ride out a dropped connection. They reconnect and carry on: a download from the last byte it wrote, an upload from its last checkpoint (one every 64 MiB). A download refuses to carry on if the file changed on the share meanwhile, so it never stitches two versions into one. After five drops in one transfer, the command gives up.
 
 Neither direction leaves a half-written file under the real name. `get` writes to `name.smb2-part` next to the destination and `put` does the same on the share, and each renames the finished file over the destination in one step. If a transfer fails, the file that was already there stays exactly as it was.
+
+`shares` lists the disk shares you'd see browsing the server. `-a` adds the hidden ones, whose names end in `$` (`C$`, `ADMIN$`, or a share someone hid on purpose). `IPC$` and printers never show up.
+
+Names that can't print as they are get two escapes, the way Rust spells them: `\\` is a backslash, and `\u{D800}` is a character no terminal can show (a Windows share can hold a name with half of an emoji's UTF-16 pair, which isn't valid text anywhere else). `ls`, `stat`, and every message print names this way, and every target and `--from-file` line reads them back, so a name copied from `ls` is an argument naming the same file. A backslash that starts neither escape is refused. `get` saves such a file under the same escaped name, since a Mac or Linux disk can't hold the original. `--json` carries the names unescaped, and the Windows target form (`\\host\share\path`) takes plain names only, since its backslashes are separators.
 
 `--json` works on every command. `--dry-run` works on everything that writes (`mkdir`, `rm`, `rmdir`, `mv`, `put`, `get`, and `xattr -w` / `-d`): it prints what would happen and makes no connection at all.
 

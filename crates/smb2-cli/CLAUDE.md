@@ -26,6 +26,7 @@ against.
 - `src/batch.rs`: turns command-line targets or a `--from-file` list into one share plus a list of paths. Everything in a batch must be on the same host and share.
 - `src/pool.rs`: the concurrency engine. `Job` is the unit of work, `Outcome` the result, and `Concurrency` is the `-j` flag the pooling commands flatten in.
 - `src/remote.rs`: what the server has at a path (`RemoteKind`, and the stat behind it). `put` and `mkdir` both have to tell a file from a directory before they act, and only a clean "it isn't there" counts as missing: an `ACCESS_DENIED` read as "nothing there" is how an upload clobbers a directory.
+- `src/escape.rs`: the text form of a remote name. `display` prints `\\` for a backslash and `\u{D800}` for an unpaired surrogate (the library carries one as NUL + U+10E800 + (unit − 0xD800), `crates/smb2/src/name.rs`), `parse` reads it back, and `local_file_name` is what `get` saves under. `Target::parse` (the `//` and `smb://` forms, not `\\host\share`, whose backslashes are separators), `Target::resolve`, and `Target::display` go through it. ❌ Every remote name or path printed in text output goes through `escape::display`, and every one read from an argument or `--from-file` through `Target`, or the pasted form stops naming the listed file. `--json` keeps the raw names: JSON escapes a NUL itself, and its keys are the contract.
 - `src/output.rs`: timestamp and byte formatting. Dates are ISO in UTC, computed with civil-from-days so we don't pull in a date crate.
 - `src/commands/`: `meta` (read-only), `mutate` (changes the share), `transfer` (bytes in and out), `xattr` (`xattr` and `streams`). `transfer` keeps its destination rules in two pure functions, `upload_path` and `download_path`, so `cargo test` can cover them without a server.
 
@@ -121,7 +122,7 @@ try and how often (`transfer::Resumes`).
 
 `cargo test -p smb2-cli` covers parsing, formatting, the transfer destination rules, the `mkdir` collision rules, and which commands accept `-j`, all with no network. `tests/dry_run.rs` runs the built binary against `//127.0.0.1:1/…`, where connecting is refused instantly, which is what makes "`--dry-run` doesn't connect" testable.
 
-`tests/e2e.rs` is the other half: 48 tests that run the built binary against a live Samba fixture and check what
+`tests/e2e.rs` is the other half: 49 tests that run the built binary against a live Samba fixture and check what
 it left on the share, because a command that writes the wrong thing passes every test that never connects. Both
 data-safety bugs this CLI has shipped were caught by hand for exactly that reason. Run it with `just test-cli-e2e`,
 or by hand:

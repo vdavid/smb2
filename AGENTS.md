@@ -384,7 +384,7 @@ starts one container rather than 16.
 | Container             | Port  | What it tests                                 |
 |-----------------------|-------|-----------------------------------------------|
 | smb-guest             | 10445 | Guest access, basic operations                |
-| smb-auth              | 10446 | NTLM authentication                           |
+| smb-auth              | 10446 | NTLM authentication; also a hidden `archive$` share for `list_shares_with` |
 | smb-auth-smb302       | 10470 | smb-auth capped at SMB 3.0.2 (compose `--option`): an honest negotiation below 3.1.1 validates |
 | smb-auth-smb21        | 10471 | smb-auth capped at SMB 2.1: the same, and `require_encryption` refuses it |
 | smb-encryption-desired | 10469 | Default dialects, `server smb encrypt = desired`: a rewritten NEGOTIATE (through an in-test proxy) fails the negotiation check, and `require_encryption` refuses it |

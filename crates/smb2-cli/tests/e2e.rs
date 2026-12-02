@@ -523,6 +523,32 @@ fn put_writes_an_explicit_destination_name_and_overwrites_a_file() {
     assert_eq!(share.read("renamed.bin"), b"2nd");
 }
 
+/// A name holding a backslash (stored through the library's U+F026 mapping)
+/// prints with the backslash doubled, and that printed form is an argument
+/// naming the same file. Samba can't store an unpaired surrogate, so that half
+/// of the escape is covered by the unit tests in `src/escape.rs`.
+#[test]
+#[ignore = "needs the smb-auth container"]
+fn a_name_printed_by_ls_works_as_an_argument() {
+    let share = Fixture::new("escaped-names");
+    share.write(r"back\slash.txt", b"hello");
+
+    let listed = ok(&["ls", &share.target("")]);
+    assert_eq!(listed.trim(), r"back\\slash.txt");
+
+    let pasted = share.target(listed.trim());
+    ok(&["stat", &pasted]);
+    let local = share.local().join("copy.txt");
+    ok(&["get", &pasted, local.to_str().unwrap()]);
+    assert_eq!(std::fs::read(&local).unwrap(), b"hello");
+
+    // A lone backslash is neither escape, so it's refused, never guessed at.
+    fails(&["stat", &share.target(r"back\slash.txt")]);
+
+    ok(&["rm", &pasted]);
+    assert_eq!(share.kind(r"back\slash.txt"), Kind::Missing);
+}
+
 /// Bigger than one write chunk, so the multi-chunk path is what's tested.
 #[test]
 #[ignore = "needs the smb-auth container"]

@@ -251,18 +251,77 @@ fn read_ndr_string(r: &mut ReadCursor<'_>) -> Result<String> {
     Ok(s.trim_end_matches('\0').to_string())
 }
 
-/// Filter shares, keeping only disk shares and excluding admin shares (ending with `$`).
+/// Which shares a share listing returns. Used by
+/// [`SmbClient::list_shares_with`](crate::SmbClient::list_shares_with) and
+/// [`filter_shares`].
+///
+/// The default is exactly what
+/// [`SmbClient::list_shares`](crate::SmbClient::list_shares) returns: the disk
+/// shares a user browsing the server would see.
+///
+/// ```
+/// let options = smb2::ShareListOptions::new().include_hidden(true);
+/// assert!(options.include_hidden);
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ShareListOptions {
+    /// Also return hidden disk shares: those whose name ends in `$` (such as
+    /// `C$`, `ADMIN$`, or a user's `Archive$`) and those the server flags
+    /// `STYPE_SPECIAL`. Windows Explorer leaves these out of a server's
+    /// listing, but a user with the rights can still open them by name.
+    ///
+    /// `IPC$`, printer queues, and devices stay out either way: none of them
+    /// holds files.
+    pub include_hidden: bool,
+}
+
+impl ShareListOptions {
+    /// The default listing, exactly what `list_shares` returns.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Also return hidden disk shares (see the field).
+    #[must_use]
+    pub fn include_hidden(mut self, include_hidden: bool) -> Self {
+        self.include_hidden = include_hidden;
+        self
+    }
+}
+
+/// Filter shares, keeping only disk shares and excluding hidden ones (a name
+/// ending with `$`, or flagged `STYPE_SPECIAL`). The same as [`filter_shares`]
+/// with the default [`ShareListOptions`].
 pub fn filter_disk_shares(shares: Vec<ShareInfo>) -> Vec<ShareInfo> {
+    filter_shares(shares, ShareListOptions::default())
+}
+
+/// Filter shares to the disk shares `options` asks for.
+///
+/// A share is kept only when its base type is `STYPE_DISKTREE`, so `IPC$`,
+/// printer queues, and devices never make it through. Hidden disk shares (a
+/// name ending in `$`, or the `STYPE_SPECIAL` flag) are kept only with
+/// [`ShareListOptions::include_hidden`]. A share named `IPC$` is dropped even
+/// when a server labels it a disk share, since it never holds files.
+pub fn filter_shares(shares: Vec<ShareInfo>, options: ShareListOptions) -> Vec<ShareInfo> {
     shares
         .into_iter()
         .filter(|s| {
-            let base_type = s.share_type & STYPE_BASE_MASK;
-            let is_disk = base_type == STYPE_DISKTREE;
-            let is_special = (s.share_type & STYPE_SPECIAL) != 0;
-            let ends_with_dollar = s.name.ends_with('$');
-            is_disk && !is_special && !ends_with_dollar
+            let is_disk = (s.share_type & STYPE_BASE_MASK) == STYPE_DISKTREE;
+            if !is_disk || s.name.eq_ignore_ascii_case("IPC$") {
+                return false;
+            }
+            options.include_hidden || !is_hidden(s)
         })
         .collect()
+}
+
+/// Whether a share is one a browsing user isn't meant to see: a name ending
+/// in `$`, or the server's `STYPE_SPECIAL` flag (Windows' admin shares).
+fn is_hidden(share: &ShareInfo) -> bool {
+    (share.share_type & STYPE_SPECIAL) != 0 || share.name.ends_with('$')
 }
 
 // ---------------------------------------------------------------------------
@@ -467,6 +526,79 @@ mod tests {
         let filtered = filter_disk_shares(shares);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].name, "My$hare");
+    }
+
+    /// A Windows server's listing: every kind of share it can hand back.
+    fn every_kind_of_share() -> Vec<ShareInfo> {
+        [
+            ("Documents", STYPE_DISKTREE),
+            ("Archive$", STYPE_DISKTREE),
+            ("C$", STYPE_DISKTREE | STYPE_SPECIAL),
+            ("ADMIN$", STYPE_DISKTREE | STYPE_SPECIAL),
+            ("IPC$", STYPE_IPC | STYPE_SPECIAL),
+            ("Printer", STYPE_PRINTQ),
+            ("HiddenPrinter$", STYPE_PRINTQ),
+            ("COM1", STYPE_DEVICE),
+            ("My$hare", STYPE_DISKTREE),
+        ]
+        .into_iter()
+        .map(|(name, share_type)| ShareInfo {
+            name: name.to_string(),
+            share_type,
+            comment: String::new(),
+        })
+        .collect()
+    }
+
+    fn names(shares: &[ShareInfo]) -> Vec<&str> {
+        shares.iter().map(|s| s.name.as_str()).collect()
+    }
+
+    #[test]
+    fn default_options_leave_hidden_shares_out() {
+        let filtered = filter_shares(every_kind_of_share(), ShareListOptions::new());
+        assert_eq!(names(&filtered), ["Documents", "My$hare"]);
+        assert_eq!(filtered, filter_disk_shares(every_kind_of_share()));
+    }
+
+    #[test]
+    fn include_hidden_adds_dollar_and_special_disk_shares_only() {
+        let options = ShareListOptions::new().include_hidden(true);
+        let filtered = filter_shares(every_kind_of_share(), options);
+        assert_eq!(
+            names(&filtered),
+            ["Documents", "Archive$", "C$", "ADMIN$", "My$hare"]
+        );
+    }
+
+    #[test]
+    fn include_hidden_never_returns_ipc_even_labeled_a_disk_share() {
+        let shares = vec![
+            ShareInfo {
+                name: "IPC$".to_string(),
+                share_type: STYPE_DISKTREE | STYPE_SPECIAL,
+                comment: String::new(),
+            },
+            ShareInfo {
+                name: "ipc$".to_string(),
+                share_type: STYPE_DISKTREE,
+                comment: String::new(),
+            },
+        ];
+        let options = ShareListOptions::new().include_hidden(true);
+        assert!(filter_shares(shares, options).is_empty());
+    }
+
+    #[test]
+    fn a_special_flag_hides_a_disk_share_without_a_dollar() {
+        let shares = vec![ShareInfo {
+            name: "Backup".to_string(),
+            share_type: STYPE_DISKTREE | STYPE_SPECIAL,
+            comment: String::new(),
+        }];
+        assert!(filter_shares(shares.clone(), ShareListOptions::new()).is_empty());
+        let options = ShareListOptions::new().include_hidden(true);
+        assert_eq!(names(&filter_shares(shares, options)), ["Backup"]);
     }
 
     /// The header of a `NetShareEnumAll` reply up to and including the

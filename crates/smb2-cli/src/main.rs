@@ -4,6 +4,7 @@
 mod auth;
 mod batch;
 mod commands;
+mod escape;
 mod output;
 mod pool;
 mod remote;
@@ -22,9 +23,12 @@ use crate::target::Target;
     name = "smb2",
     version,
     about = "List, move, and delete files on an SMB share without mounting it",
-    after_help = "Targets look like //host/share/path. Passwords come from --password-command, \
-                  SMB2_PASS, or a prompt. -j goes after the subcommand, on the commands that \
-                  spread work over connections: stat, mkdir, rm, rmdir, mv, xattr."
+    after_help = "Targets look like //host/share/path. Names print and parse with two escapes: \
+                  \\\\ is a backslash, and \\u{D800} is a character no terminal can show (a \
+                  Windows name can hold one), so a name pasted from ls works as an argument. \
+                  Passwords come from --password-command, SMB2_PASS, or a prompt. -j goes after \
+                  the subcommand, on the commands that spread work over connections: stat, \
+                  mkdir, rm, rmdir, mv, xattr."
 )]
 struct Cli {
     #[command(flatten)]
@@ -162,6 +166,10 @@ enum Commands {
     Shares {
         /// Host, or a target like //host.
         host: String,
+        /// Also list hidden disk shares: names ending in `$`, like `C$` and
+        /// `ADMIN$`. `IPC$` and printers stay out.
+        #[arg(short = 'a', long = "all")]
+        all: bool,
     },
 }
 
@@ -315,9 +323,9 @@ async fn main() -> Result<()> {
         Commands::Df { target } => {
             commands::meta::df(&Target::parse(target)?, &credentials, cli.json).await
         }
-        Commands::Shares { host } => {
+        Commands::Shares { host, all } => {
             let (host, port) = parse_host(host);
-            commands::meta::shares(&host, port, &credentials, cli.json).await
+            commands::meta::shares(&host, port, &credentials, *all, cli.json).await
         }
     }
 }

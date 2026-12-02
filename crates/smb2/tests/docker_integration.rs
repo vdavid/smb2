@@ -1607,6 +1607,33 @@ async fn auth_list_shares() {
         "expected 'private' share, got: {:?}",
         shares.iter().map(|s| &s.name).collect::<Vec<_>>()
     );
+    assert!(
+        !shares.iter().any(|s| s.name == "archive$"),
+        "a hidden share is opt-in"
+    );
+}
+
+/// smb-auth also offers `archive$`. Samba lists it, and `IPC$`, in
+/// NetShareEnum; only the hidden disk share comes back, and only on request.
+#[tokio::test]
+#[ignore]
+async fn auth_list_shares_with_hidden() {
+    let _ = env_logger::try_init();
+
+    let mut client = SmbClient::connect(auth_config())
+        .await
+        .expect("connect failed");
+
+    let options = smb2::ShareListOptions::new().include_hidden(true);
+    let shares = client
+        .list_shares_with(options)
+        .await
+        .expect("list_shares_with failed");
+    let names: Vec<&str> = shares.iter().map(|s| s.name.as_str()).collect();
+
+    assert!(names.contains(&"private"), "got {names:?}");
+    assert!(names.contains(&"archive$"), "got {names:?}");
+    assert!(!names.contains(&"IPC$"), "IPC$ never comes back: {names:?}");
 }
 
 /// smb-guest runs `map to guest = Bad User`, so Samba answers an unknown

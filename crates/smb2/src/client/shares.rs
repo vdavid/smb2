@@ -17,7 +17,7 @@ use crate::msg::tree_disconnect::TreeDisconnectRequest;
 use crate::msg::write::{WriteRequest, WriteResponse};
 use crate::pack::{ReadCursor, Unpack};
 use crate::rpc;
-use crate::rpc::srvsvc::{self, ShareInfo};
+use crate::rpc::srvsvc::{self, ShareInfo, ShareListOptions};
 use crate::types::flags::FileAccessMask;
 use crate::types::status::NtStatus;
 use crate::types::{Command, FileId, OplockLevel, TreeId};
@@ -34,6 +34,15 @@ const PIPE_READ_BUFFER_SIZE: u32 = 65536;
 /// This is a self-contained operation -- it opens and closes its own
 /// tree connection to IPC$.
 pub async fn list_shares(conn: &mut Connection) -> Result<Vec<ShareInfo>> {
+    list_shares_with(conn, ShareListOptions::default()).await
+}
+
+/// [`list_shares`], returning the shares `options` asks for (see
+/// [`ShareListOptions`]), such as hidden disk shares like `C$`.
+pub async fn list_shares_with(
+    conn: &mut Connection,
+    options: ShareListOptions,
+) -> Result<Vec<ShareInfo>> {
     // The IPC$ tree id and the pipe's file id are used across a dozen round
     // trips, so all of them go out pinned to the session that issued them.
     let conn = &mut conn.pinned_to_session();
@@ -50,7 +59,7 @@ pub async fn list_shares(conn: &mut Connection) -> Result<Vec<ShareInfo>> {
     let all_shares = result?;
 
     // 9. Filter to disk shares
-    let filtered = srvsvc::filter_disk_shares(all_shares);
+    let filtered = srvsvc::filter_shares(all_shares, options);
     info!("shares: found {} disk shares", filtered.len());
     Ok(filtered)
 }
@@ -778,6 +787,28 @@ pub(crate) mod tests {
 
         let shares = list_shares(&mut conn).await.unwrap();
         assert!(shares.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_shares_with_include_hidden_returns_hidden_disk_shares() {
+        let mock = Arc::new(MockTransport::new());
+        let mut conn = setup_connection(&mock);
+
+        queue_share_listing_responses(
+            &mock,
+            &[
+                ("Documents", STYPE_DISKTREE, "Shared docs"),
+                ("IPC$", STYPE_IPC | STYPE_SPECIAL, "Remote IPC"),
+                ("C$", STYPE_DISKTREE | STYPE_SPECIAL, "Default share"),
+                ("Archive$", STYPE_DISKTREE, "Hidden archive"),
+            ],
+        );
+
+        let options = ShareListOptions::new().include_hidden(true);
+        let shares = list_shares_with(&mut conn, options).await.unwrap();
+
+        let names: Vec<&str> = shares.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["Documents", "C$", "Archive$"]);
     }
 
     #[tokio::test]

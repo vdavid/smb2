@@ -165,7 +165,7 @@ pub use client::diagnostics::{
 pub use client::watcher::{FileNotifyAction, FileNotifyEvent, WatchOptions, Watcher};
 
 // Share enumeration
-pub use rpc::srvsvc::ShareInfo;
+pub use rpc::srvsvc::{ShareInfo, ShareListOptions};
 
 // Kerberos authentication
 pub use auth::kerberos::{KerberosAuthenticator, KerberosCredentials};

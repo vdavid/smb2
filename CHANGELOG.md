@@ -14,6 +14,13 @@ The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - **`smb2::name::from_utf16`, `to_utf16`, and `has_unpaired_surrogate`**: the codec behind the escape, for a consumer that wants a name's raw UTF-16 units (to spell it its own way) or wants to build a path from units.
+- **Hidden shares, on request.** `SmbClient::list_shares_with(ShareListOptions::new().include_hidden(true))` also returns the disk shares whose name ends in `$` (or that the server flags special), like `C$`, `ADMIN$`, or a share someone hid on purpose. `IPC$`, printers, and devices still never come back. `list_shares` is unchanged. Also `client::list_shares_with` for a bare `Connection`, and `rpc::srvsvc::filter_shares` at the codec level.
+- **CLI: `smb2 shares -a`** lists the hidden shares too.
+- **CLI: a name that isn't valid text prints, and works as an argument.** `ls`, `stat`, `shares`, and every message print an unpaired surrogate as `\u{D800}` (its UTF-16 unit) and a backslash as `\\`, and every target and `--from-file` line reads that back, so a name copied from `ls` names the same file. `get` saves such a file under that escaped name, which a Mac or Linux disk accepts. `--json` still carries the raw names.
+
+### Changed
+
+- **CLI: in a `//host/share/path` or `smb://` target and a `--from-file` line, a backslash starts an escape.** Write a backslash in a name as `\\`; any other backslash is refused with a message saying so. A target used to read it as a separator, and a `--from-file` line as part of the name. The Windows form `\\host\share\path` still takes backslashes as separators.
 
 ## [0.43.2] - 2026-11-28
 

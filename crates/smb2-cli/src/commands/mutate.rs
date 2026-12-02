@@ -4,6 +4,7 @@ use anyhow::Result;
 
 use crate::auth::Credentials;
 use crate::batch;
+use crate::escape;
 use crate::pool::{self, Job, Outcome};
 use crate::target::Target;
 
@@ -41,7 +42,7 @@ impl Report {
         if !self.failed.is_empty() {
             eprintln!("\n{} failed:", self.failed.len());
             for (path, message) in self.failed.iter().take(50) {
-                eprintln!("  {path}: {message}");
+                eprintln!("  {}: {message}", escape::display(path));
             }
             if self.failed.len() > 50 {
                 eprintln!("  ... and {} more.", self.failed.len() - 50);

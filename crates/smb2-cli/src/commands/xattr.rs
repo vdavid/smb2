@@ -5,6 +5,7 @@ use serde_json::json;
 
 use crate::auth::Credentials;
 use crate::batch;
+use crate::escape;
 use crate::output;
 use crate::pool::{self, Job, Outcome};
 use crate::target::Target;
@@ -182,7 +183,7 @@ fn print_attributes(
     hex: bool,
 ) {
     let prefix = if many {
-        format!("{path}: ")
+        format!("{}: ", escape::display(path))
     } else {
         String::new()
     };
@@ -203,7 +204,7 @@ fn report_failures(failures: &[(&String, String)], total: usize) -> Result<()> {
     }
     eprintln!("{} failed:", failures.len());
     for (path, message) in failures.iter().take(50) {
-        eprintln!("  {path}: {message}");
+        eprintln!("  {}: {message}", escape::display(path));
     }
     if failures.len() > 50 {
         eprintln!("  ... and {} more.", failures.len() - 50);
@@ -235,7 +236,11 @@ pub async fn streams(target: &Target, credentials: &Credentials, as_json: bool) 
         println!("{}", serde_json::to_string_pretty(&items)?);
     } else {
         for stream in &listed {
-            println!("{:>12}  {}", output::bytes(stream.size), stream.name);
+            println!(
+                "{:>12}  {}",
+                output::bytes(stream.size),
+                escape::display(&stream.name)
+            );
         }
     }
     Ok(())

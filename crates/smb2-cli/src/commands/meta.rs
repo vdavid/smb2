@@ -2,9 +2,10 @@
 
 use anyhow::{Context, Result};
 use serde_json::json;
-use smb2::{DirectoryEntry, ListOptions, SmbClient, Tree};
+use smb2::{DirectoryEntry, ListOptions, ShareListOptions, SmbClient, Tree};
 
 use crate::auth::Credentials;
+use crate::escape;
 use crate::output;
 use crate::pool::{self, Job, Outcome};
 use crate::target::Target;
@@ -183,7 +184,7 @@ fn child_path(parent: &str, entry: &DirectoryEntry) -> Option<String> {
 /// rows around it, which is what lets `-l` stream.
 fn push_row(text: &mut String, path: &str, entry: &DirectoryEntry, format: LsFormat) {
     use std::fmt::Write;
-    let name = if format.recursive { path } else { &entry.name };
+    let name = escape::display(if format.recursive { path } else { &entry.name });
     if format.index {
         // Fixed width like the other columns, so a row still never waits on
         // the rest. A longer number widens only its own row.
@@ -244,7 +245,7 @@ pub async fn stat(
                         "changed": output::unix_seconds(info.changed),
                     }));
                 } else {
-                    println!("{path}");
+                    println!("{}", escape::display(path));
                     println!(
                         "  type:     {}",
                         if info.is_directory {
@@ -266,7 +267,7 @@ pub async fn stat(
                 if as_json {
                     items.push(json!({ "path": path, "error": message }));
                 } else {
-                    eprintln!("{path}: {message}");
+                    eprintln!("{}: {message}", escape::display(path));
                 }
             }
         }
@@ -364,14 +365,21 @@ pub async fn df(target: &Target, credentials: &Credentials, as_json: bool) -> Re
     Ok(())
 }
 
-pub async fn shares(host: &str, port: u16, credentials: &Credentials, as_json: bool) -> Result<()> {
+/// List a server's disk shares; with `include_hidden`, the `$` ones too.
+pub async fn shares(
+    host: &str,
+    port: u16,
+    credentials: &Credentials,
+    include_hidden: bool,
+    as_json: bool,
+) -> Result<()> {
     let addr = format!("{host}:{port}");
     let mut client = credentials
         .connect(&addr)
         .await
         .with_context(|| format!("connecting to {addr}"))?;
     let shares = client
-        .list_shares()
+        .list_shares_with(ShareListOptions::new().include_hidden(include_hidden))
         .await
         .with_context(|| format!("listing shares on {addr}"))?;
 
@@ -385,10 +393,11 @@ pub async fn shares(host: &str, port: u16, credentials: &Credentials, as_json: b
         println!("{}", serde_json::to_string_pretty(&items)?);
     } else {
         for share in &shares {
+            let name = escape::display(&share.name);
             if share.comment.is_empty() {
-                println!("{}", share.name);
+                println!("{name}");
             } else {
-                println!("{:<20} {}", share.name, share.comment);
+                println!("{name:<20} {}", share.comment);
             }
         }
     }
