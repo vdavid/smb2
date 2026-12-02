@@ -634,7 +634,7 @@ Pinned by the `tree.rs` `orphaned_opens` tests.
 4. Receive STATUS_SUCCESS (do NOT include in preauth hash)
 5. Derive signing/encryption keys via SP800-108 KDF
 6. `authenticate_final_response`: prove the STATUS_SUCCESS response before reading its `SessionFlags`
-7. Hand the signing key to the connection (`install_signing`), with `NegotiatedParams::signing_algorithm` (on 3.1.1, the server's pick from the signing context; see `src/crypto/CLAUDE.md`), or `None` for a guest or anonymous session, which also drops a previous session's key (a guest session still signs on a server requiring it; an anonymous one never does, § 3.2.5.3.1)
+7. Hand the signing key to the connection (`install_signing`), with `NegotiatedParams::signing_algorithm` (on 3.1.1, the server's pick from the signing context; see `src/crypto/CLAUDE.md`), or `None` for a guest or anonymous session, which also drops a previous session's key (even on a server requiring signing: neither session's signing is ever required, § 3.2.5.3.1, and signing a guest one got its tree connect refused on a signing-mandatory Samba, pinned by Docker `guest_and_anonymous_sessions_work_unsigned_on_a_server_requiring_signing`)
 8. Hand the encryption keys to the connection (`install_encryption`): active if the session requires encryption, staged for a share that will ask otherwise (§ Encryption)
 
 Step 6 exists because the final response's flags decide whether signing and encryption turn on at all, and nothing

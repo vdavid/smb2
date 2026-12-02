@@ -53,6 +53,16 @@ services:
     ports:
       - "${SMB_BIND_ADDR:-127.0.0.1}:10473:445"
 
+  # smb-anonymous with bad users mapped to guest and `server signing =
+  # mandatory`: a guest session has no key the server shares, so it must not
+  # sign, whatever NEGOTIATE said about signing.
+  smb-guest-signing:
+    build:
+      context: smb-anonymous
+    command: ["smbd", "--foreground", "--no-process-group", "--debug-stdout", "--option=map to guest=bad user", "--option=server signing=mandatory"]
+    ports:
+      - "${SMB_BIND_ADDR:-127.0.0.1}:10474:445"
+
   smb-signing:
     build:
       context: smb-signing

@@ -9344,3 +9344,39 @@ async fn a_guest_session_flagged_encrypt_data_reads_in_the_clear() {
         b"seeded\n"
     );
 }
+
+/// `map to guest = bad user` and `server signing = mandatory`.
+const GUEST_SIGNING_ADDR: &str = "127.0.0.1:10474";
+
+/// A server requiring signing still can't sign for a guest or anonymous
+/// session: neither has a key the server shares, and MS-SMB2 § 3.2.5.3.1
+/// says their signing is never required. Signing a guest session anyway got
+/// its tree connect refused (Samba logged our signature as bad, and we
+/// refused its reply as one). Both the `Guest` login and the anonymous one
+/// write, read, and delete here.
+#[tokio::test]
+#[ignore]
+async fn guest_and_anonymous_sessions_work_unsigned_on_a_server_requiring_signing() {
+    let _ = env_logger::try_init();
+    for username in ["Guest", ""] {
+        let mut client = SmbClient::connect(passwordless_login(GUEST_SIGNING_ADDR, username))
+            .await
+            .unwrap_or_else(|e| panic!("{username:?}: {e}"));
+        assert!(!client.session().should_sign, "{username:?}");
+        let mut tree = client.connect_share("public").await.unwrap();
+        let path = format!(
+            "unsigned-{}.txt",
+            if username.is_empty() {
+                "anonymous"
+            } else {
+                "guest"
+            }
+        );
+        client.write_file(&tree, &path, b"unsigned").await.unwrap();
+        assert_eq!(
+            client.read_file(&mut tree, &path).await.unwrap(),
+            b"unsigned"
+        );
+        client.delete_file(&tree, &path).await.unwrap();
+    }
+}

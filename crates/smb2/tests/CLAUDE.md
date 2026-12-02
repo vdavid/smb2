@@ -74,7 +74,7 @@ number held in a variable named like a path) is fixed by renaming the variable, 
 
 ## Docker integration tests (`tests/docker_integration.rs`)
 
-Tests against 29 Docker-based Samba containers. Deterministic, no real hardware needed. Runs in CI on every PR.
+Tests against 30 Docker-based Samba containers. Deterministic, no real hardware needed. Runs in CI on every PR.
 
 Containers live in `tests/docker/internal/`.
 
@@ -135,6 +135,7 @@ Two traps when several sessions share the machine:
 | smb-auth-smb302 / smb-auth-smb21 | 10470 / 10471 | smb-auth's image capped at SMB 3.0.2 / 2.1 with `--option=server max protocol=...` in the compose file: honest negotiations below 3.1.1, which validate (Samba 4.20 answers both with a matching signed answer) |
 | smb-anonymous | 10472 | `map to guest = never`, a `guest ok` share: only the anonymous login (empty username and password) gets in, and Samba grants it without `IS_NULL`, so the session must know by itself not to sign, and `require_encryption` refuses it. Share listing, write, read, list, delete |
 | smb-guest-desired | 10473 | smb-anonymous's image with `map to guest = bad user` and `server smb encrypt = desired`: a `Guest` session flagged `ENCRYPT_DATA` stays in the clear. Reads only: Samba exits on an async reply (a FLUSH) to a guest session here, which no client can prevent |
+| smb-guest-signing | 10474 | smb-anonymous's image with `map to guest = bad user` and `server signing = mandatory`: a `Guest` session and an anonymous one both work unsigned (neither has a key the server shares), write included |
 | smb-weirdnames | 10459 | Names with SMB2-illegal characters. `populate.sh` writes them with octal escapes, so the on-disk bytes are exactly what macOS smbfs produces; a listing that decodes them proves Finder parity, which is the strongest assertion CI can make without a Mac. ❌ Don't replace those escapes with the literal characters. |
 | smb-dfs-root | 10456 | DFS namespace root with msdfs link to smb-dfs-target, plus a seeded `Root-File.txt` in the root share itself (guest can't write there) for `resolve` on a DFS share |
 | smb-dfs-target | 10457 | DFS target server with test files (hello.txt, subdir/nested.txt) |

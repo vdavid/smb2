@@ -453,9 +453,11 @@ impl Session {
 ///
 /// Both keys replace whatever an earlier session on this connection left,
 /// including with nothing: a guest or anonymous session has no key the server
-/// shares, so it gets no signing key (a guest one only if the server requires
-/// signing, an anonymous one never) and no staged encryption keys, and the
-/// previous session's go.
+/// shares, so it gets no signing key, even from a server that requires signing
+/// (MS-SMB2 § 3.2.5.3.1: such a session's signing is never required), and
+/// no staged encryption keys, and the previous session's go. A guest
+/// session signed on a signing-required server used to fail at its tree
+/// connect: Samba logged our signature as bad and we refused its reply.
 ///
 /// `anonymous` is the client's own knowledge that it logged in anonymously
 /// (`NtlmAuthenticator::is_anonymous`). MS-SMB2 § 3.2.5.3.1 takes it from
@@ -478,7 +480,7 @@ fn establish(
 ) -> Result<Session> {
     let anonymous = anonymous || flags.is_null();
     let keyed = !flags.is_guest() && !anonymous;
-    let should_sign = keyed || (params.signing_required && !anonymous);
+    let should_sign = keyed;
     let should_encrypt = session_cipher(params, flags, keyed, conn.require_encryption())?.is_some();
 
     conn.install_signing(should_sign.then_some((signing_key, params.signing_algorithm)));
@@ -1875,12 +1877,12 @@ mod tests {
         assert_eq!(conn.key_lengths().1, None);
     }
 
-    /// An anonymous session's signing is never required (§ 3.2.5.3.1), even
-    /// on a server that requires signing: its key is no secret, and the
-    /// server signs nothing for it. And `require_encryption` refuses it, as it
-    /// refuses a session the server flagged `IS_NULL`.
+    /// An anonymous or guest session's signing is never required (§ 3.2.5.3.1),
+    /// even on a server that requires signing: it has no key the server
+    /// shares. And `require_encryption` refuses an anonymous session, as it
+    /// refuses one the server flagged `IS_NULL`.
     #[tokio::test]
-    async fn an_anonymous_session_never_signs_and_cant_meet_required_encryption() {
+    async fn a_keyless_session_never_signs_and_cant_meet_required_encryption() {
         let conn_with = |signing_required| {
             let mut conn = Connection::from_transport(
                 Box::new(MockTransport::new()),
@@ -1902,6 +1904,24 @@ mod tests {
             SessionId(7),
             SessionFlags(0),
             true,
+            vec![0x11; 16],
+            None,
+        )
+        .unwrap();
+        assert!(!session.should_sign);
+        assert_eq!(conn.key_lengths().0, None);
+
+        // A guest session is the same: the server requiring signing doesn't
+        // give it a key the server shares (§ 3.2.5.3.1). Signing anyway got
+        // every reply after SESSION_SETUP refused as a bad signature, and
+        // Samba logged ours as bad too.
+        let (mut conn, params) = conn_with(true);
+        let session = establish(
+            &mut conn,
+            &params,
+            SessionId(7),
+            SessionFlags(SessionFlags::IS_GUEST),
+            false,
             vec![0x11; 16],
             None,
         )
