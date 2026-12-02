@@ -6,6 +6,8 @@
 Pure-Rust SMB2/3 for talking to a file share over the network. No `libsmbclient`, no FFI, no mounting. Async on
 tokio or smol, and faster than the native macOS SMB client on uploads, downloads, listings, and deletes.
 
+Used in production by [Cmdr](https://getcmdr.com), a fast, keyboard-first file manager for macOS, to reach NAS shares faster than macOS's own SMB client does.
+
 This repo ships two crates:
 
 | Crate | What it is | Page |
@@ -28,7 +30,7 @@ minor version bump, and the changelog always says so.
 
 ## Sister projects
 
-- [Cmdr](https://github.com/getcmdr/cmdr): an extremely fast, keyboard-driven two-pane file manager for macOS that uses `smb2` for SMB access.
+- [Cmdr](https://getcmdr.com): an extremely fast, keyboard-driven two-pane file manager for macOS that uses `smb2` for SMB access.
 - [mtp-rs](https://github.com/vdavid/mtp-rs): the same idea for MTP, so a phone or camera is reachable without
   `libmtp`.
 
