@@ -363,6 +363,8 @@ discover a new pitfall that involves 2+ modules, add it to this list.
 
 43. **A resumed download vouches only for bytes the caller got, from the version it first opened** ✅ -- Pitfall 36 for the read side: `FileDownload::checkpoint` and `resume_file_download` carry a download across a dropped connection, and a wrong offset or an unchecked file splices two versions into one local copy, silently. So every download opens like a reader (`open_and_name`, `OpenFor::Reading`, the identity in the same compound), the resume runs the reader's own `FileVersion::change_to` and refuses with `Error::FileChanged` before any READ, and the checkpoint keeps the first open's version through every resume. ❌ The offset counts what `next_chunk` returned, never what arrived: a chunk off the wire waits in `ready` (cancel safety), and READs answered out of order wait in their guards. And ❌ a chunk already in hand when the download fails is handed out before the error, never dropped: a revival fails the NEXT READ's send, and dropping the chunk then left a checkpoint 512 KiB ahead of the caller. Spans `client/stream.rs` + `client/reopen.rs` + `client/resolve.rs` + `client/mod.rs`; see `client/CLAUDE.md` § Resuming a download.
 
+44. **Whether a session is anonymous is the client's to know, not the server's to say** ✅ -- An empty username and password log in with the anonymous NTLM AUTHENTICATE (MS-NLMP § 3.1.5.1.2), whose key is no secret (its base key is all zeros), and Samba grants it with no `IS_NULL` flag, which MS-SMB2 § 3.3.5.5.3 makes a MAY. Reading the flags alone, the client took it for a keyed session: it signed, and under `server smb encrypt = desired` (`ENCRYPT_DATA`) it encrypted, and Samba hangs up at the first encrypted request from an anonymous session (§ 3.3.5.2.9). So `NtlmAuthenticator::is_anonymous` goes to `session.rs` `establish`, which neither signs nor encrypts nor keeps a key for it (§ 3.2.5.3.1). The same goes for encryption on a guest session, which the client MUST NOT encrypt (§ 3.2.4.1.8). ❌ Don't let `ENCRYPT_DATA` turn on encryption for a session that shares no key with the server. Two Samba limits remain, server-side (Samba 4.20.6): under `desired` it encrypts its own replies to an anonymous session (`smbclient -N` can't read them either), and it exits on an async reply to a guest session. Spans `auth/ntlm.rs` + `client/session.rs`; see `client/CLAUDE.md` § Session setup flow and § Encryption.
+
 ## Testing
 
 See `tests/CLAUDE.md` for the full testing guide. Quick reference:
@@ -379,7 +381,7 @@ starts one container rather than 16.
 
 ### Docker test containers
 
-27 Samba containers in `tests/docker/internal/`, exercising the full protocol stack:
+29 Samba containers in `tests/docker/internal/`, exercising the full protocol stack:
 
 | Container             | Port  | What it tests                                 |
 |-----------------------|-------|-----------------------------------------------|
@@ -387,6 +389,8 @@ starts one container rather than 16.
 | smb-auth              | 10446 | NTLM authentication; also a hidden `archive$` share for `list_shares_with` |
 | smb-auth-smb302       | 10470 | smb-auth capped at SMB 3.0.2 (compose `--option`): an honest negotiation below 3.1.1 validates |
 | smb-auth-smb21        | 10471 | smb-auth capped at SMB 2.1: the same, and `require_encryption` refuses it |
+| smb-anonymous         | 10472 | `map to guest = never`: only an anonymous login reaches the guest share, and it never signs or encrypts |
+| smb-guest-desired     | 10473 | `map to guest = bad user` + `server smb encrypt = desired`: a guest session flagged `ENCRYPT_DATA` stays in the clear |
 | smb-encryption-desired | 10469 | Default dialects, `server smb encrypt = desired`: a rewritten NEGOTIATE (through an in-test proxy) fails the negotiation check, and `require_encryption` refuses it |
 | smb-signing           | 10447 | Mandatory signing (server rejects unsigned)   |
 | smb-signing-hmac      | 10468 | SMB 3.1.1 signed with HMAC-SHA256 only: the client signs with the server's pick from `SMB2_SIGNING_CAPABILITIES` |

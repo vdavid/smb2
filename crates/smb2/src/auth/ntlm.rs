@@ -118,6 +118,8 @@ pub struct NtlmAuthenticator {
     challenge_bytes: Option<Vec<u8>>,
     /// The exported session key, available after authenticate().
     session_key: Option<Vec<u8>>,
+    /// Whether authenticate() sent the anonymous AUTHENTICATE_MESSAGE.
+    anonymous: bool,
     /// Override for the client challenge (for testing with known values).
     #[cfg(test)]
     test_client_challenge: Option<[u8; 8]>,
@@ -137,6 +139,7 @@ impl NtlmAuthenticator {
             negotiate_bytes: None,
             challenge_bytes: None,
             session_key: None,
+            anonymous: false,
             #[cfg(test)]
             test_client_challenge: None,
             #[cfg(test)]
@@ -315,6 +318,7 @@ impl NtlmAuthenticator {
             false,
         );
         self.session_key = Some(exported_session_key);
+        self.anonymous = true;
         trace!(
             "ntlm: anonymous authenticate message built, len={}",
             msg.len()
@@ -342,6 +346,16 @@ impl NtlmAuthenticator {
     /// Get the session key (available after authenticate()).
     pub fn session_key(&self) -> Option<&[u8]> {
         self.session_key.as_deref()
+    }
+
+    /// Whether authenticate() logged in anonymously (empty username and
+    /// password). The session is then anonymous whatever the server's
+    /// session flags say: MS-SMB2 § 3.2.5.3.1 takes that from the client's
+    /// own security subsystem, and a server MAY leave `IS_NULL` unset
+    /// (Samba does). Its session key is no secret, since the base key it
+    /// travels under is all zeros.
+    pub fn is_anonymous(&self) -> bool {
+        self.anonymous
     }
 
     /// Get the timestamp to use. If the challenge contains MsvAvTimestamp, use it.
@@ -1211,6 +1225,7 @@ mod tests {
         );
         assert_eq!(auth.session_key(), Some(&TEST_RANDOM_SESSION_KEY[..]));
         assert_eq!(msg.len(), key_offset + key_len);
+        assert!(auth.is_anonymous());
     }
 
     /// A password with no username is not an anonymous login.
@@ -1226,6 +1241,7 @@ mod tests {
         let flags = u32::from_le_bytes(msg[60..64].try_into().unwrap());
         assert_eq!(flags & NTLMSSP_NEGOTIATE_ANONYMOUS, 0);
         assert!(field(&msg, 20).0 > 0, "NtChallengeResponse");
+        assert!(!auth.is_anonymous());
     }
 
     #[test]

@@ -34,6 +34,25 @@ services:
     ports:
       - "${SMB_BIND_ADDR:-127.0.0.1}:10471:445"
 
+  smb-anonymous:
+    build:
+      context: smb-anonymous
+    ports:
+      - "${SMB_BIND_ADDR:-127.0.0.1}:10472:445"
+
+  # smb-anonymous with bad users mapped to guest and `server smb encrypt =
+  # desired`: a guest session comes back flagged ENCRYPT_DATA, and a client
+  # holding no key the server shares must not encrypt. Samba 4.20 itself fails
+  # here on anything it answers async (a FLUSH): it tries to encrypt that reply
+  # with the guest session's missing key and exits with
+  # NT_STATUS_ENCRYPTION_FAILED. So the test only reads.
+  smb-guest-desired:
+    build:
+      context: smb-anonymous
+    command: ["smbd", "--foreground", "--no-process-group", "--debug-stdout", "--option=map to guest=bad user", "--option=server smb encrypt=desired"]
+    ports:
+      - "${SMB_BIND_ADDR:-127.0.0.1}:10473:445"
+
   smb-signing:
     build:
       context: smb-signing

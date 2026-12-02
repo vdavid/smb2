@@ -634,7 +634,7 @@ Pinned by the `tree.rs` `orphaned_opens` tests.
 4. Receive STATUS_SUCCESS (do NOT include in preauth hash)
 5. Derive signing/encryption keys via SP800-108 KDF
 6. `authenticate_final_response`: prove the STATUS_SUCCESS response before reading its `SessionFlags`
-7. Hand the signing key to the connection (`install_signing`), with `NegotiatedParams::signing_algorithm` (on 3.1.1, the server's pick from the signing context; see `src/crypto/CLAUDE.md`), or `None` for a guest or anonymous session, which also drops a previous session's key
+7. Hand the signing key to the connection (`install_signing`), with `NegotiatedParams::signing_algorithm` (on 3.1.1, the server's pick from the signing context; see `src/crypto/CLAUDE.md`), or `None` for a guest or anonymous session, which also drops a previous session's key (a guest session still signs on a server requiring it; an anonymous one never does, § 3.2.5.3.1)
 8. Hand the encryption keys to the connection (`install_encryption`): active if the session requires encryption, staged for a share that will ask otherwise (§ Encryption)
 
 Step 6 exists because the final response's flags decide whether signing and encryption turn on at all, and nothing
@@ -642,7 +642,11 @@ else checks that response (the receiver only verifies once signing is active). K
 Rules, in order (AGENTS.md pitfall 30):
 
 - **Empty username:** a guest or anonymous login the caller asked for. Nothing to prove; the server's flags stand. With
-  an empty password too, NTLM sends the anonymous AUTHENTICATE (`auth/CLAUDE.md`, "Anonymous login").
+  an empty password too, NTLM sends the anonymous AUTHENTICATE (`auth/CLAUDE.md`, "Anonymous login"), and the session
+  is anonymous whatever the flags say (`NtlmAuthenticator::is_anonymous` → `establish`): it never signs, never
+  encrypts, and keeps no key. MS-SMB2 § 3.2.5.3.1 takes "anonymous" from the client's own authentication, since
+  `IS_NULL` is only a server MAY and Samba leaves it unset. ❌ Don't go back to the flags alone: the session then
+  signs and, under `server smb encrypt = desired`, encrypts, and Samba hangs up at the first encrypted request.
 - **Username `Guest` (any ASCII case, exactly), `IS_GUEST` or `IS_NULL`:** accepted, since that's what the name asks for
   (`is_guest_on_purpose`). Consumers log in to guest shares this way, and some servers take the named `Guest` login but
   refuse an anonymous one. Answered with a full session, it's a named account from here on. ❌ Don't widen the match to
@@ -673,6 +677,7 @@ Encryption is activated when the session flags include `ENCRYPT_DATA` or a share
 - **`encrypt_for_share` checks the pin inside the crypto lock**: a pinned clone whose session is gone gets `HandleInvalidated` rather than turning on a later session's keys for a share flag that says nothing about it.
 - Pinned on the low-level path by `session.rs` `a_low_level_tree_connect_to_an_encrypting_share_encrypts` / `..._without_a_cipher_is_refused` and the Docker `encryption_low_level_tree_connect_encrypts_a_share_that_requires_it` (`smb-encryption-aes256` `encrypted`).
 
+- **A guest or anonymous session never encrypts, whatever `ENCRYPT_DATA` says** (`session_cipher`'s `keyed`). It shares no key with the server: a client MUST NOT encrypt for a guest and SHOULD NOT for an anonymous session (MS-SMB2 § 3.2.4.1.8), and Samba sets the flag on both under `server smb encrypt = desired`. Encrypting anyway made Samba hang up at the tree connect. Two Samba limits remain, neither fixable here (Samba 4.20.6, 2026-12-02): it encrypts its own replies to an anonymous session, which no client can read (`smbclient -N` fails the same way), and on a guest session it exits with `NT_STATUS_ENCRYPTION_FAILED` when it answers anything async (a FLUSH, so `write_file`). Pinned by `session.rs` `an_anonymous_login_neither_signs_nor_encrypts_whatever_the_flags_say` / `a_guest_session_flagged_encrypt_data_does_not_encrypt` and the Docker `a_guest_session_flagged_encrypt_data_reads_in_the_clear` (`smb-guest-desired`).
 - **Only a negotiated cipher encrypts** (`NegotiatedParams::cipher`, `Connection.CipherId`): AES-128-CCM on 3.0 / 3.0.2 when the server granted `SMB2_GLOBAL_CAP_ENCRYPTION`, the server's pick on 3.1.1. NEGOTIATE has to send that capability for Samba to pick anything (#32). Without a cipher, `session_keys` derives no encryption keys.
 - **Demanded but not negotiated is an error, never a guess**: a session with `ENCRYPT_DATA` (`session_cipher`) or a share with the encrypt flag on a connection with no cipher fails with `Error::EncryptionUnavailable` (the share is disconnected again). ❌ Don't bring back the AES-128-CCM fallback: the server decrypts nothing with a cipher it never agreed to, and the fallback is what kept the missing capability bit hidden. Below 3.0 both flags mean nothing and are ignored. MS-SMB2 § 3.2.5.5 would have the client ignore a share's flag without a cipher; refusing is the deliberate, safer reading.
 - **Keys** follow `crypto/CLAUDE.md` § Key derivation: the signing key is always 128 bits, and AES-256 keys come from the full Kerberos key. `Session::setup` and `setup_kerberos` both go through `session_keys` with the whole key the authentication produced, so the two can't drift.

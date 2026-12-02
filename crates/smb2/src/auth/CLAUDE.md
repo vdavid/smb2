@@ -100,7 +100,9 @@ An empty username with an empty password sends the anonymous AUTHENTICATE_MESSAG
 key is 16 zero bytes; with KEY_EXCH the random session key travels encrypted with it, as `smbclient -N` does. Why: an
 NTLMv2 response for the empty user is an unknown user to the server, which Samba's default `map to guest = never`
 refuses with `STATUS_LOGON_FAILURE`, while it grants the anonymous login on `guest ok` shares. ❌ Don't send it for
-`Guest`: some servers take the named `Guest` login but refuse an anonymous one.
+`Guest`: some servers take the named `Guest` login but refuse an anonymous one. `is_anonymous()` reports it, and
+`client/session.rs` `establish` treats the session as anonymous from that alone (no signing, no encryption, no key),
+because Samba answers it without `IS_NULL` (`client/CLAUDE.md` § Session setup flow).
 
 ## Gotchas
 

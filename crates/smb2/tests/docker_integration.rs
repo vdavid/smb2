@@ -9262,3 +9262,85 @@ async fn require_encryption_refuses_the_clear_and_encrypts_unasked() {
         client.delete_file(&tree, &path).await.unwrap();
     }
 }
+
+// ── Logins without a password (smb-anonymous, smb-guest-desired) ─────
+
+/// `map to guest = never`, a `guest ok` share.
+const ANONYMOUS_ADDR: &str = "127.0.0.1:10472";
+/// `map to guest = bad user` and `server smb encrypt = desired`.
+const GUEST_DESIRED_ADDR: &str = "127.0.0.1:10473";
+
+fn passwordless_login(addr: &str, username: &str) -> ClientConfig {
+    ClientConfig {
+        addr: addr.to_string(),
+        timeout: TIMEOUT,
+        username: username.to_string(),
+        password: String::new(),
+        compression: false,
+        ..Default::default()
+    }
+}
+
+/// An empty username and password is the anonymous login of MS-NLMP
+/// § 3.1.5.1.2, which a `map to guest = never` Samba grants on a `guest ok`
+/// share (an empty-user NTLMv2 login got `STATUS_LOGON_FAILURE` there).
+/// Samba answers it with no `IS_NULL`, and the client still knows the session
+/// is anonymous: it doesn't sign, and `require_encryption`, which an
+/// anonymous session can't meet, refuses it.
+#[tokio::test]
+#[ignore]
+async fn an_anonymous_login_reaches_a_guest_share_on_a_server_mapping_no_one_to_guest() {
+    let _ = env_logger::try_init();
+    let mut client = SmbClient::connect(passwordless_login(ANONYMOUS_ADDR, ""))
+        .await
+        .expect("the anonymous login is granted");
+    assert!(!client.session().should_sign);
+    assert!(!client.session().should_encrypt);
+
+    let shares = client.list_shares().await.expect("anonymous share listing");
+    assert!(shares.iter().any(|s| s.name == "public"), "{shares:?}");
+
+    let mut tree = client.connect_share("public").await.unwrap();
+    let path = "anonymous-login.txt";
+    client.write_file(&tree, path, b"anyone").await.unwrap();
+    assert_eq!(client.read_file(&mut tree, path).await.unwrap(), b"anyone");
+    let listing = client.list_directory(&mut tree, "").await.unwrap();
+    assert!(listing.iter().any(|e| e.name == path));
+    client.delete_file(&tree, path).await.unwrap();
+
+    match SmbClient::connect(ClientConfig {
+        require_encryption: true,
+        ..passwordless_login(ANONYMOUS_ADDR, "")
+    })
+    .await
+    {
+        Err(smb2::Error::EncryptionRequired) => {}
+        other => panic!("expected EncryptionRequired, got {:?}", other.map(|_| ())),
+    }
+}
+
+/// `server smb encrypt = desired` flags a guest session `ENCRYPT_DATA`, but a
+/// guest session has no key the server shares, so the client stays in the
+/// clear (MS-SMB2 § 3.2.4.1.8). Encrypting with a key of its own, the server
+/// hung up at the tree connect. Reads only: Samba exits on a FLUSH here (the
+/// compose file says why).
+#[tokio::test]
+#[ignore]
+async fn a_guest_session_flagged_encrypt_data_reads_in_the_clear() {
+    let _ = env_logger::try_init();
+    let mut client = SmbClient::connect(passwordless_login(GUEST_DESIRED_ADDR, "Guest"))
+        .await
+        .expect("the guest login is granted");
+    assert!(!client.session().should_encrypt);
+    let mut tree = client.connect_share("public").await.unwrap();
+    assert!(!client.connection_for(&tree).unwrap().should_encrypt());
+    let listing = client.list_directory(&mut tree, "").await.unwrap();
+    assert!(
+        listing.iter().any(|e| e.name == "seeded.txt"),
+        "{listing:?}"
+    );
+    assert_eq!(
+        client.read_file(&mut tree, "seeded.txt").await.unwrap(),
+        b"seeded\n"
+    );
+}

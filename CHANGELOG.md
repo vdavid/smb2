@@ -5,6 +5,13 @@ All notable changes to smb2 will be documented in this file.
 The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/), and we use
 [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A login with no username and no password is anonymous, as `smbclient -N`.** It used to send an NTLMv2 response computed for an empty user, which Samba's default `map to guest = never` refuses with `STATUS_LOGON_FAILURE`, so a share with `guest ok = yes` was unreachable unless the server also mapped bad users to guest. It now sends the anonymous AUTHENTICATE of MS-NLMP § 3.1.5.1.2 (no user, empty NT response, `NTLMSSP_NEGOTIATE_ANONYMOUS`, no MIC), which those servers grant. A login named `Guest` still sends NTLMv2, for servers that take the named `Guest` login but refuse an anonymous one. Thanks to Massimiliano Torromeo for the fix (#57).
+- **An anonymous session never signs or encrypts, and neither guests nor anonymous sessions encrypt on a server that merely prefers it.** Samba answers an anonymous login without the `IS_NULL` flag, so the client took it for a full session and signed it with a key that's no secret. And under `server smb encrypt = desired` a guest or anonymous session comes back flagged `ENCRYPT_DATA`, which the client honored with a key the server doesn't share, so Samba hung up at the first tree connect: a guest share on such a server was unreachable. The client now knows by itself that it logged in anonymously, and a session without a shared key stays in the clear. `require_encryption` refuses an anonymous login, as it already refused a guest one. Two limits are Samba's own and remain: under `desired` it encrypts its replies to an anonymous session, which no client can read (`smbclient -N` fails the same way), and it drops a guest session when it answers a FLUSH, so writes there still fail.
+
 ## [0.43.3] - 2026-12-02
 
 ### Fixed
@@ -25,9 +32,6 @@ The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/),
 ## [0.43.2] - 2026-11-28
 
 ### Fixed
-
-- **A login with no username and no password is anonymous, as `smbclient -N`.** It used to send an NTLMv2 response computed for an empty user, which Samba's default `map to guest = never` refuses with `STATUS_LOGON_FAILURE`, so a share with `guest ok = yes` was unreachable unless the server also mapped bad users to guest. It now sends the anonymous AUTHENTICATE of MS-NLMP § 3.1.5.1.2 (no user, empty NT response, `NTLMSSP_NEGOTIATE_ANONYMOUS`, no MIC), which those servers grant. A login named `Guest` still sends NTLMv2, for servers that take the named `Guest` login but refuse an anonymous one.
-
 - **A compressed response that decodes short is refused.** A server's compression header names the decoded size, and a stream that came up short used to come back as a truncated message, parsed as if it were whole. It now fails with `Error::InvalidData`. The decoder also writes straight after the uncompressed header now, so there's no second buffer to copy from.
 
 ### Dependencies

@@ -233,6 +233,7 @@ impl Session {
             &params,
             session_id,
             setup_resp2.session_flags,
+            auth.is_anonymous(),
             signing_key,
             encryption,
         )?;
@@ -429,6 +430,7 @@ impl Session {
             &params,
             session_id,
             setup_resp.session_flags,
+            false,
             signing_key,
             encryption,
         )?;
@@ -451,19 +453,33 @@ impl Session {
 ///
 /// Both keys replace whatever an earlier session on this connection left,
 /// including with nothing: a guest or anonymous session has no key the server
-/// shares, so it gets no signing key (unless the server requires signing) and
-/// no staged encryption keys, and the previous session's go.
+/// shares, so it gets no signing key (a guest one only if the server requires
+/// signing, an anonymous one never) and no staged encryption keys, and the
+/// previous session's go.
+///
+/// `anonymous` is the client's own knowledge that it logged in anonymously
+/// (`NtlmAuthenticator::is_anonymous`). MS-SMB2 § 3.2.5.3.1 takes it from
+/// there, not from the server: `IS_NULL` is only a MAY (§ 3.3.5.5.3), and
+/// Samba answers an anonymous login with no flag at all. ❌ Don't decide it
+/// from the flags alone: a session believed keyed signs and, under `server
+/// smb encrypt = desired`, encrypts, and Samba drops the connection at the
+/// first encrypted request (§ 3.3.5.2.9). Known limit, the server's and not
+/// ours: Samba 4.20 under `desired` still encrypts its own replies to an
+/// anonymous session, which no client can read (`smbclient -N` fails the same
+/// way), so no client reaches such a server anonymously.
 fn establish(
     conn: &mut Connection,
     params: &NegotiatedParams,
     session_id: SessionId,
     flags: SessionFlags,
+    anonymous: bool,
     signing_key: Vec<u8>,
     encryption: Option<EncryptionKeys>,
 ) -> Result<Session> {
-    let keyed = !flags.is_guest() && !flags.is_null();
-    let should_sign = params.signing_required || keyed;
-    let should_encrypt = session_cipher(params, flags, conn.require_encryption())?.is_some();
+    let anonymous = anonymous || flags.is_null();
+    let keyed = !flags.is_guest() && !anonymous;
+    let should_sign = keyed || (params.signing_required && !anonymous);
+    let should_encrypt = session_cipher(params, flags, keyed, conn.require_encryption())?.is_some();
 
     conn.install_signing(should_sign.then_some((signing_key, params.signing_algorithm)));
     // `session_keys` derives encryption keys exactly when the connection has
@@ -528,10 +544,18 @@ fn session_keys(
 /// (no cipher, or a guest or anonymous session, which has no keys) fails with
 /// [`Error::EncryptionRequired`].
 ///
+/// `keyed` is false for a guest or anonymous session ([`establish`] decides
+/// it). Such a session ignores `ENCRYPT_DATA`: it shares no key with the
+/// server, a client MUST NOT encrypt for a guest and SHOULD NOT for an
+/// anonymous session (MS-SMB2 § 3.2.4.1.8), and a server SHOULD drop the
+/// connection if it does (§ 3.3.5.2.9). Samba sets the flag on both under
+/// `server smb encrypt = desired`, and does drop it.
+///
 /// Reads the session flags, so only after [`authenticate_final_response`].
 fn session_cipher(
     params: &NegotiatedParams,
     flags: SessionFlags,
+    keyed: bool,
     required: bool,
 ) -> Result<Option<Cipher>> {
     let smb3 = matches!(
@@ -540,7 +564,7 @@ fn session_cipher(
     );
     if required {
         return match params.cipher {
-            Some(cipher) if smb3 && !flags.is_guest() && !flags.is_null() => Ok(Some(cipher)),
+            Some(cipher) if smb3 && keyed => Ok(Some(cipher)),
             _ => {
                 debug!(
                     "session: encryption is required but this session can't encrypt, refusing, \
@@ -551,7 +575,7 @@ fn session_cipher(
             }
         };
     }
-    if !(smb3 && flags.encrypt_data()) {
+    if !(smb3 && keyed && flags.encrypt_data()) {
         return Ok(None);
     }
     match params.cipher {
@@ -1569,12 +1593,12 @@ mod tests {
 
         for dialect in [Dialect::Smb3_0, Dialect::Smb3_0_2, Dialect::Smb3_1_1] {
             assert_eq!(
-                session_cipher(&params(dialect, ccm), plain, true).unwrap(),
+                session_cipher(&params(dialect, ccm), plain, true, true).unwrap(),
                 Some(Cipher::Aes128Ccm),
                 "{dialect:?}: the server didn't ask, the session encrypts anyway"
             );
             assert_eq!(
-                session_cipher(&params(dialect, ccm), plain, false).unwrap(),
+                session_cipher(&params(dialect, ccm), plain, true, false).unwrap(),
                 None
             );
         }
@@ -1592,7 +1616,8 @@ mod tests {
                 SessionFlags(SessionFlags::IS_NULL),
             ),
         ] {
-            match session_cipher(&params, flags, true) {
+            let keyed = !flags.is_guest() && !flags.is_null();
+            match session_cipher(&params, flags, keyed, true) {
                 Err(e @ Error::EncryptionRequired) => {
                     assert_eq!(e.kind(), crate::ErrorKind::Unsupported, "{what}");
                 }
@@ -1787,6 +1812,116 @@ mod tests {
             .await
             .unwrap();
             assert!(!session.should_sign);
+        }
+    }
+
+    // ── An anonymous login is anonymous whatever the flags say ──
+
+    /// Samba answers an anonymous login with neither `IS_NULL` nor `IS_GUEST`
+    /// (a server MAY leave `IS_NULL` unset, MS-SMB2 § 3.3.5.5.3) and signs
+    /// nothing for it, and with `server smb encrypt = desired` it sets
+    /// `ENCRYPT_DATA` too. The client knows it logged in anonymously, so it
+    /// neither signs nor encrypts and keeps no keys (§ 3.2.5.3.1,
+    /// § 3.2.4.1.8). Its key is no secret (the base key is all zeros), so
+    /// signing proves nothing, and a server SHOULD disconnect on an encrypted
+    /// request from an anonymous session (§ 3.3.5.2.9); Samba does.
+    #[tokio::test]
+    async fn an_anonymous_login_neither_signs_nor_encrypts_whatever_the_flags_say() {
+        for flags in [
+            0,
+            SessionFlags::ENCRYPT_DATA,
+            SessionFlags::IS_NULL | SessionFlags::ENCRYPT_DATA,
+        ] {
+            for dialect in [Dialect::Smb3_0_2, Dialect::Smb3_1_1] {
+                let (session, conn) = setup_with_cipher(
+                    dialect,
+                    None,
+                    granted_cipher(dialect),
+                    "",
+                    "",
+                    SessionFlags(flags),
+                    Final::Unsigned,
+                )
+                .await;
+                let session = session.unwrap();
+                let what = format!("{dialect:?}, flags {flags:#x}");
+                assert!(!session.should_sign, "{what}");
+                assert!(!session.should_encrypt, "{what}");
+                assert!(!conn.should_encrypt(), "{what}");
+                assert_eq!(conn.key_lengths(), (None, None), "{what}");
+            }
+        }
+    }
+
+    /// A guest session has no key the server shares, so `ENCRYPT_DATA` on one
+    /// can't be honored (a client MUST NOT encrypt for a guest, § 3.2.4.1.8):
+    /// it carries on in the clear rather than encrypting with a key the server
+    /// doesn't have.
+    #[tokio::test]
+    async fn a_guest_session_flagged_encrypt_data_does_not_encrypt() {
+        let (session, conn) = setup_with_cipher(
+            Dialect::Smb3_1_1,
+            None,
+            granted_cipher(Dialect::Smb3_1_1),
+            "Guest",
+            "",
+            SessionFlags(SessionFlags::IS_GUEST | SessionFlags::ENCRYPT_DATA),
+            Final::Unsigned,
+        )
+        .await;
+        let session = session.unwrap();
+        assert!(!session.should_encrypt);
+        assert!(!conn.should_encrypt());
+        assert_eq!(conn.key_lengths().1, None);
+    }
+
+    /// An anonymous session's signing is never required (§ 3.2.5.3.1), even
+    /// on a server that requires signing: its key is no secret, and the
+    /// server signs nothing for it. And `require_encryption` refuses it, as it
+    /// refuses a session the server flagged `IS_NULL`.
+    #[tokio::test]
+    async fn an_anonymous_session_never_signs_and_cant_meet_required_encryption() {
+        let conn_with = |signing_required| {
+            let mut conn = Connection::from_transport(
+                Box::new(MockTransport::new()),
+                Box::new(MockTransport::new()),
+                "test-server",
+            );
+            set_test_params(&mut conn, Dialect::Smb3_1_1);
+            let mut params = conn.params().unwrap();
+            params.signing_required = signing_required;
+            params.cipher = granted_cipher(Dialect::Smb3_1_1);
+            conn.set_test_params(params.clone());
+            (conn, params)
+        };
+
+        let (mut conn, params) = conn_with(true);
+        let session = establish(
+            &mut conn,
+            &params,
+            SessionId(7),
+            SessionFlags(0),
+            true,
+            vec![0x11; 16],
+            None,
+        )
+        .unwrap();
+        assert!(!session.should_sign);
+        assert_eq!(conn.key_lengths().0, None);
+
+        let (mut conn, params) = conn_with(false);
+        conn.set_require_encryption(true);
+        match establish(
+            &mut conn,
+            &params,
+            SessionId(7),
+            SessionFlags(0),
+            true,
+            vec![0x11; 16],
+            None,
+        ) {
+            Err(Error::EncryptionRequired) => {}
+            other => panic!("expected EncryptionRequired, got {other:?}"),
         }
     }
 
