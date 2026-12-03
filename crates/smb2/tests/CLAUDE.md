@@ -31,14 +31,25 @@ Two rules when adding one, both learned the hard way:
 
 ## Integration tests (`tests/integration.rs`)
 
-Real-server tests against David's NAS and Pi. Marked `#[ignore]` — skipped by `cargo test`, run with:
+Real-server tests against David's NAS and Pi. Marked `#[ignore]` — skipped by `cargo test`. **Opt-in, never part of
+the release gate:** `just check-live` runs the Docker suites only, and `just check-live-nas` adds these. Or directly:
 
 ```sh
 cargo test -p smb2 --test integration -- --ignored --nocapture
 ```
 
 **Requirements:**
-- QNAP NAS at 192.168.1.111 (NTLM auth, SMB 3.1.1, AES-GMAC signing)
+- QNAP NAS at 192.168.1.111 (NTLM auth, SMB 3.1.1, AES-GMAC signing), with a **scratch share** named by
+  `SMB2_TEST_NAS_SHARE` (default `smb2-scratch`). Every NAS test connects there and nowhere else; it writes, renames,
+  and deletes at its root. ❌ Never `naspi`, the NAS's main share (`nas_share()` refuses it): the suite used to write
+  `smb2_test_*` files there on every release (getcmdr/cmdr#1512).
+  - **One-time manual step, not yet done (2026-12-04):** create the share in QTS (Control Panel → Privilege → Shared
+    Folders → Create → Shared Folder), name `smb2-scratch`, on an **unencrypted** volume (the `naspi` share boots
+    locked, see `infra/nas/CLAUDE.md`), `david` read/write. QTS generates `smb.conf` and rewrites it, so a hand-added
+    section doesn't stick, and creating a share through `qcli` or the web API needs a TOTP login, so agents can't do
+    it unattended. Until it exists, every NAS test fails at tree connect with `STATUS_BAD_NETWORK_NAME`.
+  - The macOS interop tests and `micro_benchmark_smb2_vs_native` want that share mounted too:
+    `SMB2_TEST_NAS_MOUNT=/Volumes/smb2-scratch`.
 - Raspberry Pi at 192.168.1.150, share `PiHDD`, user `david`, SMB 3.1.1 signed (verified 2026-08-08). It took guest
   sessions on Debian buster and takes a real account on Debian 13 trixie / Samba 4.22.10, so a test here needs a
   password. `docs/notes/samba-4.9-compound-write-crash.md` records the compound-write panic the old Samba 4.9.5 had
@@ -54,11 +65,22 @@ cargo test -p smb2 --test integration -- --ignored --nocapture
   an `Added`.
 - **Gear that is absent skips, it does not fail.** `skip_unless!` prints what is missing and returns. The AWS Windows
   AD DC is an on-demand EC2 instance (Samba's AD DC doesn't run on macOS, so there's no Docker KDC), and panicking on
-  it left `just check-live` permanently red, which is how a suite stops being read.
+  it left the live suite permanently red, which is how a suite stops being read.
 
 **What they cover:** Connect, negotiate, auth (NTLM + guest), tree connect, list directory, read/write/delete file, stat, create/delete directory, compound read/write, pipelined I/O, streaming download/upload with progress, reconnect, share enumeration, file watching, disk space, rename, and filenames carrying characters SMB2 forbids (`nas_stores_an_illegal_name_the_way_macos_does`, against real QNAP firmware rather than a container). Also a micro-benchmark comparing smb2 vs native macOS SMB.
 
-These are secondary validation — the primary safety net is the unit tests and (soon) Docker tests. Contributors without NAS hardware can skip these.
+These are secondary validation — the primary safety net is the unit tests and the Docker suites. Contributors without NAS hardware can skip these.
+
+**What only real hardware covers** (why the opt-in suite still exists; everything else here has a Docker equivalent):
+
+- QNAP firmware behavior: the stacked CHANGE_NOTIFY and long-poll refresh tests, ECHO under load, `streams_depot`
+  streams (the `smb-fruit` fixture runs `streams_xattr`, which refuses a stream past 64 KiB), and the Finder-tag
+  deletion quirk (`nas_keeps_a_finder_tag_it_says_it_deleted`).
+- macOS interop: xattrs and FinderInfo read back through a real `/Volumes` mount, and illegal-name mapping checked
+  against real QNAP firmware (the `smb-weirdnames` fixture seeds the bytes, it doesn't prove macOS writes them).
+- Latency and throughput on a real LAN: the micro-benchmarks, pipelined and streamed transfer timing.
+- Kerberos against a Windows AD DC (AWS, skips when not configured).
+- The Pi adds real Samba 4.22 on ARM; little that the Samba 4.20 fixtures don't already cover.
 
 ## Wire format captures (`tests/wire_format_captures.rs`)
 
@@ -229,10 +251,12 @@ Both harnesses bind their ports to **127.0.0.1 only** (`${SMB_BIND_ADDR:-127.0.0
 |---|---|---|
 | `cargo test` | Unit tests only (~555) | Nothing |
 | `just check` | fmt + clippy + unit tests + doc | Nothing |
-| `cargo test -p smb2 --test integration -- --ignored` | Real NAS/Pi tests | NAS + Pi + .env |
-| `cargo test -p smb2 --test wire_format_captures -- --ignored` | Wire format vs real server | NAS + .env |
+| `cargo test -p smb2 --test integration -- --ignored` | Real NAS/Pi tests | NAS scratch share + Pi + .env |
+| `cargo test -p smb2 --test wire_format_captures -- --ignored` | Wire format vs real server (negotiate only, writes nothing) | NAS |
 | `just test-docker` | Docker integration tests | Docker |
 | `just test-consumer` | Consumer integration tests | Docker |
+| `just check-live` | The release gate: `check` + `test-docker` + `test-consumer` + `test-cli-e2e` | Docker |
+| `just check-live-nas` | `check-live` + the real NAS/Pi tests (opt-in) | Docker + NAS scratch share + Pi + .env |
 
 ## AWS integration tests (Kerberos)
 

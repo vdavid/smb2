@@ -21,6 +21,8 @@
 #   Composite commands:
 #     check       - Run fast checks: fmt-check, clippy, test, doc (default)
 #     check-all   - Run all checks including audit and deny
+#     check-live  - The release gate: check + every Docker-backed suite (no real server)
+#     check-live-nas - check-live + real NAS and Pi tests (opt-in, scratch share only)
 #     fix         - Auto-fix formatting and clippy warnings
 #
 #   Utility commands:
@@ -71,7 +73,7 @@ test:
     @cargo test --all-features --quiet
     @echo "[+] Tests passed"
 
-# Run integration tests against real SMB servers (requires NAS + Pi on LAN)
+# Run integration tests against real SMB servers (requires NAS + Pi on LAN, and the NAS scratch share; see crates/smb2/tests/CLAUDE.md)
 test-integration:
     @echo "[*] Running integration tests..."
     @cargo test -p smb2 --test integration -- --ignored --quiet
@@ -186,10 +188,16 @@ check: toolchain-fresh fmt-check clippy test doc
     @echo ""
     @echo "[+] All fast checks passed!"
 
-# Run fast checks + integration tests against real servers
-check-live: check test-integration
+# The release gate: fast checks + every Docker-backed suite. Needs Docker, no real server.
+# The suites run one after another on purpose: each one's stop.sh takes down every fixture.
+check-live: check test-docker test-consumer test-cli-e2e
     @echo ""
-    @echo "[+] All checks + integration tests passed!"
+    @echo "[+] All checks + Docker integration tests passed!"
+
+# Opt-in: the release gate plus the real NAS and Pi. NAS tests write only to SMB2_TEST_NAS_SHARE (a scratch share).
+check-live-nas: check-live test-integration
+    @echo ""
+    @echo "[+] All checks + Docker + real-hardware integration tests passed!"
 
 # Run all checks including slow ones: check + msrv + audit + deny
 check-all: check msrv audit deny

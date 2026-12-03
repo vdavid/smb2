@@ -8,7 +8,8 @@
 //! cargo test -p smb2 --test wire_format_captures -- --ignored
 //! ```
 //!
-//! Required: a NAS at 192.168.1.111:445 with an SMB share named "naspi".
+//! Required: a NAS at 192.168.1.111:445. Read-only: these only negotiate, so
+//! they connect to no share and write nothing.
 
 use smb2::msg::header::{Header, PROTOCOL_ID};
 use smb2::msg::negotiate::{

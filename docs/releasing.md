@@ -12,7 +12,7 @@ Publishing is manual — no CI automation.
 - A crates.io API token configured via `cargo login`
 - `cargo-audit` and `cargo-deny` installed (`just install-tools` if you haven't)
 - Docker running locally (the Docker integration suites are part of the pre-release gate)
-- Optional: a NAS + Pi reachable via the credentials in `.env` for `just check-live` against real hardware
+- Optional: a NAS (with its scratch share) + Pi reachable via the credentials in `.env` for `just check-live-nas`
 
 ## Versioning
 
@@ -62,9 +62,8 @@ that shouldn't ship, or an `include_str!`/`include_bytes!` that reaches outside 
    ships.
    ```bash
    just check-all          # fmt, clippy, unit tests, doc, MSRV, audit, deny
-   just test-docker        # Docker SMB integration suite (~30 s)
-   just test-consumer      # consumer-facing harness suite (~30 s)
-   just check-live         # real-hardware integration tests (NAS + Pi, ~6 s) — if your .env is set up
+   just check-live         # the release gate: Docker, consumer, and CLI e2e suites (~1.5 min, Docker only)
+   just check-live-nas     # optional: + real NAS (scratch share) and Pi tests, if your .env is set up
    ```
 5. **Commit and tag**. Use the `Release X.Y.Z — <one-line summary>` title style established by previous releases.
    Tag the workspace release with the **library** version, since that's the contract consumers track; a CLI-only

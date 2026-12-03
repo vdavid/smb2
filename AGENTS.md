@@ -16,7 +16,8 @@ one commit and get checked together.
 Run these from the repo root.
 
 - `just`: Fast checks: format, lint, test, doc (~2s)
-- `just check-live`: Fast checks + integration tests on real servers (~6s)
+- `just check-live`: The release gate: fast checks + every Docker-backed suite (`test-docker`, `test-consumer`, `test-cli-e2e`). Needs Docker, no real server (~1.5 min)
+- `just check-live-nas`: `check-live` + the real NAS and Pi tests (opt-in; NAS writes go only to the `SMB2_TEST_NAS_SHARE` scratch share, see `crates/smb2/tests/CLAUDE.md`)
 - `just fix`: Auto-fix formatting and clippy warnings
 - `just check-all`: Include MSRV check, security audit, and license check
 - `just test-consumer`: Consumer integration tests (needs Docker, ~30s)
@@ -371,7 +372,7 @@ See `tests/CLAUDE.md` for the full testing guide. Quick reference:
 
 - `cargo test` — unit tests (~1,000), no server needed
 - `just check` — fmt + clippy + tests + doc
-- `cargo test -p smb2 --test integration -- --ignored` — real NAS/Pi tests (needs `.env`)
+- `cargo test -p smb2 --test integration -- --ignored` — real NAS/Pi tests, opt-in (needs `.env` and the NAS scratch share)
 - `just test-docker` — Docker container tests, then the smol suite on a smol-only build (needs Docker, ~28s locally)
 - `just test-consumer` — Consumer integration tests (needs Docker, ~30s locally)
 - `just test-cli-e2e` — the CLI binary against the `smb-auth` fixture (needs Docker, ~2s locally)

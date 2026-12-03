@@ -15,7 +15,8 @@ use smb2::client::{list_shares, ClientConfig, Connection, Session, SmbClient, Tr
 // access replaced by a real account) every Pi test in this file started failing
 // at connect and stayed that way. A host that moves should be a one-line edit.
 
-/// The NAS: a QNAP TS-464 on the LAN, share `naspi`.
+/// The NAS: a QNAP TS-464 on the LAN. Tests reach it only through
+/// [`nas_share`], a scratch share of its own.
 const NAS_ADDR: &str = "192.168.1.111:445";
 /// The Pi: a Raspberry Pi 4 on Debian trixie, share `PiHDD`.
 const PI_ADDR: &str = "192.168.1.150:445";
@@ -56,6 +57,23 @@ fn nas_password() -> String {
     std::env::var("SMB2_TEST_NAS_PASSWORD").expect(
         "SMB2_TEST_NAS_PASSWORD not set. Copy .env.example to .env and fill in your password.",
     )
+}
+
+/// The NAS share every test here uses: `SMB2_TEST_NAS_SHARE`, default
+/// `smb2-scratch`.
+///
+/// These tests write, rename, and delete at the share's root, so they get a
+/// share that holds nothing else. ❌ Never point it at `naspi`, David's main
+/// share: the suite used to write `smb2_test_*` files there on every release.
+/// Refused here so a stray `.env` can't bring that back.
+fn nas_share() -> String {
+    let share = env_opt("SMB2_TEST_NAS_SHARE").unwrap_or_else(|| "smb2-scratch".to_string());
+    assert!(
+        !share.eq_ignore_ascii_case("naspi"),
+        "SMB2_TEST_NAS_SHARE is `naspi`, the NAS's main share. Point it at a scratch share \
+         (see crates/smb2/tests/CLAUDE.md)."
+    );
+    share
 }
 
 /// Take a value a test needs, or skip the test saying what is missing.
@@ -119,8 +137,8 @@ async fn connect_and_list_directory_on_real_nas() {
 
     println!("Session ID: {}", session.session_id);
 
-    // Connect to the "naspi" share.
-    let tree = Tree::connect(&mut conn, "naspi")
+    // Connect to the scratch share.
+    let tree = Tree::connect(&mut conn, &nas_share())
         .await
         .expect("tree connect failed");
 
@@ -215,7 +233,7 @@ async fn connect_to_nas() -> (Connection, Tree) {
         .await
         .expect("session setup failed");
 
-    let tree = Tree::connect(&mut conn, "naspi")
+    let tree = Tree::connect(&mut conn, &nas_share())
         .await
         .expect("tree connect failed");
 
@@ -658,10 +676,10 @@ async fn list_shares_on_nas() {
         );
     }
 
-    // Verify that "naspi" is in the list.
+    // Verify that the scratch share is in the list.
     assert!(
-        shares.iter().any(|s| s.name == "naspi"),
-        "expected 'naspi' share in the list"
+        shares.iter().any(|s| s.name == nas_share()),
+        "expected the scratch share in the list"
     );
 }
 
@@ -725,9 +743,9 @@ async fn smb_client_connect_and_list_directory() {
     println!("Dialect: {}", params.dialect);
     println!("Session ID: {}", client.session().session_id);
 
-    // Connect to the "naspi" share.
+    // Connect to the scratch share.
     let tree = client
-        .connect_share("naspi")
+        .connect_share(&nas_share())
         .await
         .expect("connect_share failed");
     println!("Tree ID: {}", tree.tree_id);
@@ -766,8 +784,8 @@ async fn smb_client_list_shares() {
     }
 
     assert!(
-        shares.iter().any(|s| s.name == "naspi"),
-        "expected 'naspi' share in the list"
+        shares.iter().any(|s| s.name == nas_share()),
+        "expected the scratch share in the list"
     );
 }
 
@@ -882,7 +900,7 @@ async fn reconnect_after_disconnect() {
 
     // Verify it works: list a directory.
     let tree = client
-        .connect_share("naspi")
+        .connect_share(&nas_share())
         .await
         .expect("connect_share failed");
     let entries = tree
@@ -904,7 +922,7 @@ async fn reconnect_after_disconnect() {
 
     // Verify it works again: list the same directory.
     let tree2 = client
-        .connect_share("naspi")
+        .connect_share(&nas_share())
         .await
         .expect("connect_share failed after reconnect");
     let entries2 = tree2
@@ -926,7 +944,7 @@ async fn streaming_download_large_file() {
 
     let mut client = connect_client_to_nas().await;
     let tree = client
-        .connect_share("naspi")
+        .connect_share(&nas_share())
         .await
         .expect("connect_share failed");
 
@@ -1005,7 +1023,7 @@ async fn write_with_progress_and_cancel() {
 
     let mut client = connect_client_to_nas().await;
     let mut tree = client
-        .connect_share("naspi")
+        .connect_share(&nas_share())
         .await
         .expect("connect_share failed");
 
@@ -1156,7 +1174,10 @@ async fn debug_rapid_pipelined_writes() {
     };
 
     let mut client = SmbClient::connect(config).await.expect("connect failed");
-    let share = client.connect_share("naspi").await.expect("tree failed");
+    let share = client
+        .connect_share(&nas_share())
+        .await
+        .expect("tree failed");
 
     eprintln!("Connected. Credits: {}", client.credits());
 
@@ -1219,7 +1240,7 @@ async fn micro_benchmark_smb2_vs_native() {
         ..Default::default()
     };
     let mut client = SmbClient::connect(config).await.expect("connect");
-    let mut share = client.connect_share("naspi").await.expect("tree");
+    let mut share = client.connect_share(&nas_share()).await.expect("tree");
 
     let _ = client.create_directory(&share, "_test/smb2_bench").await;
 
@@ -1283,8 +1304,11 @@ async fn micro_benchmark_smb2_vs_native() {
     let smb2_delete = start.elapsed();
 
     // --- NATIVE (via OS mount) ---
-    let mount_path = std::path::Path::new("/Volumes/naspi/_test/smb2_bench_native");
-    let native_available = std::path::Path::new("/Volumes/naspi").exists();
+    // The scratch share mounted by macOS, when it is (`SMB2_TEST_NAS_MOUNT`).
+    let mount = env_opt("SMB2_TEST_NAS_MOUNT").unwrap_or_default();
+    let mount_path = std::path::Path::new(&mount).join("_test/smb2_bench_native");
+    let mount_path = mount_path.as_path();
+    let native_available = !mount.is_empty() && std::path::Path::new(&mount).exists();
 
     let (nat_upload, nat_list, nat_download, nat_delete) = if native_available {
         let _ = std::fs::create_dir_all(mount_path);
@@ -1319,7 +1343,9 @@ async fn micro_benchmark_smb2_vs_native() {
 
         (nu, nl, nd, ndel)
     } else {
-        eprintln!("WARNING: /Volumes/naspi not mounted, skipping native comparison");
+        eprintln!(
+            "WARNING: SMB2_TEST_NAS_MOUNT not set or not mounted, skipping native comparison"
+        );
         (
             Duration::ZERO,
             Duration::ZERO,
@@ -1425,7 +1451,7 @@ async fn streaming_upload_large_file() {
 
     let mut client = connect_client_to_nas().await;
     let mut tree = client
-        .connect_share("naspi")
+        .connect_share(&nas_share())
         .await
         .expect("connect_share failed");
 
@@ -1500,7 +1526,7 @@ async fn streaming_upload_small_file_uses_compound() {
 
     let mut client = connect_client_to_nas().await;
     let mut tree = client
-        .connect_share("naspi")
+        .connect_share(&nas_share())
         .await
         .expect("connect_share failed");
 
@@ -1635,7 +1661,7 @@ async fn fs_info_on_nas() {
 
     let mut client = connect_client_to_nas().await;
     let mut tree = client
-        .connect_share("naspi")
+        .connect_share(&nas_share())
         .await
         .expect("connect_share failed");
 
@@ -1741,7 +1767,7 @@ async fn watch_directory_on_nas() {
         .run_until(async {
             let mut watcher_client = connect_client_to_nas().await;
             let watcher_share = watcher_client
-                .connect_share("naspi")
+                .connect_share(&nas_share())
                 .await
                 .expect("tree connect failed (watcher)");
 
@@ -1782,7 +1808,7 @@ async fn watch_directory_on_nas() {
             let writer_task = tokio::task::spawn_local(async move {
                 let mut writer_client = connect_client_to_nas().await;
                 let writer_share = writer_client
-                    .connect_share("naspi")
+                    .connect_share(&nas_share())
                     .await
                     .expect("tree connect failed (writer)");
 
@@ -1870,7 +1896,7 @@ async fn a_watch_survives_repeated_refreshes_on_the_nas() {
                 .connection_mut()
                 .set_long_poll_refresh(Some(Duration::from_secs(3)));
             let watcher_share = watcher_client
-                .connect_share("naspi")
+                .connect_share(&nas_share())
                 .await
                 .expect("tree connect failed (watcher)");
             // Its own directory, not the shared `_test/`: the other watch test
@@ -1896,7 +1922,7 @@ async fn a_watch_survives_repeated_refreshes_on_the_nas() {
             let writer_task = tokio::task::spawn_local(async move {
                 let mut writer_client = connect_client_to_nas().await;
                 let writer_share = writer_client
-                    .connect_share("naspi")
+                    .connect_share(&nas_share())
                     .await
                     .expect("tree connect failed (writer)");
                 // Long enough for several refresh cycles to have come and gone
@@ -1982,7 +2008,7 @@ async fn nas_accepts_stacked_change_notify() {
         .run_until(async {
             let mut watcher_client = connect_client_to_nas().await;
             let watcher_share = watcher_client
-                .connect_share("naspi")
+                .connect_share(&nas_share())
                 .await
                 .expect("tree connect (watcher)");
 
@@ -2012,7 +2038,7 @@ async fn nas_accepts_stacked_change_notify() {
             let writer_task = tokio::task::spawn_local(async move {
                 let mut writer_client = connect_client_to_nas().await;
                 let writer_share = writer_client
-                    .connect_share("naspi")
+                    .connect_share(&nas_share())
                     .await
                     .expect("tree connect (writer)");
                 for i in 0..N_CYCLES {
@@ -2391,8 +2417,8 @@ async fn streamed_write_performance_vs_pipelined() {
 // Run with:
 //   cargo test -p smb2 --test integration --release bench_100_tiny_files -- --ignored --nocapture
 //
-// Files: 100 × 10 KB, located at `_test/bench_100tiny/` on the naspi
-// share. Uploaded once (outside the timing), kept across runs (idempotent).
+// Files: 100 × 10 KB, located at `_test/bench_100tiny/` on the NAS
+// scratch share. Uploaded once (outside the timing), kept across runs (idempotent).
 
 #[tokio::test]
 #[ignore]
@@ -2408,7 +2434,7 @@ async fn bench_100_tiny_files_seq_vs_parallel() {
     {
         let mut client = connect_client_to_nas().await;
         let mut share = client
-            .connect_share("naspi")
+            .connect_share(&nas_share())
             .await
             .expect("connect_share setup");
         let _ = client.create_directory(&share, BENCH_DIR).await;
@@ -2446,7 +2472,7 @@ async fn bench_100_tiny_files_seq_vs_parallel() {
     let seq_elapsed = {
         let mut client = connect_client_to_nas().await;
         let mut share = client
-            .connect_share("naspi")
+            .connect_share(&nas_share())
             .await
             .expect("connect_share seq");
 
@@ -2475,7 +2501,10 @@ async fn bench_100_tiny_files_seq_vs_parallel() {
     let mut clients: Vec<(SmbClient, _)> = Vec::with_capacity(PARALLEL_CONNS);
     for _ in 0..PARALLEL_CONNS {
         let mut c = connect_client_to_nas().await;
-        let s = c.connect_share("naspi").await.expect("connect_share par");
+        let s = c
+            .connect_share(&nas_share())
+            .await
+            .expect("connect_share par");
         clients.push((c, s));
     }
     let conn_setup = conn_setup_start.elapsed();
@@ -2520,7 +2549,7 @@ async fn bench_100_tiny_files_seq_vs_parallel() {
         .await
         .expect("p3 session setup");
     let p3_tree = std::sync::Arc::new(
-        Tree::connect(&mut p3_conn, "naspi")
+        Tree::connect(&mut p3_conn, &nas_share())
             .await
             .expect("p3 tree connect"),
     );
@@ -2679,7 +2708,10 @@ async fn nas_stores_an_illegal_name_the_way_macos_does() {
     let dir = "_test/smb2-illegal-names";
 
     let mut client = connect_client_to_nas().await;
-    let mut tree = client.connect_share("naspi").await.expect("connect_share");
+    let mut tree = client
+        .connect_share(&nas_share())
+        .await
+        .expect("connect_share");
 
     for name in names {
         client
@@ -2732,9 +2764,9 @@ async fn nas_stores_an_illegal_name_the_way_macos_does() {
 //
 // The tests that prove the feature: macOS's own SMB client and this crate agree
 // byte for byte. They need the same NAS mounted (`SMB2_TEST_NAS_MOUNT`, like
-// `/Volumes/naspi`), and go through `/usr/bin/xattr` on that mount. Run on a Mac:
+// `/Volumes/smb2-scratch`), and go through `/usr/bin/xattr` on that mount. Run on a Mac:
 //
-// SMB2_TEST_NAS_MOUNT=/Volumes/naspi cargo test -p smb2 --test integration -- \
+// SMB2_TEST_NAS_MOUNT=/Volumes/smb2-scratch cargo test -p smb2 --test integration -- \
 //     --ignored --nocapture macos_ nas_streams
 //
 // Each test owns one scratch folder at the share's root and removes it. Results:
