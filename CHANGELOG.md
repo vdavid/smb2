@@ -5,6 +5,12 @@ All notable changes to smb2 will be documented in this file.
 The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/), and we use
 [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A handle dropped while the credit window is spent still closes before the next request.** A writer dropped with WRITEs in flight usually finds no credit on hand for its CLOSE, which then went out from a background task that could lose the race to the owner's next request: a delete of the file right after the drop got `STATUS_SHARING_VIOLATION` now and then (#63). The CLOSE now keeps its place in line, and every later request on the connection sends it first, whatever kind it is. It also goes out when the handle is dropped outside an async runtime, where it used to stay open until the session ended, and it no longer fails at once for want of credits when the only requests still due an answer are the dropped writer's own WRITEs.
+
 ## [0.43.4] - 2026-12-02
 
 ### Fixed

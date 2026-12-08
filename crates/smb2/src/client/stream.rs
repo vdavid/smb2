@@ -2952,6 +2952,114 @@ mod tests {
         assert_eq!(closed_file_id(&mock, 1), file_id);
     }
 
+    /// A writer dropped with its WRITE in flight and the credit window spent,
+    /// which is exactly when a copy driver drops one: the CLOSE can't be
+    /// queued before `Drop` returns, so it waits for a credit. Issue #63: it
+    /// waited in a spawned task that joined the credit line only when it
+    /// first ran, behind the owner's next request, and Samba refused the
+    /// delete that followed with `STATUS_SHARING_VIOLATION`.
+    ///
+    /// The WRITE's answer grants a single credit, so only one request can go
+    /// out on it: the CLOSE must be that one. `drop_writer` drops it. Returns
+    /// the connection and tree, with the owner's next request still to be
+    /// sent.
+    async fn drop_a_writer_with_no_credit_on_hand(
+        mock: &Arc<MockTransport>,
+        file_id: FileId,
+        drop_writer: impl FnOnce(FileWriter),
+    ) -> (Connection, Arc<Tree>) {
+        mock.queue_response(writer_opened(file_id));
+        let conn = setup_connection(mock);
+        let tree = test_tree();
+        let mut writer = tree
+            .create_file_writer(conn.clone(), "out.bin")
+            .await
+            .unwrap();
+        writer.write_chunk(&[0u8; 100]).await.unwrap();
+        wait_until(|| mock.sent_count() == 2).await;
+        conn.set_credits(0);
+        drop_writer(writer);
+        // From here on nothing may yield before the next request starts:
+        // the point is that it starts before anything else gets to run.
+        mock.queue_response(build_write_response_granting(100, 1));
+        mock.queue_response(build_close_response());
+        (conn, tree)
+    }
+
+    #[tokio::test]
+    async fn file_writer_dropped_with_no_credit_on_hand_closes_before_a_request_sent_after() {
+        let mock = Arc::new(MockTransport::new());
+        let file_id = test_file_id();
+        let (mut conn, tree) = drop_a_writer_with_no_credit_on_hand(&mock, file_id, drop).await;
+        mock.queue_response(build_flush_response());
+        tree.flush_handle(&mut conn, OTHER_FILE).await.unwrap();
+
+        assert_eq!(
+            sent_commands(&mock),
+            [
+                Command::Create,
+                Command::Write,
+                Command::Close,
+                Command::Flush
+            ]
+        );
+        assert_eq!(closed_file_id(&mock, 2), file_id);
+    }
+
+    /// Dropped on a plain thread, with no runtime to spawn a sender on (on a
+    /// tokio-only build): the CLOSE still holds its place, and the owner's
+    /// next request sends it first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn file_writer_dropped_outside_any_runtime_with_no_credit_closes_before_the_next_request()
+    {
+        let mock = Arc::new(MockTransport::new());
+        let file_id = test_file_id();
+        let (mut conn, tree) = drop_a_writer_with_no_credit_on_hand(&mock, file_id, |writer| {
+            std::thread::spawn(move || drop(writer)).join().unwrap();
+        })
+        .await;
+        mock.queue_response(build_flush_response());
+        tree.flush_handle(&mut conn, OTHER_FILE).await.unwrap();
+
+        assert_eq!(
+            sent_commands(&mock),
+            [
+                Command::Create,
+                Command::Write,
+                Command::Close,
+                Command::Flush
+            ]
+        );
+        assert_eq!(closed_file_id(&mock, 2), file_id);
+    }
+
+    /// The same for a compound, which takes its credits on its own path: the
+    /// delete from the incident.
+    #[tokio::test]
+    async fn file_writer_dropped_with_no_credit_on_hand_closes_before_a_compound_sent_after() {
+        use crate::client::test_helpers::build_compound_response_frame;
+        let mock = Arc::new(MockTransport::new());
+        let file_id = test_file_id();
+        let (mut conn, tree) = drop_a_writer_with_no_credit_on_hand(&mock, file_id, drop).await;
+        mock.queue_response(build_compound_response_frame(&[
+            build_create_response(OTHER_FILE, 0),
+            build_set_info_response(),
+            build_close_response(),
+        ]));
+        tree.delete_file(&mut conn, "out.bin").await.unwrap();
+
+        assert_eq!(
+            sent_commands(&mock),
+            [
+                Command::Create,
+                Command::Write,
+                Command::Close,
+                Command::Create
+            ]
+        );
+        assert_eq!(closed_file_id(&mock, 2), file_id);
+    }
+
     /// The same for an upload dropped partway: its doc always promised the
     /// handle would close.
     #[tokio::test]

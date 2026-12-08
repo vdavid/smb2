@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use log::{debug, info, trace, warn};
 
-use crate::client::connection::{CompoundOp, Connection, Frame, SessionPin, WaiterGuard};
+use crate::client::connection::{
+    CompoundOp, Connection, Frame, QueuedRequest, SessionPin, WaiterGuard,
+};
 use crate::client::credits;
 use crate::client::directory::{DirectoryReader, ListOptions};
 use crate::client::durable::FileIdentity;
@@ -3719,11 +3721,11 @@ impl Tree {
     /// The CLOSE is queued before this returns, so it reaches the server
     /// after every request the handle already sent and before anything the
     /// owner sends next: delete the file right after dropping its writer and
-    /// the server has closed it first. Only when that can't happen without
-    /// waiting (no credit on hand, or the writer's queue full) is the CLOSE
-    /// sent from a background task instead, which gives no such order; and
-    /// if there's no async runtime to run that task on, the handle stays open
-    /// until the session ends, as it would have before this existed.
+    /// the server has closed it first. When that can't happen without
+    /// waiting (no credit on hand, or the writer's queue full), the CLOSE
+    /// keeps its place in line instead (`Connection::defer_close`): every
+    /// request sent after it sends it first, and a background task sends it
+    /// if nothing else does.
     ///
     /// ❌ Callers must not call this for a handle whose CLOSE was already
     /// started, even one whose future was dropped before it could have gone
@@ -3840,44 +3842,19 @@ pub(crate) fn close_dropped_handle_on(
     match conn.dispatch_without_waiting(Command::Close, &req, Some(tree_id)) {
         Ok(Some(queued)) => {
             trace!("{owner} dropped while open; its CLOSE is queued");
-            // Only to hear the answer. With no runtime to wait on, the
-            // CLOSE goes out all the same and its answer is discarded.
-            if let Some(task) = rt::try_spawn(async move {
-                match queued
-                    .response()
-                    .await
-                    .and_then(|frame| close_outcome(&frame))
-                {
-                    Ok(()) | Err(Error::HandleInvalidated { .. }) => {}
-                    Err(e) => debug!("{owner} dropped while open; its CLOSE failed: {e}"),
-                }
-            }) {
-                task.detach();
-            }
+            hear_dropped_close(queued, owner);
         }
         Ok(None) => {
-            let task = rt::try_spawn(async move {
-                let result = match conn.dispatch(Command::Close, &req, Some(tree_id)).await {
-                    Ok(mut guard) => conn
-                        .await_response_in_place(&mut guard, Command::Close)
-                        .await
-                        .and_then(|frame| close_outcome(&frame)),
-                    Err(e) => Err(e),
-                };
-                match result {
-                    Ok(()) | Err(Error::HandleInvalidated { .. }) => {}
-                    Err(e) => debug!(
-                        "{owner} dropped while open; its CLOSE failed, so the handle stays \
-                             open on the server until the session ends: {e}"
-                    ),
-                }
-            });
-            match task {
+            // No credit on hand or a full queue: it holds its place in line
+            // instead, and every request sent from here on lets it go first.
+            conn.defer_close(tree_id, file_id, owner);
+            trace!("{owner} dropped while open; its CLOSE waits its turn for a credit");
+            // Sends it even if nothing else on the connection does.
+            match rt::try_spawn(async move { conn.send_deferred_closes().await }) {
                 Some(task) => task.detach(),
                 None => debug!(
-                    "{owner} dropped while open, outside an async runtime and with no credit \
-                         on hand to queue a CLOSE; the handle stays open on the server until the \
-                         session ends"
+                    "{owner} dropped while open, outside an async runtime and with no credit on \
+                     hand; its CLOSE goes out ahead of the next request on this connection"
                 ),
             }
         }
@@ -3886,6 +3863,24 @@ pub(crate) fn close_dropped_handle_on(
             "{owner} dropped while open; no CLOSE could be sent, so the handle stays open on \
                  the server until the session ends: {e}"
         ),
+    }
+}
+
+/// Hear a dropped handle's queued CLOSE answered, in the background, and log
+/// a failure at `debug`. With no runtime to wait on, the CLOSE goes out all
+/// the same and its answer is discarded.
+pub(crate) fn hear_dropped_close(queued: QueuedRequest, owner: &'static str) {
+    if let Some(task) = rt::try_spawn(async move {
+        match queued
+            .response()
+            .await
+            .and_then(|frame| close_outcome(&frame))
+        {
+            Ok(()) | Err(Error::HandleInvalidated { .. }) => {}
+            Err(e) => debug!("{owner} dropped while open; its CLOSE failed: {e}"),
+        }
+    }) {
+        task.detach();
     }
 }
 

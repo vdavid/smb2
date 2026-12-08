@@ -692,6 +692,19 @@ impl QueuedRequest {
     }
 }
 
+/// A dropped handle's CLOSE, waiting its turn in `Inner::deferred_closes`
+/// for a credit or a queue slot.
+///
+/// Holds the session it may go out on, not a [`Connection`]: a clone here
+/// would keep the connection alive from inside itself.
+#[derive(Clone, Copy)]
+struct DeferredClose {
+    pin: SessionPin,
+    tree_id: TreeId,
+    file_id: FileId,
+    owner: &'static str,
+}
+
 /// The `MessageId` of a plain frame's first request, for the writer's `TRACE`
 /// line; `None` for an encrypted or compressed frame, whose header is opaque.
 fn first_message_id(frame: &[u8]) -> Option<u64> {
@@ -1524,6 +1537,7 @@ use crate::crypto::encryption::{self, Cipher, NonceGenerator};
 use crate::crypto::kdf::PreauthHasher;
 use crate::crypto::signing::{self, SigningAlgorithm};
 use crate::error::{Error, Result};
+use crate::msg::close::CloseRequest;
 use crate::msg::create::CreateResponse;
 use crate::msg::echo::EchoRequest;
 use crate::msg::header::Header;
@@ -2144,6 +2158,14 @@ struct Inner {
     /// Serializes revival attempts, so a pipeline of 32 callers that all
     /// discover the same dead session dials once rather than 32 times.
     revive_lock: tokio::sync::Mutex<()>,
+    /// CLOSEs of dropped handles that couldn't be queued before their `Drop`
+    /// returned (no credit on hand, or the writer's queue full), oldest first.
+    /// Every request sent after one was deferred lets it go first: see
+    /// [`Connection::send_deferred_closes`].
+    deferred_closes: StdMutex<VecDeque<DeferredClose>>,
+    /// Held by whoever is sending `deferred_closes`, so they go out one at a
+    /// time, in order, and a request waiting its turn waits for all of them.
+    deferred_close_turn: tokio::sync::Mutex<()>,
     /// Bounds on a revival: attempts, backoff, and the total wall clock it may
     /// consume. See [`ReconnectPolicy`].
     reconnect_policy: StdMutex<ReconnectPolicy>,
@@ -2418,6 +2440,8 @@ impl Inner {
             socket_life: StdMutex::new(SocketLife::new()),
             reviver: StdMutex::new(None),
             revive_lock: tokio::sync::Mutex::new(()),
+            deferred_closes: StdMutex::new(VecDeque::new()),
+            deferred_close_turn: tokio::sync::Mutex::new(()),
             reconnect_policy: StdMutex::new(ReconnectPolicy::default()),
             revivals: AtomicU64::new(0),
             last_revive_failure: StdMutex::new(None),
@@ -2622,6 +2646,18 @@ impl Inner {
         }
     }
 
+    /// Whether no answer is on its way to bring credits back: no caller waits
+    /// for one, and the window has no request on the wire.
+    ///
+    /// Both, because a request whose caller went away still gets its answer,
+    /// and that answer still grants. A dropped writer abandons its in-flight
+    /// WRITEs that way, and their grants are what fund its CLOSE: counting
+    /// only callers declared that CLOSE starved at once, and the handle stayed
+    /// open until the session ended.
+    fn nothing_outstanding(&self) -> bool {
+        self.waiters.lock().unwrap().is_empty() && !self.credits.anything_in_flight()
+    }
+
     /// Reserve `charge` credits for a request that is about to be sent.
     ///
     /// The reservation is refunded on drop, so a request that fails to sign,
@@ -2632,7 +2668,8 @@ impl Inner {
     /// the over-spend hang for a starvation hang:
     ///
     /// 1. Nothing outstanding and not enough on hand: no grant can ever
-    ///    arrive, so fail immediately rather than wait out the deadline.
+    ///    arrive, so fail immediately rather than wait out the deadline (see
+    ///    [`nothing_outstanding`](Self::nothing_outstanding)).
     /// 2. The charge is wider than a window the server has stopped growing
     ///    (`CreditPool::can_never_fund`): no grant can ever be enough, and on
     ///    the fair pool every request queued behind it would wait too, so fail
@@ -2648,7 +2685,7 @@ impl Inner {
         if self.credits.is_closed() || self.disconnected.load(Ordering::Acquire) {
             return Err(Error::Disconnected);
         }
-        if self.waiters.lock().unwrap().is_empty() {
+        if self.nothing_outstanding() {
             // Every credit the server will ever return rides on a response,
             // and there is no request outstanding to carry one.
             return Err(self.starvation(charge, Duration::ZERO));
@@ -2695,8 +2732,7 @@ impl Inner {
                     };
                 }
                 Either::Right((_, still_reserving)) => {
-                    let nothing_outstanding = self.waiters.lock().unwrap().is_empty();
-                    if nothing_outstanding
+                    if self.nothing_outstanding()
                         || self.credits.can_never_fund(charge)
                         || std::time::Instant::now() >= deadline
                     {
@@ -4216,7 +4252,7 @@ impl Connection {
         }
         self.session_for_request()?;
         let charge = credit_charge.0.max(1);
-        let mut reservation = self.inner.reserve_credits(charge, command).await?;
+        let mut reservation = self.reserve_credits_in_turn(charge, command).await?;
         let session_id = self.session_for_request()?;
         let msg_id = self.allocate_msg_id(charge as u64);
 
@@ -4328,7 +4364,7 @@ impl Connection {
         // together (MS-SMB2 § 3.2.4.1.6 consumes `CreditCharge` sequence
         // numbers per request), and a reservation that has to wait must not
         // leave a hole in the sequence window meanwhile.
-        let mut reservation = self.inner.reserve_credits(charge, command).await?;
+        let mut reservation = self.reserve_credits_in_turn(charge, command).await?;
         let session_id = self.session_for_request()?;
         let msg_id = self.allocate_msg_id(charge as u64);
 
@@ -4465,7 +4501,7 @@ impl Connection {
         }
         self.session_for_request()?;
         let charge = credit_charge.0.max(1);
-        let reservation = self.inner.reserve_credits(charge, command).await?;
+        let reservation = self.reserve_credits_in_turn(charge, command).await?;
         self.dispatch_reserved(command, body, tree_id, charge, reservation)
             .await
     }
@@ -4511,14 +4547,19 @@ impl Connection {
     /// that can; dropping it lets the request go out anyway.
     ///
     /// `Ok(None)` when the request would have had to wait: no credit on hand,
-    /// or the writer's queue full. Nothing was sent then.
+    /// the writer's queue full, or a deferred CLOSE still waiting its turn
+    /// (going first would jump the line). Nothing was sent then; a dropped
+    /// handle then [`defer_close`](Self::defer_close)s.
     pub(crate) fn dispatch_without_waiting(
         &self,
         command: Command,
         body: &dyn Pack,
         tree_id: Option<TreeId>,
     ) -> Result<Option<QueuedRequest>> {
-        let Some(mut reservation) = self.inner.credits.try_reserve(1) else {
+        if !self.inner.deferred_closes.lock().unwrap().is_empty() {
+            return Ok(None);
+        }
+        let Some(reservation) = self.inner.credits.try_reserve(1) else {
             return Ok(None);
         };
         // The queue slot before the message id: an id allocated and then
@@ -4529,6 +4570,20 @@ impl Connection {
         let Ok(slot) = write_tx.try_reserve() else {
             return Ok(None);
         };
+        self.queue_reserved(command, body, tree_id, slot, reservation)
+            .map(Some)
+    }
+
+    /// Build a request whose credit and queue slot are in hand, and queue it
+    /// for the writer task without awaiting anything.
+    fn queue_reserved(
+        &self,
+        command: Command,
+        body: &dyn Pack,
+        tree_id: Option<TreeId>,
+        slot: mpsc::Permit<'_, WriteJob>,
+        mut reservation: CreditReservation,
+    ) -> Result<QueuedRequest> {
         let request = self.prepare_request(command, body, tree_id, 1, &mut reservation)?;
         let (job, frame) = self.inner.write_job(request.wire, command);
         // Lands behind every frame already handed over and ahead of every
@@ -4546,13 +4601,114 @@ impl Connection {
             tree_id,
             request.shape
         );
-        Ok(Some(QueuedRequest {
+        Ok(QueuedRequest {
             conn: self.clone(),
             command,
             msg_id: request.msg_id,
             guard: request.guard,
             frame,
-        }))
+        })
+    }
+
+    /// Hold a place in line for a dropped handle's CLOSE that
+    /// [`dispatch_without_waiting`](Self::dispatch_without_waiting) couldn't
+    /// queue (issue #63).
+    ///
+    /// Synchronous, so it can't fall behind anything the owner sends after
+    /// the drop: every request that takes credits from here on first lets
+    /// the deferred CLOSEs go out ([`send_deferred_closes`](Self::send_deferred_closes)).
+    /// Pinned to this clone's session (or the current one), so a revival in
+    /// between makes it a no-op rather than a CLOSE on a new session's ids.
+    pub(crate) fn defer_close(&self, tree_id: TreeId, file_id: FileId, owner: &'static str) {
+        let pin = self.pin.unwrap_or_else(|| self.current_pin());
+        self.inner
+            .deferred_closes
+            .lock()
+            .unwrap()
+            .push_back(DeferredClose {
+                pin,
+                tree_id,
+                file_id,
+                owner,
+            });
+    }
+
+    /// Send every deferred CLOSE, oldest first, each queued for the writer
+    /// task before this returns. A no-op, without awaiting, when none waits.
+    ///
+    /// Every path that takes credits runs this first
+    /// ([`reserve_credits_in_turn`](Self::reserve_credits_in_turn)), which is
+    /// what puts a dropped handle's CLOSE ahead of the owner's next request
+    /// even when the drop had no credit to queue it with: Samba otherwise
+    /// refuses a delete of the file with `STATUS_SHARING_VIOLATION`. The drop
+    /// also spawns a task running it, for when nothing else is sent.
+    ///
+    /// A CLOSE leaves the line only once its frame is queued (or it can't be
+    /// sent at all), so a request arriving meanwhile still waits, and a
+    /// sender dropped mid-wait leaves it to the next one, never sent twice.
+    pub(crate) async fn send_deferred_closes(&self) {
+        if self.inner.deferred_closes.lock().unwrap().is_empty() {
+            return;
+        }
+        let _turn = self.inner.deferred_close_turn.lock().await;
+        loop {
+            let Some(close) = self.inner.deferred_closes.lock().unwrap().front().copied() else {
+                return;
+            };
+            let queued = self.queue_deferred_close(close).await;
+            // Nothing awaits between the frame going into the writer's queue
+            // and this, so a cancelled sender can't leave it in line as well.
+            self.inner.deferred_closes.lock().unwrap().pop_front();
+            match queued {
+                Ok(queued) => crate::client::tree::hear_dropped_close(queued, close.owner),
+                Err(Error::HandleInvalidated { .. }) => {}
+                Err(e) => debug!(
+                    "{} dropped while open; no CLOSE could be sent, so the handle stays open on \
+                     the server until the session ends: {e}",
+                    close.owner
+                ),
+            }
+        }
+    }
+
+    /// Wait for a credit and a queue slot for one deferred CLOSE, then queue
+    /// it on the session it belongs to.
+    async fn queue_deferred_close(&self, close: DeferredClose) -> Result<QueuedRequest> {
+        let conn = Connection {
+            inner: Arc::clone(&self.inner),
+            pin: Some(close.pin),
+        };
+        // Before spending a credit: the server already let go of a handle
+        // whose session ended.
+        conn.session_for_request()?;
+        let reservation = self.inner.reserve_credits(1, Command::Close).await?;
+        let write_tx = self.inner.write_tx.lock().unwrap().clone();
+        let slot = write_tx.reserve().await.map_err(|_| Error::Disconnected)?;
+        let body = CloseRequest {
+            flags: 0,
+            file_id: close.file_id,
+        };
+        conn.queue_reserved(
+            Command::Close,
+            &body,
+            Some(close.tree_id),
+            slot,
+            reservation,
+        )
+    }
+
+    /// Take `charge` credits for a request, once every deferred CLOSE ahead
+    /// of it is on its way (see [`send_deferred_closes`](Self::send_deferred_closes)).
+    /// ❌ Every path that waits for credits goes through this, never
+    /// `Inner::reserve_credits` directly, or that path can overtake a dropped
+    /// handle's CLOSE.
+    async fn reserve_credits_in_turn(
+        &self,
+        charge: u16,
+        command: Command,
+    ) -> Result<CreditReservation> {
+        self.send_deferred_closes().await;
+        self.inner.reserve_credits(charge, command).await
     }
 
     /// Everything [`dispatch_reserved`](Self::dispatch_reserved) does before
@@ -4801,8 +4957,7 @@ impl Connection {
             .map(|op| op.credit_charge.0.max(1))
             .fold(0u16, |acc, c| acc.saturating_add(c));
         let mut reservation = self
-            .inner
-            .reserve_credits(total_charge, ops[0].command)
+            .reserve_credits_in_turn(total_charge, ops[0].command)
             .await?;
 
         let session_id = self.session_for_request()?;

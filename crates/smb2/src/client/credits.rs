@@ -352,6 +352,13 @@ impl CreditPool {
         self.ceiling().is_some_and(|ceiling| charge > ceiling)
     }
 
+    /// Whether a request is on the wire (or about to be) whose answer, and
+    /// so whose grant, hasn't come back yet, whether or not anyone still
+    /// waits for that answer.
+    pub(crate) fn anything_in_flight(&self) -> bool {
+        self.current().window.lock().unwrap().in_flight > 0
+    }
+
     /// The most a request whose size this crate picks (a chunk, a compound
     /// limit) should charge, or `None` while the window has no ceiling.
     ///
