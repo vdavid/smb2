@@ -61,6 +61,11 @@ algorithm): next address after `attempt_delay` (250 ms), earlier attempts left r
 all under one deadline. `connect_with` takes a `ConnectOptions` to tune it. Every failure reports
 `Error::ConnectFailed` with one `ConnectAttempt` per address.
 
+- **A name that doesn't resolve is `Error::HostLookupFailed { host, source }`** (`ErrorKind::HostLookupFailed`), told
+  apart by being the resolve step's error, since `getaddrinfo`'s failures have no stable `io::ErrorKind` (verified on
+  macOS 27 and std's `ToSocketAddrs`, 2026-12-09). The one exception: `InvalidInput` (std can't split host and port,
+  before any lookup) stays `Error::Io`. ❌ Don't fold resolve back into the dial, or the variant loses its proof.
+
 - **Gotcha:** `TcpStream::connect("name:port")` (tokio's, smol's, and `rt::net::TcpStream::connect_host` alike) walks
   every resolved address *serially*, so under a single timeout one address that blackholes SYNs spends the entire budget and the live ones are never
   dialled. Every AD domain name and plenty of NASes are multi-homed, and a DFS namespace root makes it worse by

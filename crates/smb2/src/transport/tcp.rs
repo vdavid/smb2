@@ -139,6 +139,10 @@ impl TcpTransport {
     /// `addr` is anything that displays as `host:port` or `ip:port`: `&str`,
     /// `String`, and `SocketAddr` all do. The display form is what gets
     /// resolved, and what an error names.
+    ///
+    /// A name that doesn't resolve fails with [`Error::HostLookupFailed`]
+    /// before anything is dialled; addresses that all fail to connect give
+    /// [`Error::ConnectFailed`].
     pub async fn connect(addr: impl fmt::Display, timeout: Duration) -> Result<Self> {
         Self::connect_with(addr, ConnectOptions::with_timeout(timeout)).await
     }
@@ -157,17 +161,32 @@ impl TcpTransport {
         // future; the thread stays until the resolver returns. A pure-Rust
         // resolver would fix it, and is a dependency this crate has no other
         // reason to take.
+        //
+        // Resolving is its own step so a failure here is a lookup failure by
+        // construction: `getaddrinfo`'s errors carry no stable `io::ErrorKind`,
+        // and ❌ the message is no way to tell. The one exception is
+        // `InvalidInput`, which std raises before any lookup for an address it
+        // can't split into host and port: that's the caller's mistake.
         let resolved = rt::timeout_at(deadline, net::resolve(&host))
             .await
             .map_err(|_| Error::Timeout)?
-            .map_err(Error::Io)?;
+            .map_err(|source| match source.kind() {
+                std::io::ErrorKind::InvalidInput => Error::Io(source),
+                _ => Error::HostLookupFailed {
+                    host: host.clone(),
+                    source,
+                },
+            })?;
 
         let addrs = interleave_families(resolved, opts.max_addresses.max(1));
         if addrs.is_empty() {
-            return Err(Error::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("{host} resolved to no addresses"),
-            )));
+            return Err(Error::HostLookupFailed {
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("{host} resolved to no addresses"),
+                ),
+                host,
+            });
         }
 
         let stream = dial_staggered(&host, &addrs, &opts, deadline).await?;
@@ -1078,5 +1097,36 @@ mod tests {
             Error::Io(_) => {}
             other => panic!("expected ConnectFailed, got: {other}"),
         }
+    }
+
+    /// A name the resolver can't find has its own variant, so a consumer can
+    /// say "no such server" without reading the OS's message. `.invalid` is
+    /// reserved never to resolve (RFC 6761).
+    #[tokio::test]
+    async fn a_name_that_does_not_resolve_is_a_host_lookup_failure() {
+        const NO_SUCH_HOST: &str = "smb2-test-no-such-host.invalid:445";
+        let err = TcpTransport::connect(NO_SUCH_HOST, Duration::from_secs(10))
+            .await
+            .expect_err(".invalid never resolves");
+
+        assert_eq!(err.kind(), crate::ErrorKind::HostLookupFailed, "{err:?}");
+        assert!(!err.is_retryable());
+        match err {
+            Error::HostLookupFailed { host, .. } => assert_eq!(host, NO_SUCH_HOST),
+            other => panic!("expected HostLookupFailed, got: {other:?}"),
+        }
+    }
+
+    /// An address with no port never reaches the resolver: it's the caller's
+    /// mistake, not a server that can't be found, so it stays `Io`.
+    #[tokio::test]
+    async fn an_address_without_a_port_is_not_a_lookup_failure() {
+        let err = TcpTransport::connect("smb2-test-host", Duration::from_secs(10))
+            .await
+            .expect_err("no port, no connection");
+        assert!(
+            matches!(err, Error::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidInput),
+            "{err:?}"
+        );
     }
 }

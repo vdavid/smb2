@@ -356,6 +356,25 @@ pub enum Error {
     #[error("Operation timed out")]
     Timeout,
 
+    /// The server's name didn't resolve to any address, so nothing was
+    /// dialled: the name is wrong, or DNS can't be reached right now.
+    ///
+    /// Told apart by where it happened, not by the OS's message: the connect
+    /// resolves the name as its own step before dialling, and any failure of
+    /// that step except a malformed address (no port, which stays
+    /// [`Error::Io`]) lands here. `source` is the resolver's error, for
+    /// display only (`getaddrinfo`'s failures have no stable
+    /// [`std::io::ErrorKind`]).
+    ///
+    /// Classifies as [`ErrorKind::HostLookupFailed`]. Not retryable.
+    #[error("could not find {host}: {source}")]
+    HostLookupFailed {
+        /// The name, as the caller gave it (`host:port`).
+        host: String,
+        /// What the resolver said.
+        source: std::io::Error,
+    },
+
     /// Every address a name resolved to failed.
     ///
     /// [`Error::Timeout`] says a connect ran out of budget and nothing else.
@@ -943,6 +962,10 @@ pub enum ErrorKind {
     /// For example, a callback error in `write_file_streamed` produces `Io`,
     /// but the connection is still in a clean state.
     Io,
+    /// The server's name didn't resolve, so no connection was attempted.
+    /// Only [`Error::HostLookupFailed`] has it. Not retryable: check the
+    /// name, or the network's DNS.
+    HostLookupFailed,
     /// The name is not usable on this server, whatever it is asked to do.
     ///
     /// Distinct from [`NotFound`](Self::NotFound): the file may or may not
@@ -1023,6 +1046,7 @@ impl Error {
             Error::Io(_) => ErrorKind::Io,
             Error::Disconnected => ErrorKind::ConnectionLost,
             Error::Timeout => ErrorKind::TimedOut,
+            Error::HostLookupFailed { .. } => ErrorKind::HostLookupFailed,
             // Nothing answered on any address, so the link is what is missing.
             Error::ConnectFailed { .. } => ErrorKind::ConnectionLost,
             Error::Cancelled => ErrorKind::Cancelled,
