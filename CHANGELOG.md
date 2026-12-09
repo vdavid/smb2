@@ -7,6 +7,12 @@ The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.44.0] - 2026-12-09
+
+### Added
+
+- **`Error::HostLookupFailed { host, source }` and `ErrorKind::HostLookupFailed`: a server name that doesn't resolve says so.** It used to come back as a plain `Error::Io` (`ErrorKind::Io`), indistinguishable from any other I/O failure without reading the OS's message, so an app couldn't tell a person "couldn't find that server". The connect resolves the name as its own step, so any failure there is a lookup failure by construction; a name resolving to no addresses lands here too. An address with no port still gives `Error::Io`. Not retryable. **Breaking in behavior**: code that caught this case as `Error::Io` / `ErrorKind::Io` should match the new variant. The CLI (0.9.2) now reports it as `could not find <host>:<port>: …`.
+
 ### Fixed
 
 - **A handle dropped while the credit window is spent still closes before the next request.** A writer dropped with WRITEs in flight usually finds no credit on hand for its CLOSE, which then went out from a background task that could lose the race to the owner's next request: a delete of the file right after the drop got `STATUS_SHARING_VIOLATION` now and then (#63). The CLOSE now keeps its place in line, and every later request on the connection sends it first, whatever kind it is. It also goes out when the handle is dropped outside an async runtime, where it used to stay open until the session ended, and it no longer fails at once for want of credits when the only requests still due an answer are the dropped writer's own WRITEs.
