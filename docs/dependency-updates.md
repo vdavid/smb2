@@ -1,7 +1,8 @@
 # Dependency updates and the MSRV
 
-Renovate (the Mend-hosted GitHub app) opens every dependency PR, and nobody runs `cargo update` by hand. This doc covers
-the MSRV policy, how it and Renovate fit together, and what an MSRV raise touches. Read it before merging or closing a
+Renovate (the Mend-hosted GitHub app) opens every dependency PR, and nobody needs to run `cargo update` by hand. This doc
+covers the MSRV policy, how it and Renovate fit together, the cargo-side three-day window, and what an MSRV raise
+touches. Read it before merging or closing a
 Renovate PR, or before touching `rust-version`.
 
 ## MSRV policy
@@ -46,27 +47,49 @@ Verified on 2026-10-27 against Renovate `main` (`lib/modules/manager/cargo/artif
   "1.93.1") through, a range like `"<=1.88.0"` filtered out every release (compatible ones too), and
   `semver-coerced` constraint versioning let 4.0.1 through again. Renovate doesn't read `rust-version` from
   `Cargo.toml` either (renovatebot/renovate#26314, open).
-- **`lockFileMaintenance` would respect the MSRV** (it runs a plain `cargo update`), but Renovate can't apply
-  `minimumReleaseAge` to it, so it would drop our three-day window. Not enabled, except for the fuzz harness below.
+- **`lockFileMaintenance` runs a plain `cargo update`**, but resolves with whatever cargo Renovate runs (latest stable,
+  since Renovate ignores `rust-version`), so the refreshed `Cargo.lock` isn't MSRV-shaped either.
 
-Hence the split above: Renovate keeps `Cargo.lock` current with `--precise` (and the three-day window), and the MSRV
-job checks the consumer's view independently.
+Hence the split: Renovate keeps `Cargo.lock` current (per-crate `--precise` bumps plus a weekly lock refresh, both
+behind the three-day window), and the MSRV job checks the consumer's view independently.
+
+## The three-day window in cargo
+
+`.cargo/config.toml` sets `registry.global-min-publish-age = "3 days"`, which cargo reads from any directory in the
+repo (the fuzz harness, the benchmarks, and CI included). Resolution skips a younger version, so `cargo update` and
+`cargo add` respect the window by themselves; versions already in a `Cargo.lock` stay accepted, so builds never break.
+
+- **Cargo 1.100+** honors it (verified on cargo 1.100.1: a dry-run `cargo update` held `autocfg` 1.5.2, published 45
+  hours earlier, 2026-12-16). Older cargo, the MSRV jobs' 1.90 included, ignores the key and resolves without the gate,
+  which is fine there: the MSRV job's fresh resolution is a throwaway check, never committed.
+- **Override once**, for an advisory fix that can't wait, with nothing to undo:
+  `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update -p <crate> --precise <version>`.
+- ❗ A full re-resolve (bare `cargo update`, Renovate's lock maintenance) fails outright while a manifest requires a
+  version younger than three days, or when upstream yanks every older release. It clears by itself once the release
+  turns three days old.
 
 ## How Renovate is set up
 
 - **Config**: `renovate.json`. Every package rule has a `description` with its reason, so read those first.
-- **Release age**: every update waits three days after release (`minimumReleaseAge`).
+- **Release age**: every update waits three days after release (`minimumReleaseAge`), and cargo enforces the same window
+  locally (see "The three-day window in cargo" above).
 - **Cargo range strategy**: `update-lockfile`, pinned by a rule. In-range updates move only `Cargo.lock`; a `Cargo.toml`
   floor is a promise to consumers and moves only on purpose (a fix we need, a major bump).
 - **Non-major updates**: one grouped PR, weekly before 6am Monday (Europe/Budapest), automerged once CI is green.
 - **Major updates**: one grouped PR, monthly on the 1st, never automerged.
 - **Security fixes**: immediate PRs, automerged.
-- **Fuzz harness lockfile**: `crates/smb2/fuzz/` is its own workspace, so the grouped PR never refreshes its
-  `Cargo.lock`, and its indirect deps drift (a `cmov` advisory on 2026-10-27). A `lockFileMaintenance` PR (a plain
-  `cargo update` there) opens weekly before 6am Monday and never automerges, for two reasons: it skips the three-day
-  window (see above), and PR CI never builds the harness (`fuzz.yml` runs only on its Monday 04:15 UTC schedule).
-  Cmdr's weekly `/weekly-upgrades` pass merges it once every version in it is at least three days old and the harness
-  builds (`cargo +nightly fuzz build` in `crates/smb2/`). A package rule turns it off for every other `Cargo.toml`.
+- **Lock file maintenance**: one PR, weekly before 6am Monday, runs a plain `cargo update` in every lockfile: the
+  workspace's `Cargo.lock`, `crates/smb2/fuzz/`, `benchmarks/read-ahead/`, and `benchmarks/smb-listing/`. It's for
+  indirect deps a manifest range already admits, which no per-crate PR ever moves (the fuzz harness carried a `cmov`
+  advisory on 2026-10-27 and a yanked `serde` until 2026-12-15 that way).
+  - **Age gate**: the top-level `minimumReleaseAgePackageManagerSync` (experimental in Renovate) hands the three-day
+    window to cargo as `CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE`, and `.cargo/config.toml` sets the same. Without the
+    flag, the branch has no release timestamp and Renovate holds it forever.
+  - **Automerges on green.** One that breaks the build goes red and waits for Cmdr's weekly `/weekly-upgrades` pass,
+    which takes its lockfiles (`git checkout origin/<its branch> -- <lockfiles>`) and fixes what broke.
+  - ⚠️ **PR CI never builds the fuzz harness** (`fuzz.yml` runs only on its Monday 04:15 UTC schedule), so a fuzz
+    lockfile that doesn't build can land and only shows up red on the next scheduled run. The weekly pass checks with
+    `cargo +nightly fuzz build` in `crates/smb2/`.
 - **Ubuntu runner**: the Homebrew publish job pins a GA image (`ubuntu-26.04`, GA per actions/runner-images#14748,
   checked 2026-11-17), since it only runs at release time. Renovate manages it; a future preview image arriving as a
   major update needs the same check before merging.

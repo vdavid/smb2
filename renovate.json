@@ -6,6 +6,7 @@
   "automerge": true,
   "platformAutomerge": true,
   "minimumReleaseAge": "3 days",
+  "minimumReleaseAgePackageManagerSync": true,
   "packageRules": [
     {
       "description": "Group all non-major updates into one weekly PR",
@@ -49,16 +50,14 @@
       "enabled": false
     },
     {
-      "description": "Lock file maintenance (a weekly plain `cargo update`) runs only for the fuzz harness, and never automerges: Cmdr's weekly upgrades pass merges it once every version in it is at least three days old and the harness builds. It's its own workspace, so the main grouped PR never touches its lockfile, and its indirect deps otherwise drift until a release. Everywhere else it stays off: Renovate can't apply minimumReleaseAge to it (see docs/dependency-updates.md). Both paths are negated because matchFileNames also tests each package file's lockfiles.",
+      "description": "Weekly lock file maintenance (a plain `cargo update`) refreshes what no manifest names: indirect deps that a range already admits, which the per-crate bumps never move. One PR covers every lockfile: the workspace's `Cargo.lock`, `crates/smb2/fuzz/`, `benchmarks/read-ahead/`, and `benchmarks/smb-listing/`. The three-day window holds because `minimumReleaseAgePackageManagerSync` hands it to cargo as `CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE` (cargo 1.100+), backed by `.cargo/config.toml`. Without the flag the branch has no release timestamp and waits forever. Automerges on green; one that breaks the build goes red and waits for Cmdr's weekly upgrades pass (see docs/dependency-updates.md).",
       "matchUpdateTypes": ["lockFileMaintenance"],
-      "matchFileNames": ["!crates/smb2/fuzz/Cargo.toml", "!crates/smb2/fuzz/Cargo.lock"],
-      "enabled": false
+      "automerge": true
     }
   ],
   "lockFileMaintenance": {
     "enabled": true,
-    "schedule": ["before 6am on monday"],
-    "automerge": false
+    "schedule": ["before 6am on monday"]
   },
   "cargo": {
     "enabled": true

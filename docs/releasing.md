@@ -55,8 +55,9 @@ that shouldn't ship, or an `include_str!`/`include_bytes!` that reaches outside 
    (cd benchmarks/read-ahead && cargo metadata --locked --format-version 1 >/dev/null)
    (cd benchmarks/smb-listing && cargo metadata --locked --format-version 1 >/dev/null)
    ```
-   ❌ Don't use `cargo update -p smb2` there: in the fuzz crate it also moves smb2's own dependencies to whatever is
-   newest, skipping Renovate's release-age window (seen 2026-09-23: `tokio`, `wasip2`, and nine others).
+   ❌ Don't use `cargo update -p smb2` there: in the fuzz crate it also moves smb2's own dependencies (seen
+   2026-09-23: `tokio`, `wasip2`, and nine others), which is the weekly lock file maintenance PR's job, not a
+   release's.
    Commit them alongside `Cargo.lock`.
 4. **Run the full check suite**. Every gate must be green — there's no "we'll fix it in a patch" once the version
    ships.
@@ -167,9 +168,9 @@ Click "Build log" on the docs.rs failed-build page, fix the issue, cut a patch r
 
 ### `crates/smb2/fuzz/Cargo.lock` left at the old version after release
 
-Mostly cosmetic, but it's noise on every subsequent fuzz run. The fix is the same as step 3:
-`(cd crates/smb2/fuzz && cargo update -p smb2) && git commit -am "Fuzz: bump smb2 path dep to X.Y.Z"`. Worth doing as
-a follow-up commit rather than re-tagging.
+Mostly cosmetic, but it's noise on every subsequent fuzz run. The fix is the same as step 3: edit the `version` line
+under `name = "smb2"` by hand, confirm with `cargo metadata --locked`, and commit. Worth doing as a follow-up commit
+rather than re-tagging.
 
 ## CLI-only patch flow
 

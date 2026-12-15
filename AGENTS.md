@@ -31,7 +31,7 @@ Run these from the repo root.
 ## Project structure
 
 Everything shared sits at the repo root: `docs/`, `benchmarks/`, `justfile`, `rustfmt.toml`, `clippy.toml`,
-`deny.toml`, `renovate.json`, the license files, `CHANGELOG.md`, `CONTRIBUTING.md`, `.github/`, and `.env`.
+`deny.toml`, `renovate.json`, `.cargo/config.toml` (cargo's three-day release-age window), the license files, `CHANGELOG.md`, `CONTRIBUTING.md`, `.github/`, and `.env`.
 
 **Paths below, and everywhere else in this document, are relative to `crates/smb2/` unless they start with `crates/`.**
 
@@ -625,4 +625,4 @@ curl -sfL "https://raw.githubusercontent.com/awakecoding/openspecs/publish/$S/$S
 - [mtp-rs](https://github.com/vdavid/mtp-rs): architecture template
 - [smb-rs](https://github.com/oll3/smb-rs): reference implementation, sanity check only
 - [docs/releasing.md](docs/releasing.md) — how to publish a new version to crates.io, and how `smb2-cli-v*` tags build prebuilt CLI binaries and the Homebrew formula via dist
-- [docs/dependency-updates.md](docs/dependency-updates.md) — the MSRV policy, why `Cargo.toml` never caps a dependency for the MSRV, how Renovate is set up, and everything an MSRV raise touches. Read before merging a Renovate PR or touching `rust-version`.
+- [docs/dependency-updates.md](docs/dependency-updates.md) — the MSRV policy, why `Cargo.toml` never caps a dependency for the MSRV, how Renovate is set up (lock file maintenance included), cargo's three-day release-age window, and everything an MSRV raise touches. Read before merging a Renovate PR or touching `rust-version`.
