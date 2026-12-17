@@ -16,7 +16,9 @@ reports a redirect).
 
 - `just fuzz <target> [seconds]` locally.
 - `.github/workflows/fuzz.yml` runs every `[[bin]]` for five minutes each on Mondays, reading the list from
-  `Cargo.toml`, so a new target needs no workflow edit. It also builds every target on Rust nightly-2025-07-16.
+  `Cargo.toml`, so a new target needs no workflow edit.
+- `.github/workflows/fuzz-build.yml` builds every target with `--locked` on Rust nightly-2025-07-16. `ci.yml` calls it
+  on every push and PR (gated by `CI OK`, so Renovate's automerge waits for it), and `fuzz.yml` on its schedule.
 
 ## Rules for a target (OSS Verify)
 
@@ -31,4 +33,4 @@ can't crash on any input. Its model is one Linux process whose only data is the 
 
 OSS Verify builds with rustc 1.90 (nightly-2025-07-16), which is exactly our MSRV, so its build needs no
 `rust-version` patch. ❌ Raising the MSRV past 1.90 breaks the proof builds until OSS Verify moves its toolchain; the
-weekly `oss-verify-toolchain` job (no `--ignore-rust-version`) catches it.
+`fuzz-build.yml` job (no `--ignore-rust-version`) catches it on the PR.

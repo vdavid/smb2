@@ -87,9 +87,9 @@ repo (the fuzz harness, the benchmarks, and CI included). Resolution skips a you
     flag, the branch has no release timestamp and Renovate holds it forever.
   - **Automerges on green.** One that breaks the build goes red and waits for Cmdr's weekly `/weekly-upgrades` pass,
     which takes its lockfiles (`git checkout origin/<its branch> -- <lockfiles>`) and fixes what broke.
-  - ⚠️ **PR CI never builds the fuzz harness** (`fuzz.yml` runs only on its Monday 04:15 UTC schedule), so a fuzz
-    lockfile that doesn't build can land and only shows up red on the next scheduled run. The weekly pass checks with
-    `cargo +nightly fuzz build` in `crates/smb2/`.
+  - **PR CI builds the fuzz harness** with `--locked` (`fuzz-build.yml`, called from `ci.yml` and gated by `CI OK`), so
+    a fuzz lockfile that doesn't build goes red on its PR. CI doesn't fuzz; `fuzz.yml` runs the targets on its Monday
+    04:15 UTC schedule.
 - **Ubuntu runner**: the Homebrew publish job pins a GA image (`ubuntu-26.04`, GA per actions/runner-images#14748,
   checked 2026-11-17), since it only runs at release time. Renovate manages it; a future preview image arriving as a
   major update needs the same check before merging.
@@ -105,6 +105,6 @@ Touch every one of these in the same commit:
 - `justfile`: the `msrv` recipe (comments, the `rustup run` probe, every `cargo +1.xx.0`) and the header lines.
 - `README.md` and `crates/smb2/README.md`: the MSRV badge and the MSRV paragraph.
 - `CONTRIBUTING.md`: the MSRV section and the "Submitting changes" step.
-- `.github/workflows/fuzz.yml` and `crates/smb2/fuzz/CLAUDE.md`: the OSS Verify notes (a raise past its toolchain
-  needs `--ignore-rust-version` back on the `oss-verify-toolchain` build).
+- `.github/workflows/fuzz-build.yml` and `crates/smb2/fuzz/CLAUDE.md`: the OSS Verify notes (a raise past its toolchain
+  needs `--ignore-rust-version` back on the `fuzz-build.yml` build).
 - `CHANGELOG.md`: a **Breaking** entry ("The MSRV is now Rust B (was A)"), and a minor version bump at release.
