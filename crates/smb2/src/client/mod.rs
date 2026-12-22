@@ -5913,6 +5913,38 @@ mod tests {
         );
     }
 
+    /// The upload that fits one frame used to drop the count the WRITE came
+    /// back with, so a file the server cut short looked complete.
+    #[tokio::test]
+    async fn a_small_upload_the_server_cut_short_fails() {
+        use crate::client::test_helpers::{
+            build_close_response, build_compound_response_frame, build_create_response,
+            build_flush_response, build_write_response,
+        };
+        let mock = Arc::new(MockTransport::new());
+        let mut client = make_mock_client(&mock, SessionId(0x77)).await;
+        let tree = a_dfs_root_tree();
+        mock.queue_response(build_compound_response_frame(&[
+            build_create_response(
+                FileId {
+                    persistent: 1,
+                    volatile: 2,
+                },
+                0,
+            ),
+            build_write_response(1),
+            build_flush_response(),
+        ]));
+        mock.queue_response(build_close_response());
+
+        let err = client
+            .upload(&tree, "f.bin", b"hi")
+            .await
+            .err()
+            .expect("one of two bytes is not an uploaded file");
+        assert_eq!(err.kind(), crate::ErrorKind::InvalidData, "got: {err:?}");
+    }
+
     /// `{:?}` on a config is what a consumer logs first when a connect fails,
     /// so the password can't be in it. Everything else is.
     #[test]

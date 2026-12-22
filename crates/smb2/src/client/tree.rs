@@ -1933,6 +1933,8 @@ impl Tree {
     /// is the one that does, and on Samba up to 4.15 that refusal also crashes
     /// the server's connection process. The data is flushed when this
     /// returns, and a refused FLUSH is an error (after the handle is closed).
+    /// So is a server that writes only part of `data` ([`Error::InvalidData`]),
+    /// which leaves a short file behind.
     ///
     /// With [`Connection::set_one_frame_small_writes`] the CLOSE rides in the
     /// same frame after the FLUSH (1 round trip), for a server known to take
@@ -2131,7 +2133,19 @@ impl Tree {
 
         let mut cursor = ReadCursor::new(write_body);
         let write_resp = WriteResponse::unpack(&mut cursor)?;
-        let bytes_written = write_resp.count as u64;
+        // A server that wrote less than it was sent leaves a short file, so it's
+        // refused like `WritePipe::land` does, whatever the FLUSH says.
+        if u64::from(write_resp.count) < data.len() as u64 {
+            if let Some(open) = open {
+                let _ = open.close(self, conn).await;
+            }
+            return Err(Error::invalid_data(format!(
+                "the server wrote {} of the {} bytes a WRITE sent",
+                write_resp.count,
+                data.len()
+            )));
+        }
+        let bytes_written = u64::from(write_resp.count);
 
         if flush_header.status != NtStatus::SUCCESS {
             // Nothing vouches for the data, so the write isn't done. The
@@ -8464,6 +8478,51 @@ mod tests {
             "got: {err:?}"
         );
         assert_eq!(standalone_close(&mock.sent_message(2).unwrap()), file_id);
+    }
+
+    /// A server may write less than a WRITE carried and call it a success
+    /// (MS-SMB2 § 2.2.22, `Count`). That leaves a short file, so it's an
+    /// error, as on the pipelined path, and the handle still closes.
+    #[tokio::test]
+    async fn a_small_write_the_server_cut_short_is_an_error_and_closes() {
+        for one_frame in [false, true] {
+            let mock = Arc::new(MockTransport::new());
+            let mut conn = setup_connection(&mock);
+            conn.set_one_frame_small_writes(one_frame);
+            mock.queue_response(build_tree_connect_response(TreeId(7), ShareType::Disk));
+            let tree = Tree::connect(&mut conn, "share").await.unwrap();
+
+            let file_id = FileId {
+                persistent: 11,
+                volatile: 12,
+            };
+            let mut chain = vec![
+                build_create_response(file_id, 0),
+                build_write_response(2),
+                build_flush_response(),
+            ];
+            if one_frame {
+                chain.push(build_close_response());
+            }
+            mock.queue_response(build_compound_response_frame(&chain));
+            if !one_frame {
+                mock.queue_response(build_close_response());
+            }
+
+            let err = tree
+                .write_file_compound(&mut conn, "short.txt", b"abc")
+                .await
+                .expect_err("two of three bytes is not a written file");
+
+            assert_eq!(err.kind(), crate::ErrorKind::InvalidData, "got: {err:?}");
+            assert!(err.to_string().contains("2 of the 3 bytes"), "got: {err}");
+            // TreeConnect + the chain, + a CLOSE of its own unless the chain
+            // carried it.
+            assert_eq!(mock.sent_count(), if one_frame { 2 } else { 3 });
+            if !one_frame {
+                assert_eq!(standalone_close(&mock.sent_message(2).unwrap()), file_id);
+            }
+        }
     }
 
     /// The CREATE disposition the compound write at `sent_index` asked for.

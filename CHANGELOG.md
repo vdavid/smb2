@@ -20,6 +20,10 @@ The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Transfers copy each byte far less.** Uploads pack your bytes straight into the frame that goes out, encryption and decryption work in place, and a download hands you a view of the buffer the response arrived in. A 128 MiB transfer over a signed or encrypted connection allocates 67–83% less memory along the way and takes 9–21% less client CPU (Apple silicon, Docker Samba); the gain in speed depends on whether the client was the bottleneck. Nothing changes on the wire. Thanks, @IvanKuzavkov! (#72)
 
+### Fixed
+
+- **A small write the server only partly accepted is now an error.** `write_file`, `write_file_compound`, and `write_file_compound_exclusive` returned the smaller count as a success, and `SmbClient::upload` dropped it, so a file sent in one frame could end up short with nothing said. They now fail with `Error::InvalidData`, like a bigger upload already did. We don't know of a server that does this.
+
 ### Dependencies
 
 - **`bytes` 1.x is now a direct dependency.** A default build already had it through `tokio`.
