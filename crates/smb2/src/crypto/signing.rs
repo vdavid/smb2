@@ -172,7 +172,7 @@ pub fn verify_signature(
 /// verified without copying it. The signature field is zeroed while the
 /// signature is computed and put back before this returns, whatever the
 /// verdict: `message` comes back byte for byte as it went in.
-pub fn verify_signature_in_place(
+pub(crate) fn verify_signature_in_place(
     message: &mut [u8],
     key: &[u8],
     algorithm: SigningAlgorithm,

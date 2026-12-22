@@ -87,7 +87,7 @@ impl Pack for WriteRequest {
 /// caller's bytes straight into the frame instead of copying them into a
 /// request first. Same fields, same wire form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WriteRequestRef<'a> {
+pub(crate) struct WriteRequestRef<'a> {
     /// Offset from the beginning of the SMB2 header to the write data.
     pub data_offset: u16,
     /// File offset to start writing at.

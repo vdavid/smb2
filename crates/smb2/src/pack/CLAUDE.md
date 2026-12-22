@@ -17,7 +17,7 @@ Cursor-based binary reader/writer for SMB2 wire format. Hand-rolled, no proc mac
 - `WriteCursor::with_headroom` reserves a prefix for the transform header. Cursor positions, alignment, backpatch offsets, and `as_bytes` start after that prefix. `into_inner` returns the complete buffer.
 - `WriteCursor::with_local_origin` makes cursor operations relative to a new sub-request while writing into the same allocation. On return, cursor operations resume from the compound frame's origin.
 - **`Pack` trait**: `fn pack(&self, cursor: &mut WriteCursor)` -- serialize to binary.
-- `Pack::packed_len_hint` lets frame builders reserve space before packing large payloads. Types that use the default return zero.
+- `Pack::packed_len_hint` lets frame builders reserve space before packing large payloads. Types that use the default return zero. It's `#[doc(hidden)]` and the other borrowing or in-place helpers (`WriteCursor::with_headroom` / `reserve`, `WriteRequestRef`, `ReadResponse::data_in`, `encrypt_in_place`, `decrypt_in_place`, `verify_signature_in_place`) are `pub(crate)`: ❌ keep them off the public API, since showing one later is easy and hiding it again breaks people.
 - **`Unpack` trait**: `fn unpack(cursor: &mut ReadCursor) -> Result<Self>` -- deserialize from binary.
 
 ## GUID mixed-endian layout

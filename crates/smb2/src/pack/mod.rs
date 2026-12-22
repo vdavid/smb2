@@ -24,6 +24,10 @@ pub trait Pack: Send + Sync {
     /// How many bytes [`pack`](Self::pack) will write, for a caller that
     /// wants the buffer sized once instead of regrown (and so copied) around
     /// a large payload. `0` for a type that is small enough not to matter.
+    ///
+    /// Hidden because it's this crate's own sizing hint, not something to call or
+    /// implement: a trait method can't be crate-private.
+    #[doc(hidden)]
     fn packed_len_hint(&self) -> usize {
         0
     }
@@ -210,7 +214,7 @@ impl WriteCursor {
     /// for the caller to fill in later (an encryption header), so what is
     /// packed never has to be copied behind one.
     /// [`into_inner`](Self::into_inner) returns the headroom too.
-    pub fn with_headroom(headroom: usize) -> Self {
+    pub(crate) fn with_headroom(headroom: usize) -> Self {
         Self {
             buf: vec![0u8; headroom],
             origin: headroom,
@@ -226,7 +230,7 @@ impl WriteCursor {
     }
 
     /// Make room for `additional` more bytes without regrowing.
-    pub fn reserve(&mut self, additional: usize) {
+    pub(crate) fn reserve(&mut self, additional: usize) {
         self.buf.reserve(additional);
     }
 
@@ -313,8 +317,9 @@ impl WriteCursor {
         self.buf[pos..pos + 4].copy_from_slice(&val.to_le_bytes());
     }
 
-    /// Consume the cursor and return the underlying buffer, headroom included.
+    /// Consume the cursor and return the underlying buffer.
     pub fn into_inner(self) -> Vec<u8> {
+        // Headroom included, for whoever asked for some.
         self.buf
     }
 

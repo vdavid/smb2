@@ -217,7 +217,7 @@ pub fn decrypt_message(
 /// by the plaintext. On return it is the frame as it goes on the wire: the
 /// header, then the ciphertext, byte for byte what [`encrypt_message`]
 /// returns in its two halves.
-pub fn encrypt_in_place(
+pub(crate) fn encrypt_in_place(
     frame: &mut [u8],
     key: &[u8],
     cipher: Cipher,
@@ -267,7 +267,7 @@ pub fn encrypt_in_place(
 /// `frame` is the TRANSFORM_HEADER followed by the ciphertext, as received.
 /// On success the plaintext is `frame[HEADER_SIZE..]`. On an error that part
 /// of `frame` holds nothing usable.
-pub fn decrypt_in_place(frame: &mut [u8], key: &[u8], cipher: Cipher) -> Result<(), Error> {
+pub(crate) fn decrypt_in_place(frame: &mut [u8], key: &[u8], cipher: Cipher) -> Result<(), Error> {
     if frame.len() < HEADER_SIZE {
         return Err(Error::invalid_data(format!(
             "encrypted frame must hold a {}-byte transform header, got {} bytes",

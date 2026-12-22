@@ -177,7 +177,7 @@ impl ReadResponse {
     /// The data of a READ response, borrowed from the response `body` instead
     /// of copied out of it. Accepts and refuses exactly what
     /// [`unpack`](Unpack::unpack) does.
-    pub fn data_in(body: &[u8]) -> Result<&[u8]> {
+    pub(crate) fn data_in(body: &[u8]) -> Result<&[u8]> {
         let mut cursor = ReadCursor::new(body);
         let structure_size = cursor.read_u16_le()?;
         if structure_size != Self::STRUCTURE_SIZE {
