@@ -6863,18 +6863,23 @@ async fn receiver_loop(
             continue;
         }
 
-        let shared = Bytes::from(decoded);
-        let routable: Vec<(MessageId, Result<Frame>)> = verdicts
-            .into_iter()
-            .map(|(msg_id, result, sub)| {
-                let frame = result.map(|header| Frame {
-                    header,
-                    body: shared.slice(sub.start + Header::SIZE..sub.end),
-                    raw: shared.slice(sub),
-                });
-                (msg_id, frame)
-            })
-            .collect();
+        // `shared` ends with this block, before any waiter is told: the yield
+        // below runs the caller we woke, and only as the buffer's last holder
+        // can it turn a chunk into a `Vec` without copying it.
+        let routable: Vec<(MessageId, Result<Frame>)> = {
+            let shared = Bytes::from(decoded);
+            verdicts
+                .into_iter()
+                .map(|(msg_id, result, sub)| {
+                    let frame = result.map(|header| Frame {
+                        header,
+                        body: shared.slice(sub.start + Header::SIZE..sub.end),
+                        raw: shared.slice(sub),
+                    });
+                    (msg_id, frame)
+                })
+                .collect()
+        };
 
         for (msg_id, result) in routable {
             let waiter = inner.waiters.lock().unwrap().remove(&msg_id);
@@ -10561,6 +10566,35 @@ mod tests {
         // whose waiters were dropped — the task reads every frame off the
         // mock regardless of waiter state).
         mock.assert_fully_consumed();
+    }
+
+    /// Whoever turns a response into a `Vec` gets the receive buffer itself,
+    /// not a copy, but only as its last holder. The receiver yields to the
+    /// caller it woke, so it has to let go of the buffer before that.
+    #[tokio::test]
+    async fn a_routed_response_belongs_to_its_caller_alone() {
+        use crate::msg::echo::EchoRequest;
+
+        let mock = Arc::new(MockTransport::new());
+        mock.enable_auto_rewrite_msg_id();
+        mock.queue_response(build_echo_response_with_msg_id(MessageId(0)));
+        let conn = Connection::from_transport(
+            Box::new(mock.clone()),
+            Box::new(mock.clone()),
+            "test-server",
+        );
+        conn.set_credits(512);
+
+        // A spawned caller runs while the receiver yields to it.
+        let alone = tokio::spawn(async move {
+            let Frame { body, raw, .. } = conn
+                .execute(Command::Echo, &EchoRequest, None)
+                .await
+                .unwrap();
+            drop(raw);
+            body.is_unique()
+        });
+        assert!(alone.await.unwrap(), "somebody else still holds the buffer");
     }
 
     #[tokio::test]
