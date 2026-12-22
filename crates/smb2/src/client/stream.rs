@@ -14,6 +14,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use crate::rt::{self, Instant};
+use bytes::Bytes;
 use futures_util::future::{select, Either};
 use log::{debug, trace};
 
@@ -34,6 +35,7 @@ use crate::client::write_pipe::WritePipe;
 use crate::error::{Result, ResumeRefusal};
 use crate::msg::create::{CreateDisposition, CreateResponse};
 use crate::msg::read::{ReadRequest, ReadResponse, SMB2_CHANNEL_NONE};
+#[cfg(test)]
 use crate::pack::{ReadCursor, Unpack};
 use crate::types::status::NtStatus;
 use crate::types::{Command, CreditCharge, FileId};
@@ -140,7 +142,7 @@ pub struct FileDownload<'a> {
     /// here across the awaits that follow a delivery (the next READs, the
     /// CLOSE), so a caller that drops `next_chunk` there gets it on the next
     /// call rather than losing it.
-    ready: Option<Vec<u8>>,
+    ready: Option<Bytes>,
     /// Whether the CLOSE was started. Set before it's sent, so the handle
     /// never gets a second one (see `Tree::close_dropped_handle`); until
     /// then, dropping the download closes the handle.
@@ -425,7 +427,10 @@ impl<'a> FileDownload<'a> {
     ///
     /// Cancel-safe: if this future is dropped before it completes, no data is
     /// lost and the next call continues the download.
-    pub async fn next_chunk(&mut self) -> Option<Result<Vec<u8>>> {
+    ///
+    /// The chunk is a view into the buffer its READ response was received in,
+    /// not a copy of it.
+    pub async fn next_chunk(&mut self) -> Option<Result<Bytes>> {
         if self.ready.is_none() {
             if let Some(e) = self.failed.take() {
                 return Some(Err(e));
@@ -459,7 +464,7 @@ impl<'a> FileDownload<'a> {
 
     /// Wait for the chunk at the front, sending READs as the window allows
     /// meanwhile. `Ok(None)` means there's nothing left to receive.
-    async fn receive_next(&mut self) -> Result<Option<Vec<u8>>> {
+    async fn receive_next(&mut self) -> Result<Option<Bytes>> {
         loop {
             let send_at = self.send_reads().await?;
             let Some(head) = self.in_flight.front_mut() else {
@@ -539,7 +544,7 @@ impl<'a> FileDownload<'a> {
     /// Take the head READ's response, which came off the wire at `arrived_at`,
     /// off the queue. Synchronous on purpose: from here to handing the chunk
     /// out, nothing may be interrupted.
-    fn take_head(&mut self, frame: Frame, arrived_at: Instant) -> Result<Option<Vec<u8>>> {
+    fn take_head(&mut self, frame: Frame, arrived_at: Instant) -> Result<Option<Bytes>> {
         let head = self
             .in_flight
             .pop_front()
@@ -557,7 +562,7 @@ impl<'a> FileDownload<'a> {
                 command: Command::Read,
             });
         }
-        let mut data = ReadResponse::unpack(&mut ReadCursor::new(&frame.body))?.data;
+        let mut data = frame.body.slice_ref(ReadResponse::data_in(&frame.body)?);
         if data.is_empty() {
             self.stop_at_eof();
             return Ok(None);
@@ -1036,13 +1041,12 @@ impl FileReader {
                 });
             }
 
-            let mut cursor = ReadCursor::new(&frame.body);
-            let resp = ReadResponse::unpack(&mut cursor)?;
-            if resp.data.is_empty() {
+            let data = ReadResponse::data_in(&frame.body)?;
+            if data.is_empty() {
                 break;
             }
-            pos += resp.data.len() as u64;
-            out.extend_from_slice(&resp.data);
+            pos += data.len() as u64;
+            out.extend_from_slice(data);
         }
 
         Ok(out)
@@ -1212,8 +1216,7 @@ impl<'a> FileUpload<'a> {
 
         if self.sent < self.data.len() {
             let len = (self.data.len() - self.sent).min(pipe.next_len() as usize);
-            let chunk = self.data[self.sent..self.sent + len].to_vec();
-            if let Err(e) = pipe.send(chunk).await {
+            if let Err(e) = pipe.send(&self.data[self.sent..self.sent + len]).await {
                 return Err(self.failed(e).await);
             }
             self.sent += len;
@@ -1934,7 +1937,7 @@ impl FileWriter {
         while self.pending_offset < self.pending_data.len() {
             let left = self.pending_data.len() - self.pending_offset;
             let len = left.min(self.pipe.next_len() as usize);
-            let chunk = self.pending_data[self.pending_offset..self.pending_offset + len].to_vec();
+            let chunk = &self.pending_data[self.pending_offset..self.pending_offset + len];
             if let Err(e) = self.pipe.send(chunk).await {
                 return Err(self.failed(e).await);
             }

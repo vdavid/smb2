@@ -241,7 +241,7 @@ async fn measure(client: &mut SmbClient, tree: &smb2::Tree, path: &str, size_hin
         ttfc = Some(last - t0);
         max_gap = last - t0;
         let n = data.len() as u64;
-        chunks.push(data);
+        chunks.push(data.into());
         n
     } else {
         let (fid, size) = tree.open_file(conn, path).await.expect("open");

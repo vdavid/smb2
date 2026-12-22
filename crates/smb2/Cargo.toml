@@ -28,6 +28,9 @@ log = "0.4"
 # `dyn Transport` needs async methods on a trait object.
 async-trait = "0.1"
 
+# Shared views into received SMB frames and READ payloads.
+bytes = "1"
+
 # `FuturesUnordered` for pipelined concurrent `execute` calls.
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 

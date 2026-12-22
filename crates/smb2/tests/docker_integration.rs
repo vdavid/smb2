@@ -9014,7 +9014,8 @@ async fn guest_a_share_without_streams_still_reads_and_refuses_new_file_xattrs()
     // Samba answers the class with the default stream alone.
     assert_eq!(streams, Some(vec![]));
     let mut download = tree.download_with_streams(&mut conn, file).await.unwrap();
-    assert_eq!(download.next_chunk().await.unwrap().unwrap(), b"bytes");
+    let chunk = download.next_chunk().await.unwrap().unwrap();
+    assert_eq!(chunk.as_ref(), b"bytes");
     drop(download);
 
     let written = tree

@@ -22,6 +22,7 @@ One sub-module per SMB2 command. Each defines request and response structs with 
 - **Pack/Unpack**: All structs implement `pack(&self, &mut WriteCursor)` and `unpack(&mut ReadCursor) -> Result<Self>`. Hand-rolled, no proc macros.
 - **Offset calculation**: All offsets in SMB2 are relative to the start of the SMB2 header (not the body, not the transport frame). When packing variable-length fields, compute `header_size + fixed_body_size` as the base offset.
 - **StructureSize validation**: `Unpack` implementations read `StructureSize` first and return an error if it doesn't match the expected value.
+- `ReadResponse::data_in` borrows the READ payload from the response body. `WriteRequestRef` borrows the upload payload and packs the same wire format as `WriteRequest`.
 - **`trivial_message!` macro**: Generates Pack/Unpack for 4-byte stub messages (StructureSize=4 + Reserved=0). Used by echo, cancel, logoff, tree_disconnect.
 
 ## Create contexts

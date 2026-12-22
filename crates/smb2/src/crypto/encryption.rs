@@ -209,6 +209,88 @@ pub fn decrypt_message(
     Ok(buffer)
 }
 
+// ── In place ─────────────────────────────────────────────────────────
+
+/// Encrypt an SMB2 message where it sits, without copying it.
+///
+/// `frame` is [`TransformHeader::SIZE`] bytes of room for the TRANSFORM_HEADER followed
+/// by the plaintext. On return it is the frame as it goes on the wire: the
+/// header, then the ciphertext, byte for byte what [`encrypt_message`]
+/// returns in its two halves.
+pub fn encrypt_in_place(
+    frame: &mut [u8],
+    key: &[u8],
+    cipher: Cipher,
+    nonce: &[u8; 16],
+    session_id: u64,
+) -> Result<(), Error> {
+    if frame.len() < HEADER_SIZE {
+        return Err(Error::invalid_data(format!(
+            "frame must leave {} bytes for the transform header, got {}",
+            HEADER_SIZE,
+            frame.len()
+        )));
+    }
+    if key.len() != cipher.key_len() {
+        return Err(Error::invalid_data(format!(
+            "encryption key length mismatch: expected {}, got {}",
+            cipher.key_len(),
+            key.len()
+        )));
+    }
+
+    let (header_bytes, message) = frame.split_at_mut(HEADER_SIZE);
+    let header = TransformHeader {
+        signature: [0u8; 16],
+        nonce: *nonce,
+        original_message_size: message.len() as u32,
+        flags: SMB2_TRANSFORM_HEADER_FLAG_ENCRYPTED,
+        session_id: SessionId(session_id),
+    };
+    let mut w = WriteCursor::new();
+    header.pack(&mut w);
+    header_bytes.copy_from_slice(&w.as_bytes()[..HEADER_SIZE]);
+
+    let tag = encrypt_raw(
+        cipher,
+        key,
+        &nonce[..cipher.nonce_len()],
+        &header_bytes[AAD_OFFSET..HEADER_SIZE],
+        message,
+    )?;
+    header_bytes[4..20].copy_from_slice(&tag);
+    Ok(())
+}
+
+/// Decrypt an SMB2 message where it sits, without copying it.
+///
+/// `frame` is the TRANSFORM_HEADER followed by the ciphertext, as received.
+/// On success the plaintext is `frame[HEADER_SIZE..]`. On an error that part
+/// of `frame` holds nothing usable.
+pub fn decrypt_in_place(frame: &mut [u8], key: &[u8], cipher: Cipher) -> Result<(), Error> {
+    if frame.len() < HEADER_SIZE {
+        return Err(Error::invalid_data(format!(
+            "encrypted frame must hold a {}-byte transform header, got {} bytes",
+            HEADER_SIZE,
+            frame.len()
+        )));
+    }
+    if key.len() != cipher.key_len() {
+        return Err(Error::invalid_data(format!(
+            "decryption key length mismatch: expected {}, got {}",
+            cipher.key_len(),
+            key.len()
+        )));
+    }
+
+    let (transform_header, ciphertext) = frame.split_at_mut(HEADER_SIZE);
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&transform_header[4..20]);
+    let nonce = &transform_header[20..20 + cipher.nonce_len()];
+    let aad = &transform_header[AAD_OFFSET..HEADER_SIZE];
+    decrypt_raw(cipher, key, nonce, aad, &tag, ciphertext)
+}
+
 // ── Raw encrypt/decrypt helpers ──────────────────────────────────────
 
 /// Copy an auth tag array into a fixed-size `[u8; 16]` array.
@@ -349,6 +431,51 @@ mod tests {
 
         let decrypted = decrypt_message(&header, &ciphertext, &key, cipher).unwrap();
         assert_eq!(decrypted, plaintext);
+    }
+
+    // ── In place: same bytes as the copying pair ─────────────────────
+
+    #[test]
+    fn in_place_matches_the_copying_pair_for_every_cipher() {
+        for cipher in [
+            Cipher::Aes128Ccm,
+            Cipher::Aes128Gcm,
+            Cipher::Aes256Ccm,
+            Cipher::Aes256Gcm,
+        ] {
+            let key = test_key(cipher);
+            let plaintext: Vec<u8> = (0..1000u32).map(|i| (i * 7) as u8).collect();
+            let session_id = 0x0102_0304_0506_0708;
+            let nonce = NonceGenerator::new().next(cipher);
+
+            let (header, ciphertext) =
+                encrypt_message(&plaintext, &key, cipher, &nonce, session_id).unwrap();
+
+            let mut frame = vec![0u8; HEADER_SIZE];
+            frame.extend_from_slice(&plaintext);
+            encrypt_in_place(&mut frame, &key, cipher, &nonce, session_id).unwrap();
+            assert_eq!(&frame[..HEADER_SIZE], &header[..], "{cipher:?} header");
+            assert_eq!(&frame[HEADER_SIZE..], &ciphertext[..], "{cipher:?} body");
+
+            decrypt_in_place(&mut frame, &key, cipher).unwrap();
+            assert_eq!(&frame[HEADER_SIZE..], &plaintext[..], "{cipher:?} plain");
+            assert_eq!(&frame[..HEADER_SIZE], &header[..], "{cipher:?} header kept");
+        }
+    }
+
+    #[test]
+    fn in_place_decrypt_refuses_a_tampered_frame() {
+        let cipher = Cipher::Aes128Gcm;
+        let key = test_key(cipher);
+        let nonce = NonceGenerator::new().next(cipher);
+        let mut frame = vec![0u8; HEADER_SIZE];
+        frame.extend_from_slice(b"some payload worth protecting");
+        encrypt_in_place(&mut frame, &key, cipher, &nonce, 7).unwrap();
+
+        let last = frame.len() - 1;
+        frame[last] ^= 0x01;
+        assert!(decrypt_in_place(&mut frame, &key, cipher).is_err());
+        assert!(decrypt_in_place(&mut [0u8; HEADER_SIZE - 1], &key, cipher).is_err());
     }
 
     // ── Nonce generator monotonically increases ──────────────────────

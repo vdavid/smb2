@@ -20,6 +20,13 @@ use crate::Error;
 pub trait Pack: Send + Sync {
     /// Write this value into the cursor.
     fn pack(&self, cursor: &mut WriteCursor);
+
+    /// How many bytes [`pack`](Self::pack) will write, for a caller that
+    /// wants the buffer sized once instead of regrown (and so copied) around
+    /// a large payload. `0` for a type that is small enough not to matter.
+    fn packed_len_hint(&self) -> usize {
+        0
+    }
 }
 
 /// Trait for types that can deserialize themselves from binary format.
@@ -178,19 +185,49 @@ impl<'a> ReadCursor<'a> {
 /// A cursor for writing little-endian binary data into a growable buffer.
 pub struct WriteCursor {
     buf: Vec<u8>,
+    /// Offset in `buf` from which positions and alignment are measured.
+    origin: usize,
 }
 
 impl WriteCursor {
     /// Create an empty write cursor.
     pub fn new() -> Self {
-        Self { buf: Vec::new() }
+        Self {
+            buf: Vec::new(),
+            origin: 0,
+        }
     }
 
     /// Create a write cursor with pre-allocated capacity.
     pub fn with_capacity(cap: usize) -> Self {
         Self {
             buf: Vec::with_capacity(cap),
+            origin: 0,
         }
+    }
+
+    /// Create a write cursor whose buffer starts with `headroom` zero bytes
+    /// for the caller to fill in later (an encryption header), so what is
+    /// packed never has to be copied behind one.
+    /// [`into_inner`](Self::into_inner) returns the headroom too.
+    pub fn with_headroom(headroom: usize) -> Self {
+        Self {
+            buf: vec![0u8; headroom],
+            origin: headroom,
+        }
+    }
+
+    /// Pack a sub-request with its own cursor origin in the same buffer.
+    pub(crate) fn with_local_origin(&mut self, pack: impl FnOnce(&mut Self)) {
+        let origin = self.origin;
+        self.origin = self.buf.len();
+        pack(self);
+        self.origin = origin;
+    }
+
+    /// Make room for `additional` more bytes without regrowing.
+    pub fn reserve(&mut self, additional: usize) {
+        self.buf.reserve(additional);
     }
 
     /// Write a single byte.
@@ -245,7 +282,7 @@ impl WriteCursor {
         if alignment <= 1 {
             return;
         }
-        let remainder = self.buf.len() % alignment;
+        let remainder = self.position() % alignment;
         if remainder != 0 {
             self.write_zeros(alignment - remainder);
         }
@@ -253,7 +290,7 @@ impl WriteCursor {
 
     /// Return the current write position (number of bytes written so far).
     pub fn position(&self) -> usize {
-        self.buf.len()
+        self.buf.len() - self.origin
     }
 
     /// Overwrite a `u16` at a previous position (little-endian).
@@ -262,6 +299,7 @@ impl WriteCursor {
     ///
     /// Panics if `pos + 2 > self.position()`.
     pub fn set_u16_le_at(&mut self, pos: usize, val: u16) {
+        let pos = pos + self.origin;
         self.buf[pos..pos + 2].copy_from_slice(&val.to_le_bytes());
     }
 
@@ -271,17 +309,18 @@ impl WriteCursor {
     ///
     /// Panics if `pos + 4 > self.position()`.
     pub fn set_u32_le_at(&mut self, pos: usize, val: u32) {
+        let pos = pos + self.origin;
         self.buf[pos..pos + 4].copy_from_slice(&val.to_le_bytes());
     }
 
-    /// Consume the cursor and return the underlying buffer.
+    /// Consume the cursor and return the underlying buffer, headroom included.
     pub fn into_inner(self) -> Vec<u8> {
         self.buf
     }
 
     /// Return a reference to the bytes written so far.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.buf
+        &self.buf[self.origin..]
     }
 }
 
@@ -421,6 +460,31 @@ mod tests {
     }
 
     // -- WriteCursor tests --
+
+    #[test]
+    fn local_origin_restores_the_outer_cursor_after_transform_headroom() {
+        let headroom = crate::msg::transform::TransformHeader::SIZE;
+        let mut cursor = WriteCursor::with_headroom(headroom);
+        let previous = [0xAA; 8];
+        cursor.write_bytes(&previous);
+
+        cursor.with_local_origin(|request| {
+            assert_eq!(request.position(), 0);
+            assert!(request.as_bytes().is_empty());
+            request.write_u32_le(0);
+            request.align_to(16);
+            request.set_u32_le_at(0, 0x12345678);
+            assert_eq!(request.position(), 16);
+        });
+
+        assert_eq!(cursor.position(), 24);
+        assert_eq!(&cursor.as_bytes()[..8], &previous);
+        assert_eq!(&cursor.as_bytes()[8..12], &0x12345678u32.to_le_bytes());
+        assert_eq!(
+            &cursor.into_inner()[..headroom],
+            &[0; crate::msg::transform::TransformHeader::SIZE]
+        );
+    }
 
     #[test]
     fn write_u8_produces_correct_byte() {

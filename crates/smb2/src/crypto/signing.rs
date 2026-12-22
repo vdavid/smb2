@@ -164,6 +164,21 @@ pub fn verify_signature(
     message_id: u64,
     is_cancel: bool,
 ) -> Result<(), Error> {
+    let mut buf = message.to_vec();
+    verify_signature_in_place(&mut buf, key, algorithm, message_id, is_cancel)
+}
+
+/// [`verify_signature`] for a caller that owns the message, so it can be
+/// verified without copying it. The signature field is zeroed while the
+/// signature is computed and put back before this returns, whatever the
+/// verdict: `message` comes back byte for byte as it went in.
+pub fn verify_signature_in_place(
+    message: &mut [u8],
+    key: &[u8],
+    algorithm: SigningAlgorithm,
+    message_id: u64,
+    is_cancel: bool,
+) -> Result<(), Error> {
     if message.len() < MIN_MESSAGE_LEN {
         return Err(Error::invalid_data(format!(
             "message too short for verification: {} bytes, need at least {}",
@@ -176,14 +191,15 @@ pub fn verify_signature(
     let mut received_sig = [0u8; SIGNATURE_LEN];
     received_sig.copy_from_slice(&message[SIGNATURE_OFFSET..SIGNATURE_OFFSET + SIGNATURE_LEN]);
 
-    // Step 2: zero the signature field in a copy.
-    let mut buf = message.to_vec();
-    buf[SIGNATURE_OFFSET..SIGNATURE_OFFSET + SIGNATURE_LEN].fill(0);
+    // Step 2: zero the signature field for the computation, then restore it.
+    message[SIGNATURE_OFFSET..SIGNATURE_OFFSET + SIGNATURE_LEN].fill(0);
 
     // Step 3: compute the expected signature.
     // is_response = true: the server signed this message, so the GMAC
     // nonce must have role bit = 1 (server).
-    let expected_sig = compute_signature(&buf, key, algorithm, message_id, is_cancel, true)?;
+    let computed = compute_signature(message, key, algorithm, message_id, is_cancel, true);
+    message[SIGNATURE_OFFSET..SIGNATURE_OFFSET + SIGNATURE_LEN].copy_from_slice(&received_sig);
+    let expected_sig = computed?;
 
     // Step 4: compare, in constant time. `!=` on arrays stops at the first
     // differing byte, which tells a forger timing a verifier how many leading
@@ -593,6 +609,30 @@ mod tests {
         let key = [0x55; 16];
         sign_message(&mut msg, &key, SigningAlgorithm::AesCmac, 0, false).unwrap();
         verify_signature(&msg, &key, SigningAlgorithm::AesCmac, 0, false).unwrap();
+    }
+
+    /// The receive path verifies a frame it owns without copying it, and the
+    /// bytes it hands on afterwards must be the ones that arrived.
+    #[test]
+    fn verify_in_place_leaves_the_message_as_received_whatever_the_verdict() {
+        for algo in [
+            SigningAlgorithm::HmacSha256,
+            SigningAlgorithm::AesCmac,
+            SigningAlgorithm::AesGmac,
+        ] {
+            let key = [0x55; 16];
+            let mut msg = make_test_message(b"verified where it sits");
+            sign_message_as_server(&mut msg, &key, algo, 42, false).unwrap();
+
+            let received = msg.clone();
+            verify_signature_in_place(&mut msg, &key, algo, 42, false).unwrap();
+            assert_eq!(msg, received, "{algo:?} accepted");
+
+            msg[70] ^= 0x01;
+            let tampered = msg.clone();
+            assert!(verify_signature_in_place(&mut msg, &key, algo, 42, false).is_err());
+            assert_eq!(msg, tampered, "{algo:?} refused");
+        }
     }
 
     #[test]

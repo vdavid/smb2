@@ -34,7 +34,9 @@ use crate::msg::read::{ReadRequest, ReadResponse, SMB2_CHANNEL_NONE};
 use crate::msg::set_info::SetInfoRequest;
 use crate::msg::tree_connect::{TreeConnectRequest, TreeConnectRequestFlags, TreeConnectResponse};
 use crate::msg::tree_disconnect::TreeDisconnectRequest;
-use crate::msg::write::{WriteRequest, WriteResponse};
+#[cfg(test)]
+use crate::msg::write::WriteRequest;
+use crate::msg::write::{WriteRequestRef, WriteResponse};
 use crate::pack::{FileTime, ReadCursor, Unpack};
 use crate::rt;
 use crate::types::flags::{FileAccessMask, FileAttributes};
@@ -75,7 +77,7 @@ where
                 let mut sent = 0;
                 while sent < data.len() {
                     let len = (data.len() - sent).min(pipe.next_len() as usize);
-                    pipe.send(data[sent..sent + len].to_vec()).await?;
+                    pipe.send(&data[sent..sent + len]).await?;
                     sent += len;
                 }
             }
@@ -1116,9 +1118,7 @@ impl Tree {
             // Empty file.
             Vec::new()
         } else {
-            let mut cursor = ReadCursor::new(read_body);
-            let read_resp = ReadResponse::unpack(&mut cursor)?;
-            read_resp.data
+            ReadResponse::data_in(read_body)?.to_vec()
         };
 
         // A failed CLOSE doesn't fail the read: the data is already here.
@@ -1934,6 +1934,10 @@ impl Tree {
     /// the server's connection process. The data is flushed when this
     /// returns, and a refused FLUSH is an error (after the handle is closed).
     ///
+    /// With [`Connection::set_one_frame_small_writes`] the CLOSE rides in the
+    /// same frame after the FLUSH (1 round trip), for a server known to take
+    /// that. Whatever that chain leaves open still gets a standalone CLOSE.
+    ///
     /// Dropping the future after the first frame leaves the handle open until
     /// the session ends, as with any multi-round-trip write.
     ///
@@ -2025,7 +2029,7 @@ impl Tree {
         // Build WRITE request with sentinel FileId.
         // DataOffset = Header::SIZE (64) + WriteRequest fixed body (48) = 0x70.
         let write_credit_charge = credits::charge_for_payload(data.len() as u64);
-        let write_req = WriteRequest {
+        let write_req = WriteRequestRef {
             data_offset: 0x70,
             offset: 0,
             file_id: FileId::SENTINEL,
@@ -2034,16 +2038,21 @@ impl Tree {
             write_channel_info_offset: 0,
             write_channel_info_length: 0,
             flags: 0,
-            data: data.to_vec(),
+            data,
         };
 
         let flush_req = FlushRequest {
             file_id: FileId::SENTINEL,
         };
 
-        // ❌ Nothing may follow the FLUSH: it's the op that goes async, and
-        // only the last op in a chain may (AGENTS.md pitfall 33). The CLOSE
-        // goes on its own.
+        let close_req = CloseRequest {
+            flags: 0,
+            file_id: FileId::SENTINEL,
+        };
+
+        // The default chain ends with FLUSH so servers can process it
+        // asynchronously. The opt-in is for servers that support FLUSH
+        // before CLOSE (AGENTS.md pitfall 33).
         let ops = [
             CompoundOp {
                 command: Command::Create,
@@ -2063,15 +2072,31 @@ impl Tree {
                 tree_id: Some(self.tree_id),
                 credit_charge: CreditCharge(1),
             },
+            CompoundOp {
+                command: Command::Close,
+                body: &close_req,
+                tree_id: Some(self.tree_id),
+                credit_charge: CreditCharge(1),
+            },
         ];
+        let ops = if conn.one_frame_small_writes() {
+            &ops[..]
+        } else {
+            &ops[..3]
+        };
 
-        let responses = all_or_first_err(conn.execute_compound(&ops).await?, ops.len())?;
+        let responses = all_or_first_err(conn.execute_compound(ops).await?, ops.len())?;
 
         let create_header = &responses[0].header;
         let create_body = &responses[0].body;
         let write_header = &responses[1].header;
         let write_body = &responses[1].body;
         let flush_header = &responses[2].header;
+        // A CLOSE in the chain that didn't succeed left the handle open (a
+        // server fails it along with a refused WRITE or FLUSH).
+        let closed_in_chain = responses
+            .get(3)
+            .is_some_and(|close| close.header.status == NtStatus::SUCCESS);
 
         // Check CREATE response.
         if create_header.status != NtStatus::SUCCESS {
@@ -2086,15 +2111,18 @@ impl Tree {
         let create_resp = CreateResponse::unpack(&mut cursor)?;
         let file_id = create_resp.file_id;
         // So a WRITE answer that doesn't parse can't leave the handle open.
-        let open = OpenHandle::new(self, conn, file_id, "write_file_compound");
+        let open =
+            (!closed_in_chain).then(|| OpenHandle::new(self, conn, file_id, "write_file_compound"));
 
         // Check WRITE response.
         if write_header.status != NtStatus::SUCCESS {
-            debug!(
-                "tree: compound WRITE failed ({:?}), issuing standalone CLOSE",
-                write_header.status
-            );
-            let _ = open.close(self, conn).await;
+            if let Some(open) = open {
+                debug!(
+                    "tree: compound WRITE failed ({:?}), issuing standalone CLOSE",
+                    write_header.status
+                );
+                let _ = open.close(self, conn).await;
+            }
             return Err(Error::Protocol {
                 status: write_header.status,
                 command: Command::Write,
@@ -2108,15 +2136,19 @@ impl Tree {
         if flush_header.status != NtStatus::SUCCESS {
             // Nothing vouches for the data, so the write isn't done. The
             // handle still has to go.
-            let _ = open.close(self, conn).await;
+            if let Some(open) = open {
+                let _ = open.close(self, conn).await;
+            }
             return Err(Error::Protocol {
                 status: flush_header.status,
                 command: Command::Flush,
             });
         }
-        if let Err(e) = open.close(self, conn).await {
-            // Written and flushed; the handle goes with the session at worst.
-            debug!("tree: CLOSE after the compound write failed: {e} (data already flushed)");
+        if let Some(open) = open {
+            if let Err(e) = open.close(self, conn).await {
+                // Written and flushed; the handle goes with the session at worst.
+                debug!("tree: CLOSE after the compound write failed: {e} (data already flushed)");
+            }
         }
 
         debug!(
@@ -2128,10 +2160,9 @@ impl Tree {
 
     /// Write data to a file (create or overwrite).
     ///
-    /// For data that fits in MaxWriteSize (typically 64 KB to 8 MB), uses a
-    /// compound CREATE+WRITE+FLUSH and a standalone CLOSE (2 round trips; see
-    /// [`write_file_compound`](Self::write_file_compound)). For larger data,
-    /// falls back to the pipelined write path.
+    /// For data within [`Connection::compound_write_limit`], uses
+    /// [`write_file_compound`](Self::write_file_compound). For larger data,
+    /// uses the pipelined write path.
     ///
     /// Returns the total number of bytes written.
     pub async fn write_file(&self, conn: &mut Connection, path: &str, data: &[u8]) -> Result<u64> {
@@ -2488,7 +2519,7 @@ impl Tree {
             let mut sent = 0;
             while sent < data.len() {
                 let len = (data.len() - sent).min(pipe.next_len() as usize);
-                pipe.send(data[sent..sent + len].to_vec()).await?;
+                pipe.send(&data[sent..sent + len]).await?;
                 sent += len;
             }
             pipe.drain().await?;
@@ -3408,15 +3439,14 @@ impl Tree {
                 });
             }
 
-            let mut cursor = ReadCursor::new(&frame.body);
-            let resp = ReadResponse::unpack(&mut cursor)?;
+            let chunk = ReadResponse::data_in(&frame.body)?;
 
-            if resp.data.is_empty() {
+            if chunk.is_empty() {
                 break;
             }
 
-            offset += resp.data.len() as u64;
-            data.extend_from_slice(&resp.data);
+            offset += chunk.len() as u64;
+            data.extend_from_slice(chunk);
         }
 
         Ok(data)
@@ -3521,14 +3551,13 @@ impl Tree {
                 });
             }
 
-            let mut cursor = ReadCursor::new(&frame.body);
-            let resp = ReadResponse::unpack(&mut cursor)?;
+            let chunk = ReadResponse::data_in(&frame.body)?;
 
-            if !resp.data.is_empty() {
+            if !chunk.is_empty() {
                 let dest_offset = chunk_index as u64 * chunk_size as u64;
-                let dest_end = (dest_offset as usize + resp.data.len()).min(data.len());
+                let dest_end = (dest_offset as usize + chunk.len()).min(data.len());
                 let src_len = dest_end - dest_offset as usize;
-                data[dest_offset as usize..dest_end].copy_from_slice(&resp.data[..src_len]);
+                data[dest_offset as usize..dest_end].copy_from_slice(&chunk[..src_len]);
             }
 
             if chunks_sent < total_chunks {
@@ -3630,14 +3659,13 @@ impl Tree {
                 });
             }
 
-            let mut cursor = ReadCursor::new(&frame.body);
-            let resp = ReadResponse::unpack(&mut cursor)?;
+            let chunk = ReadResponse::data_in(&frame.body)?;
 
-            if !resp.data.is_empty() {
+            if !chunk.is_empty() {
                 let dest_offset = chunk_index as u64 * chunk_size as u64;
-                let dest_end = (dest_offset as usize + resp.data.len()).min(data.len());
+                let dest_end = (dest_offset as usize + chunk.len()).min(data.len());
                 let src_len = dest_end - dest_offset as usize;
-                data[dest_offset as usize..dest_end].copy_from_slice(&resp.data[..src_len]);
+                data[dest_offset as usize..dest_end].copy_from_slice(&chunk[..src_len]);
                 bytes_received += src_len as u64;
             }
 
@@ -8318,6 +8346,83 @@ mod tests {
             file_id,
             "the handle is closed even though the FLUSH failed"
         );
+    }
+
+    #[tokio::test]
+    async fn a_one_frame_small_write_carries_its_close_and_sends_nothing_after() {
+        let mock = Arc::new(MockTransport::new());
+        let mut conn = setup_connection(&mock);
+        conn.set_one_frame_small_writes(true);
+        mock.queue_response(build_tree_connect_response(TreeId(7), ShareType::Disk));
+        let tree = Tree::connect(&mut conn, "share").await.unwrap();
+
+        let file_id = FileId {
+            persistent: 3,
+            volatile: 4,
+        };
+        mock.queue_response(build_compound_response_frame(&[
+            build_create_response(file_id, 0),
+            build_write_response(3),
+            build_flush_response(),
+            build_close_response(),
+        ]));
+
+        let written = tree
+            .write_file_compound(&mut conn, "one.txt", b"abc")
+            .await
+            .unwrap();
+
+        assert_eq!(written, 3);
+        assert_eq!(
+            compound_commands(&mock.sent_message(1).unwrap()),
+            vec![
+                Command::Create,
+                Command::Write,
+                Command::Flush,
+                Command::Close
+            ]
+        );
+        // TreeConnect + the one chain: the handle it closed gets no second CLOSE.
+        assert_eq!(mock.sent_count(), 2);
+    }
+
+    /// What Windows Server answers a FLUSH that isn't last in its chain.
+    #[tokio::test]
+    async fn a_one_frame_small_write_closes_what_a_refused_flush_left_open() {
+        let mock = Arc::new(MockTransport::new());
+        let mut conn = setup_connection(&mock);
+        conn.set_one_frame_small_writes(true);
+        mock.queue_response(build_tree_connect_response(TreeId(7), ShareType::Disk));
+        let tree = Tree::connect(&mut conn, "share").await.unwrap();
+
+        let file_id = FileId {
+            persistent: 5,
+            volatile: 6,
+        };
+        mock.queue_response(build_compound_response_frame(&[
+            build_create_response(file_id, 0),
+            build_write_response(3),
+            build_status_reply(Command::Flush, NtStatus::INTERNAL_ERROR),
+            build_status_reply(Command::Close, NtStatus::INTERNAL_ERROR),
+        ]));
+        mock.queue_response(build_close_response());
+
+        let err = tree
+            .write_file_compound(&mut conn, "refused.txt", b"abc")
+            .await
+            .expect_err("a refused FLUSH must not read as written");
+
+        assert!(
+            matches!(
+                err,
+                Error::Protocol {
+                    status: NtStatus::INTERNAL_ERROR,
+                    command: Command::Flush,
+                }
+            ),
+            "got: {err:?}"
+        );
+        assert_eq!(standalone_close(&mock.sent_message(2).unwrap()), file_id);
     }
 
     /// The CREATE disposition the compound write at `sent_index` asked for.

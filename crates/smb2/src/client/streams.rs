@@ -28,7 +28,7 @@ use crate::msg::create::{CreateDisposition, CreateRequest, CreateResponse, Imper
 use crate::msg::query_info::{InfoType, QueryInfoRequest, QueryInfoResponse};
 use crate::msg::read::{ReadRequest, ReadResponse, SMB2_CHANNEL_NONE};
 use crate::msg::set_info::{InfoType as SetInfoType, SetInfoRequest};
-use crate::msg::write::{WriteRequest, WriteResponse};
+use crate::msg::write::{WriteRequestRef, WriteResponse};
 use crate::pack::{ReadCursor, Unpack};
 use crate::types::flags::FileAccessMask;
 use crate::types::status::NtStatus;
@@ -501,14 +501,14 @@ impl Tree {
                 NtStatus::SUCCESS => {}
                 status => break Err(protocol(status, Command::Read)),
             }
-            let resp = match ReadResponse::unpack(&mut ReadCursor::new(&frame.body)) {
-                Ok(resp) => resp,
+            let chunk = match ReadResponse::data_in(&frame.body) {
+                Ok(chunk) => chunk,
                 Err(e) => break Err(e),
             };
-            if resp.data.is_empty() {
+            if chunk.is_empty() {
                 break Ok(());
             }
-            data.extend_from_slice(&resp.data);
+            data.extend_from_slice(chunk);
         };
         let _ = open.close(self, conn).await;
         outcome.map(|()| data)
@@ -819,8 +819,8 @@ const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 
 /// A WRITE of `data` at `offset`. `DataOffset` = header (64) + the WRITE's fixed
 /// body (48) = 0x70.
-fn sentinel_write(file_id: FileId, offset: u64, data: &[u8]) -> WriteRequest {
-    WriteRequest {
+fn sentinel_write(file_id: FileId, offset: u64, data: &[u8]) -> WriteRequestRef<'_> {
+    WriteRequestRef {
         data_offset: 0x70,
         offset,
         file_id,
@@ -829,7 +829,7 @@ fn sentinel_write(file_id: FileId, offset: u64, data: &[u8]) -> WriteRequest {
         write_channel_info_offset: 0,
         write_channel_info_length: 0,
         flags: 0,
-        data: data.to_vec(),
+        data,
     }
 }
 

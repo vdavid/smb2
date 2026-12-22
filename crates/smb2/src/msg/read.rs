@@ -173,6 +173,30 @@ pub struct ReadResponse {
 
 impl ReadResponse {
     pub const STRUCTURE_SIZE: u16 = 17;
+
+    /// The data of a READ response, borrowed from the response `body` instead
+    /// of copied out of it. Accepts and refuses exactly what
+    /// [`unpack`](Unpack::unpack) does.
+    pub fn data_in(body: &[u8]) -> Result<&[u8]> {
+        let mut cursor = ReadCursor::new(body);
+        let structure_size = cursor.read_u16_le()?;
+        if structure_size != Self::STRUCTURE_SIZE {
+            return Err(Error::invalid_data(format!(
+                "invalid ReadResponse structure size: expected {}, got {}",
+                Self::STRUCTURE_SIZE,
+                structure_size
+            )));
+        }
+        let _data_offset = cursor.read_u8()?;
+        let _reserved = cursor.read_u8()?;
+        let data_length = cursor.read_u32_le()?;
+        let _data_remaining = cursor.read_u32_le()?;
+        let _flags = cursor.read_u32_le()?;
+        if data_length == 0 {
+            return Ok(&[]);
+        }
+        cursor.read_bytes_bounded(data_length as usize)
+    }
 }
 
 impl Pack for ReadResponse {

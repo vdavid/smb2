@@ -7,6 +7,14 @@ The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- `ClientConfig::one_frame_small_writes` and `Connection::set_one_frame_small_writes` let callers send small writes in one round trip on compatible servers. The option defaults to `false`. Exhaustive `ClientConfig` literals must supply the new field.
+
+### Changed
+
+- File transfers avoid intermediate payload copies. `FileDownload::next_chunk` and the `body` and `raw` fields of `Frame` now return or hold `bytes::Bytes` views into the response buffer. Call `.to_vec()` where an owned, mutable `Vec<u8>` is required.
+
 ## [0.44.0] - 2026-12-09
 
 ### Added

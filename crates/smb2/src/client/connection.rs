@@ -1562,6 +1562,7 @@ use crate::types::status::NtStatus;
 use crate::types::{
     Command, CreditCharge, Dialect, FileId, MessageId, OplockLevel, SessionId, TreeId,
 };
+use bytes::Bytes;
 
 // ── Reconnect ──────────────────────────────────────────────────────────────
 
@@ -1876,17 +1877,17 @@ fn negotiated_cipher(
 ///   hash updates and any caller that wants to re-verify signatures or
 ///   inspect the original wire bytes.
 ///
-/// Callers receive one `Frame` per matched `MessageId`. Frames are owned;
-/// the receiver task allocates fresh `Vec`s for `body` / `raw` as it splits
-/// compound frames, so you can store or mutate them freely.
+/// Callers receive one `Frame` per matched `MessageId`. `body` and `raw` are
+/// cheap to clone and slice. All sub-responses from a single transport frame
+/// share the decoded buffer, and each view keeps that buffer alive.
 #[derive(Debug)]
 pub struct Frame {
     /// Parsed SMB2 header of this sub-response.
     pub header: Header,
     /// Sub-frame bytes after the header (body portion only).
-    pub body: Vec<u8>,
+    pub body: Bytes,
     /// Full sub-frame bytes including the header.
-    pub raw: Vec<u8>,
+    pub raw: Bytes,
 }
 
 /// One sub-operation in a compound request, as passed to
@@ -2275,6 +2276,10 @@ struct Inner {
     /// server asks for (`ClientConfig::require_encryption`). Survives a
     /// revival, like the rest of the caller's settings.
     require_encryption: AtomicBool,
+    /// Whether a small write carries its CLOSE in the same compound as its
+    /// FLUSH (`ClientConfig::one_frame_small_writes`). Survives a revival,
+    /// like the rest of the caller's settings.
+    one_frame_small_writes: AtomicBool,
     /// Whether this connection's NEGOTIATE has been proven with a signed
     /// `FSCTL_VALIDATE_NEGOTIATE_INFO` (or needs no proof: SMB 3.1.1).
     /// Cleared by every NEGOTIATE, so a revival validates its own.
@@ -2460,6 +2465,7 @@ impl Inner {
             compression_enabled: AtomicBool::new(false),
             compression_requested: AtomicBool::new(true),
             require_encryption: AtomicBool::new(false),
+            one_frame_small_writes: AtomicBool::new(false),
             negotiate_validated: AtomicBool::new(false),
             preauth_hasher: StdMutex::new(PreauthHasher::new()),
             dfs_trees: StdMutex::new(HashSet::new()),
@@ -2473,8 +2479,8 @@ impl Inner {
     /// `wire_bytes_sent` counter. The single funnel for every outbound
     /// frame — keeps `wire_bytes_sent` from drifting as new send sites
     /// are added.
-    async fn send_and_count(self: &Arc<Self>, bytes: &[u8], command: Command) -> Result<()> {
-        let (job, frame) = self.write_job(bytes.to_vec(), command);
+    async fn send_and_count(self: &Arc<Self>, bytes: Vec<u8>, command: Command) -> Result<()> {
+        let (job, frame) = self.write_job(bytes, command);
         // Snapshot the queue rather than holding the lock across the await: a
         // revival may swap it underneath us, and enqueuing into the retired
         // queue is exactly right — that frame belongs to the dead session and
@@ -3425,7 +3431,7 @@ impl Connection {
 
         let rtt_start = std::time::Instant::now();
         self.inner
-            .send_and_count(&req_bytes, Command::Negotiate)
+            .send_and_count(req_bytes, Command::Negotiate)
             .await?;
         reservation.commit();
         self.inner.mark_sent(&[msg_id]);
@@ -4065,7 +4071,9 @@ impl Connection {
     ///
     /// The server's `MaxWriteSize`, which bounds one WRITE, lowered once the
     /// server has shown a [`credit_ceiling`](Self::credit_ceiling) to what
-    /// half the window funds next to the CREATE and FLUSH riding along. Half,
+    /// half the window funds next to the CREATE and FLUSH riding along (and
+    /// the CLOSE, with
+    /// [`set_one_frame_small_writes`](Self::set_one_frame_small_writes)). Half,
     /// because a chain charging the whole window can only be funded once
     /// everything else on the connection has been answered, and a directory
     /// watcher's long poll never is on cue. Can be 0 on a tiny window, meaning
@@ -4078,7 +4086,8 @@ impl Connection {
     #[must_use]
     pub fn compound_write_limit(&self) -> u64 {
         let max_write = self.params().map_or(65536, |p| p.max_write_size);
-        self.fundable_payload(u64::from(max_write), 2)
+        let riders = 2 + u16::from(self.one_frame_small_writes());
+        self.fundable_payload(u64::from(max_write), riders)
     }
 
     /// Whether this server has refused a listing in
@@ -4169,6 +4178,22 @@ impl Connection {
     /// ([`set_require_encryption`](Self::set_require_encryption)).
     pub fn require_encryption(&self) -> bool {
         self.inner.require_encryption.load(Ordering::Acquire)
+    }
+
+    /// Send every small write on this connection as one compound, CLOSE
+    /// included (one round trip instead of two).
+    /// [`ClientConfig::one_frame_small_writes`](crate::ClientConfig::one_frame_small_writes)
+    /// documents which servers take it. A revival keeps it.
+    pub fn set_one_frame_small_writes(&self, on: bool) {
+        self.inner
+            .one_frame_small_writes
+            .store(on, Ordering::Release);
+    }
+
+    /// Whether small writes on this connection carry their CLOSE in the same
+    /// compound ([`set_one_frame_small_writes`](Self::set_one_frame_small_writes)).
+    pub fn one_frame_small_writes(&self) -> bool {
+        self.inner.one_frame_small_writes.load(Ordering::Acquire)
     }
 
     /// Whether compression is active on this connection.
@@ -4276,13 +4301,14 @@ impl Connection {
             header.flags |= HeaderFlags::new(HeaderFlags::DFS_OPERATIONS);
         }
 
-        let mut msg_bytes = pack_message(&header, body);
-        let captured = msg_bytes.clone();
+        let headroom = encryption_headroom(should_encrypt);
+        let mut msg_bytes = pack_message_with_headroom(&header, body, headroom);
+        let captured = msg_bytes[headroom..].to_vec();
 
         let guard = self.register_request_waiter(msg_id, command, session_id, tree_id)?;
 
         let wire_bytes = if should_encrypt {
-            match self.encrypt_bytes(&msg_bytes) {
+            match self.encrypt_frame(msg_bytes) {
                 Ok(enc) => enc,
                 Err(e) => return Err(e),
             }
@@ -4301,7 +4327,7 @@ impl Connection {
             msg_bytes
         };
 
-        self.inner.send_and_count(&wire_bytes, command).await?;
+        self.inner.send_and_count(wire_bytes, command).await?;
         reservation.commit();
         self.inner.mark_sent(&[msg_id]);
         // TRACE, not DEBUG: per-request frame plumbing. Fires for every request, so at
@@ -4388,7 +4414,8 @@ impl Connection {
             header.flags |= HeaderFlags::new(HeaderFlags::DFS_OPERATIONS);
         }
 
-        let mut msg_bytes = pack_message(&header, body);
+        let mut msg_bytes =
+            pack_message_with_headroom(&header, body, encryption_headroom(should_encrypt));
 
         // Register waiter BEFORE send so the receiver task can match any
         // fast-arriving response. `register_waiter` atomically rechecks
@@ -4400,7 +4427,7 @@ impl Connection {
 
         // Build the wire bytes with encryption / signing / compression.
         let wire_bytes = if should_encrypt {
-            match self.encrypt_bytes(&msg_bytes) {
+            match self.encrypt_frame(msg_bytes) {
                 Ok(enc) => enc,
                 Err(e) => return Err(e),
             }
@@ -4419,7 +4446,8 @@ impl Connection {
             if self.compression_enabled() && msg_bytes.len() > Header::SIZE {
                 if let Some(compressed) = compress_message(&msg_bytes, Header::SIZE) {
                     let framed = build_compressed_frame(&compressed);
-                    match self.inner.send_and_count(&framed, command).await {
+                    let framed_len = framed.len();
+                    match self.inner.send_and_count(framed, command).await {
                         Ok(()) => {
                             reservation.commit();
                             self.inner.mark_sent(&[msg_id]);
@@ -4427,7 +4455,7 @@ impl Connection {
                             trace!(
                                 "execute: cmd={:?}, msg_id={}, credit_charge={}, tree_id={:?}, signed={}, compressed {}->{} bytes",
                                 command, msg_id.0, charge, tree_id, should_sign,
-                                msg_bytes.len(), framed.len()
+                                msg_bytes.len(), framed_len
                             );
                             return self.await_response(guard, command).await;
                         }
@@ -4441,7 +4469,8 @@ impl Connection {
             msg_bytes
         };
 
-        if let Err(e) = self.inner.send_and_count(&wire_bytes, command).await {
+        let wire_len = wire_bytes.len();
+        if let Err(e) = self.inner.send_and_count(wire_bytes, command).await {
             self.remove_waiter(msg_id);
             return Err(e);
         }
@@ -4450,7 +4479,7 @@ impl Connection {
         // TRACE: per-request frame plumbing (see execute_cap above).
         trace!(
             "execute: cmd={:?}, msg_id={}, credit_charge={}, tree_id={:?}, signed={}, encrypted={}, len={}",
-            command, msg_id.0, charge, tree_id, should_sign, should_encrypt, wire_bytes.len()
+            command, msg_id.0, charge, tree_id, should_sign, should_encrypt, wire_len
         );
         self.await_response(guard, command).await
     }
@@ -4523,7 +4552,7 @@ impl Connection {
         mut reservation: CreditReservation,
     ) -> Result<WaiterGuard> {
         let request = self.prepare_request(command, body, tree_id, charge, &mut reservation)?;
-        self.inner.send_and_count(&request.wire, command).await?;
+        self.inner.send_and_count(request.wire, command).await?;
         reservation.commit();
         self.inner.mark_sent(&[request.msg_id]);
         trace!(
@@ -4748,12 +4777,13 @@ impl Connection {
             header.flags |= HeaderFlags::new(HeaderFlags::DFS_OPERATIONS);
         }
 
-        let mut msg_bytes = pack_message(&header, body);
+        let mut msg_bytes =
+            pack_message_with_headroom(&header, body, encryption_headroom(should_encrypt));
 
         let guard = self.register_request_waiter(msg_id, command, session_id, tree_id)?;
 
         if should_encrypt {
-            let wire = self.encrypt_bytes(&msg_bytes)?;
+            let wire = self.encrypt_frame(msg_bytes)?;
             let shape = WireShape::Encrypted { len: wire.len() };
             return Ok(PreparedRequest {
                 msg_id,
@@ -4962,9 +4992,22 @@ impl Connection {
 
         let session_id = self.session_for_request()?;
         let mut message_ids: Vec<MessageId> = Vec::with_capacity(ops.len());
-        let mut sub_requests: Vec<Vec<u8>> = Vec::with_capacity(ops.len());
+        // Every sub-request is packed straight into the one buffer that goes
+        // on the wire, each starting 8-byte aligned behind the one before.
+        let headroom = encryption_headroom(should_encrypt);
+        let mut cursor = WriteCursor::with_headroom(headroom);
+        let mut starts: Vec<usize> = Vec::with_capacity(ops.len() + 1);
 
-        for (i, op) in ops.iter().enumerate() {
+        // Store each suffix's capacity estimate here until packing reaches it.
+        // Then replace the estimate with that sub-request's start offset.
+        let mut remaining_room = 0;
+        for op in ops.iter().rev() {
+            remaining_room += COMPOUND_SUB_REQUEST_ROOM + op.body.packed_len_hint();
+            starts.push(remaining_room);
+        }
+        starts.reverse();
+
+        for (i, (op, start)) in ops.iter().zip(&mut starts).enumerate() {
             let charge = op.credit_charge.0.max(1);
             let msg_id = self.allocate_msg_id(charge as u64);
 
@@ -4985,29 +5028,31 @@ impl Connection {
             }
 
             message_ids.push(msg_id);
-            sub_requests.push(pack_message(&header, op.body));
+            // Reserve at the actual position in case an earlier body used
+            // more than its allowance.
+            cursor.reserve(*start);
+            // 8-byte align all but the last sub-request: the padding belongs
+            // to the one it follows.
+            cursor.align_to(8);
+            *start = cursor.position();
+            cursor.with_local_origin(|cursor| {
+                header.pack(cursor);
+                op.body.pack(cursor);
+            });
         }
+        starts.push(cursor.position());
 
-        // 8-byte align all but the last sub-request, then wire up
-        // `NextCommand` offsets.
-        let last_idx = sub_requests.len() - 1;
-        for sub_req in sub_requests.iter_mut().take(last_idx) {
-            let rem = sub_req.len() % 8;
-            if rem != 0 {
-                let pad = 8 - rem;
-                let new_len = sub_req.len() + pad;
-                sub_req.resize(new_len, 0);
-            }
+        // Wire up the `NextCommand` offsets.
+        for pair in starts[..ops.len()].windows(2) {
+            cursor.set_u32_le_at(pair[0] + 20, (pair[1] - pair[0]) as u32);
         }
-        for sub_req in sub_requests.iter_mut().take(last_idx) {
-            let next_cmd = sub_req.len() as u32;
-            sub_req[20..24].copy_from_slice(&next_cmd.to_le_bytes());
-        }
+        let mut compound_buf = cursor.into_inner();
 
         if should_sign && !should_encrypt {
             let c = self.inner.crypto.lock().unwrap();
             if let (Some(key), Some(algo)) = (&c.signing_key, &c.signing_algorithm) {
-                for (i, sub_req) in sub_requests.iter_mut().enumerate() {
+                for (i, pair) in starts.windows(2).enumerate() {
+                    let sub_req = &mut compound_buf[headroom + pair[0]..headroom + pair[1]];
                     signing::sign_message(sub_req, key, *algo, message_ids[i].0, false)?;
                 }
             }
@@ -5037,20 +5082,15 @@ impl Connection {
             guards.push_back(guard);
         }
 
-        let total_len: usize = sub_requests.iter().map(|r| r.len()).sum();
-        let mut compound_buf = Vec::with_capacity(total_len);
-        for sub_req in &sub_requests {
-            compound_buf.extend_from_slice(sub_req);
-        }
-
+        let total_len = compound_buf.len() - headroom;
         let send_result = if should_encrypt {
-            match self.encrypt_bytes(&compound_buf) {
-                Ok(enc) => self.inner.send_and_count(&enc, ops[0].command).await,
+            match self.encrypt_frame(compound_buf) {
+                Ok(enc) => self.inner.send_and_count(enc, ops[0].command).await,
                 Err(e) => return Err(e),
             }
         } else {
             self.inner
-                .send_and_count(&compound_buf, ops[0].command)
+                .send_and_count(compound_buf, ops[0].command)
                 .await
         };
         send_result?;
@@ -5061,7 +5101,7 @@ impl Connection {
         trace!(
             "execute_compound: {} operations, total_len={}, msg_ids={:?}, signed={}, encrypted={}",
             ops.len(),
-            compound_buf.len(),
+            total_len,
             message_ids.iter().map(|m| m.0).collect::<Vec<_>>(),
             should_sign,
             should_encrypt,
@@ -5196,12 +5236,13 @@ impl Connection {
         }
 
         let body = CancelRequest;
-        let mut msg_bytes = pack_message(&header, &body);
+        let mut msg_bytes =
+            pack_message_with_headroom(&header, &body, encryption_headroom(should_encrypt));
 
         if should_encrypt {
-            let encrypted = self.encrypt_bytes(&msg_bytes)?;
+            let encrypted = self.encrypt_frame(msg_bytes)?;
             self.inner
-                .send_and_count(&encrypted, Command::Cancel)
+                .send_and_count(encrypted, Command::Cancel)
                 .await?;
             trace!(
                 "send_cancel: msg_id={}, async_id={:?}, encrypted",
@@ -5221,7 +5262,7 @@ impl Connection {
                 }
             }
             self.inner
-                .send_and_count(&msg_bytes, Command::Cancel)
+                .send_and_count(msg_bytes, Command::Cancel)
                 .await?;
             trace!(
                 "send_cancel: msg_id={}, async_id={:?}, signed={}",
@@ -5233,8 +5274,9 @@ impl Connection {
         Ok(())
     }
 
-    /// Encrypt plaintext into a TRANSFORM_HEADER + ciphertext frame.
-    fn encrypt_bytes(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+    /// Turn a message packed behind [`encryption_headroom`] into the
+    /// TRANSFORM_HEADER + ciphertext frame, in the buffer it was packed in.
+    fn encrypt_frame(&self, mut frame: Vec<u8>) -> Result<Vec<u8>> {
         let mut c = self.inner.crypto.lock().unwrap();
         let (enc_key, cipher) = c
             .encryption
@@ -5249,20 +5291,16 @@ impl Connection {
             .next(cipher);
         drop(c);
 
-        let (transform_header, ciphertext) =
-            encryption::encrypt_message(plaintext, &enc_key, cipher, &nonce, session_id)?;
-
-        let mut encrypted = transform_header;
-        encrypted.extend_from_slice(&ciphertext);
+        encryption::encrypt_in_place(&mut frame, &enc_key, cipher, &nonce, session_id)?;
 
         trace!(
             "encrypt: plaintext={} bytes, encrypted={} bytes, nonce={:02X?}",
-            plaintext.len(),
-            encrypted.len(),
+            frame.len() - TransformHeader::SIZE,
+            frame.len(),
             &nonce[..cipher.nonce_len()]
         );
 
-        Ok(encrypted)
+        Ok(frame)
     }
 
     /// Register a tree as DFS-enabled.
@@ -6707,9 +6745,15 @@ async fn receiver_loop(
         // notify; log-and-continue would leave the matching waiter
         // hanging forever. Teardown fans Err(Disconnected) to every
         // pending waiter; the caller reconnects.
-        let (decoded, was_encrypted) = if raw.len() >= 4 && raw[0..4] == TRANSFORM_PROTOCOL_ID {
-            match decrypt_frame(&raw, &inner) {
-                Ok(plain) => (plain, true),
+        // From here the frame is one buffer, worked on where it sits and then
+        // shared: `decoded[start..]` is the message, and what goes to the
+        // waiters are views into it, never copies.
+        let mut decoded = raw;
+        let mut start = 0usize;
+        let was_encrypted = decoded.len() >= 4 && decoded[0..4] == TRANSFORM_PROTOCOL_ID;
+        if was_encrypted {
+            match decrypt_frame(&mut decoded, &inner) {
+                Ok(()) => start = TransformHeader::SIZE,
                 Err(e) => {
                     inner
                         .metrics
@@ -6728,14 +6772,15 @@ async fn receiver_loop(
                     return;
                 }
             }
-        } else {
-            (raw, false)
-        };
+        }
 
         // Decompress if COMPRESSION_HEADER.
-        let decoded = if decoded.len() >= 4 && decoded[0..4] == COMPRESSION_PROTOCOL_ID {
-            match decompress_response(&decoded) {
-                Ok(plain) => plain,
+        if decoded.len() >= start + 4 && decoded[start..start + 4] == COMPRESSION_PROTOCOL_ID {
+            match decompress_response(&decoded[start..]) {
+                Ok(plain) => {
+                    decoded = plain;
+                    start = 0;
+                }
                 Err(e) => {
                     inner
                         .metrics
@@ -6754,12 +6799,10 @@ async fn receiver_loop(
                     return;
                 }
             }
-        } else {
-            decoded
-        };
+        }
 
         // Split by NextCommand.
-        let sub_frames = match split_compound(&decoded) {
+        let sub_frames = match split_compound_ranges(&decoded[start..]) {
             Ok(subs) => subs,
             Err(e) => {
                 inner
@@ -6781,18 +6824,19 @@ async fn receiver_loop(
         };
 
         // Produce a list of routable entries for this transport frame.
-        // SubFrameAction::Skip frames (oplock break, STATUS_PENDING) are
-        // dropped silently. A parse error from prepare_sub_frame is fatal:
+        // SubFrameVerdict::Skip frames (oplock break, STATUS_PENDING) are
+        // dropped silently. A parse error from inspect_sub_frame is fatal:
         // the compound split succeeded (framing looked valid) but a header
         // inside is corrupt — the connection is out of sync and we can't
         // recover. Tear down so pending waiters see Err(Disconnected)
         // rather than hanging forever.
-        let mut routable: Vec<(MessageId, Result<Frame>)> = Vec::new();
+        let mut verdicts: Vec<(MessageId, Result<Header>, std::ops::Range<usize>)> = Vec::new();
         for sub in sub_frames {
-            match prepare_sub_frame(&sub, was_encrypted, &inner) {
-                Ok(SubFrameAction::Route(msg_id, result)) => routable.push((msg_id, result)),
-                Ok(SubFrameAction::Skip) => { /* notification / STATUS_PENDING */ }
-                Ok(SubFrameAction::AckOplockBreak(brk, tree_id)) => {
+            let sub = start + sub.start..start + sub.end;
+            match inspect_sub_frame(&mut decoded[sub.clone()], was_encrypted, &inner) {
+                Ok(SubFrameVerdict::Route(msg_id, result)) => verdicts.push((msg_id, result, sub)),
+                Ok(SubFrameVerdict::Skip) => { /* notification / STATUS_PENDING */ }
+                Ok(SubFrameVerdict::AckOplockBreak(brk, tree_id)) => {
                     acknowledge_oplock_break(&inner, brk, tree_id);
                 }
                 Err(e) => {
@@ -6815,9 +6859,22 @@ async fn receiver_loop(
             }
         }
 
-        if routable.is_empty() {
+        if verdicts.is_empty() {
             continue;
         }
+
+        let shared = Bytes::from(decoded);
+        let routable: Vec<(MessageId, Result<Frame>)> = verdicts
+            .into_iter()
+            .map(|(msg_id, result, sub)| {
+                let frame = result.map(|header| Frame {
+                    header,
+                    body: shared.slice(sub.start + Header::SIZE..sub.end),
+                    raw: shared.slice(sub),
+                });
+                (msg_id, frame)
+            })
+            .collect();
 
         for (msg_id, result) in routable {
             let waiter = inner.waiters.lock().unwrap().remove(&msg_id);
@@ -6927,6 +6984,7 @@ async fn receiver_loop(
 }
 
 /// Outcome of preparing a single sub-frame.
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) enum SubFrameAction {
     /// Route this response to the waiter for `msg_id`.
@@ -6940,18 +6998,56 @@ pub(crate) enum SubFrameAction {
     /// unsolicited notifications there is nothing to do about.
     Skip,
     /// An oplock break the server is waiting on an answer to.
+    AckOplockBreak,
+}
+
+/// What the receiver does with one sub-frame, decided while its bytes are
+/// still in the buffer they arrived in. [`SubFrameAction`] with the header
+/// standing in for the frame, which is only built (as views into that
+/// buffer) once every sub-frame sharing it has been looked at.
+#[derive(Debug)]
+enum SubFrameVerdict {
+    Route(MessageId, std::result::Result<Header, Error>),
+    Skip,
     AckOplockBreak(crate::msg::oplock_break::OplockBreak, TreeId),
 }
 
-/// Prepare a routable sub-frame from raw bytes.
+/// [`inspect_sub_frame`] for a sub-frame held on its own, building the frame
+/// it routes from a copy. The receiver loop doesn't come through here.
+#[cfg(test)]
+fn prepare_sub_frame(sub: &[u8], was_encrypted: bool, inner: &Inner) -> Result<SubFrameAction> {
+    let mut owned = sub.to_vec();
+    Ok(match inspect_sub_frame(&mut owned, was_encrypted, inner)? {
+        SubFrameVerdict::Route(msg_id, result) => {
+            let raw = Bytes::from(owned);
+            let frame = result.map(|header| Frame {
+                header,
+                body: raw.slice(Header::SIZE.min(raw.len())..),
+                raw,
+            });
+            SubFrameAction::Route(msg_id, frame)
+        }
+        SubFrameVerdict::Skip => SubFrameAction::Skip,
+        SubFrameVerdict::AckOplockBreak(..) => SubFrameAction::AckOplockBreak,
+    })
+}
+
+/// Decide what to do with a sub-frame from its raw bytes.
 ///
-/// Returns `Ok(SubFrameAction::Route(...))` for a normal response (possibly
-/// carrying a sub-op error), `Ok(SubFrameAction::Skip)` for oplock/PENDING
+/// Returns `Ok(SubFrameVerdict::Route(...))` for a normal response (possibly
+/// carrying a sub-op error), `Ok(SubFrameVerdict::Skip)` for oplock/PENDING
 /// frames that the caller should drop silently, and `Err(e)` for
 /// unrecoverable errors where the connection is now out of sync
 /// (header parse failure on a sub-frame the compound-splitter claimed was
 /// valid — the receiver loop fans the error to all waiters and exits).
-fn prepare_sub_frame(sub: &[u8], was_encrypted: bool, inner: &Inner) -> Result<SubFrameAction> {
+///
+/// `sub` is mutable only so its signature can be verified in place; it comes
+/// back byte for byte as it went in.
+fn inspect_sub_frame(
+    sub: &mut [u8],
+    was_encrypted: bool,
+    inner: &Inner,
+) -> Result<SubFrameVerdict> {
     // Parse the header. A failure here means split_compound produced a
     // chunk that doesn't start with a valid SMB2 header — the framing is
     // corrupt and we can't know where the next sub-frame begins. Fatal
@@ -7003,7 +7099,7 @@ fn prepare_sub_frame(sub: &[u8], was_encrypted: bool, inner: &Inner) -> Result<S
                     .get(&brk.file_id)
                     .copied();
                 if let Some(tree_id) = tree {
-                    return Ok(SubFrameAction::AckOplockBreak(brk, tree_id));
+                    return Ok(SubFrameVerdict::AckOplockBreak(brk, tree_id));
                 }
                 debug!(
                     "recv: oplock break for a handle we hold no oplock on, file_id={:?}",
@@ -7015,7 +7111,7 @@ fn prepare_sub_frame(sub: &[u8], was_encrypted: bool, inner: &Inner) -> Result<S
             "recv: skipping unsolicited notification, cmd={:?}",
             header.command
         );
-        return Ok(SubFrameAction::Skip);
+        return Ok(SubFrameVerdict::Skip);
     }
 
     // STATUS_PENDING is an interim response — don't forward, keep waiter.
@@ -7041,7 +7137,7 @@ fn prepare_sub_frame(sub: &[u8], was_encrypted: bool, inner: &Inner) -> Result<S
             header.command,
             header.message_id.0
         );
-        return Ok(SubFrameAction::Skip);
+        return Ok(SubFrameVerdict::Skip);
     }
 
     // Verify signature if signing is active and not encrypted. Oplock breaks
@@ -7063,7 +7159,7 @@ fn prepare_sub_frame(sub: &[u8], was_encrypted: bool, inner: &Inner) -> Result<S
         let is_cancel = header.command == Command::Cancel;
         if let (Some(key), Some(algo)) = (signing_key, signing_algorithm) {
             if let Err(e) =
-                signing::verify_signature(sub, &key, algo, header.message_id.0, is_cancel)
+                signing::verify_signature_in_place(sub, &key, algo, header.message_id.0, is_cancel)
             {
                 inner
                     .metrics
@@ -7073,7 +7169,7 @@ fn prepare_sub_frame(sub: &[u8], was_encrypted: bool, inner: &Inner) -> Result<S
                     "recv: sub-frame produced error for msg_id={}, reason=signature verify failed: {}",
                     header.message_id.0, e
                 );
-                return Ok(SubFrameAction::Route(header.message_id, Err(e)));
+                return Ok(SubFrameVerdict::Route(header.message_id, Err(e)));
             }
         }
     }
@@ -7092,23 +7188,14 @@ fn prepare_sub_frame(sub: &[u8], was_encrypted: bool, inner: &Inner) -> Result<S
             "recv: sub-frame produced error for msg_id={}, reason=session expired",
             header.message_id.0
         );
-        return Ok(SubFrameAction::Route(
+        return Ok(SubFrameVerdict::Route(
             header.message_id,
             Err(Error::SessionExpired),
         ));
     }
 
-    let body = if sub.len() > Header::SIZE {
-        sub[Header::SIZE..].to_vec()
-    } else {
-        Vec::new()
-    };
-    let raw = sub.to_vec();
     let msg_id = header.message_id;
-    Ok(SubFrameAction::Route(
-        msg_id,
-        Ok(Frame { header, body, raw }),
-    ))
+    Ok(SubFrameVerdict::Route(msg_id, Ok(header)))
 }
 
 /// Fan the given error (as best we can clone it) to every pending waiter
@@ -7158,7 +7245,9 @@ fn clone_err_for_waiters(e: &Error) -> Error {
     }
 }
 
-fn decrypt_frame(data: &[u8], inner: &Inner) -> Result<Vec<u8>> {
+/// Decrypt a TRANSFORM_HEADER frame where it sits: on success the message is
+/// `data[TransformHeader::SIZE..]`.
+fn decrypt_frame(data: &mut [u8], inner: &Inner) -> Result<()> {
     let c = inner.crypto.lock().unwrap();
     let (dec_key, cipher) = c
         .encryption
@@ -7173,15 +7262,22 @@ fn decrypt_frame(data: &[u8], inner: &Inner) -> Result<Vec<u8>> {
         ));
     }
 
-    let transform_header = &data[..TransformHeader::SIZE];
-    let ciphertext = &data[TransformHeader::SIZE..];
-    let plaintext = encryption::decrypt_message(transform_header, ciphertext, &dec_key, cipher)?;
-    Ok(plaintext)
+    encryption::decrypt_in_place(data, &dec_key, cipher)
 }
 
 /// Split a preprocessed frame into sub-frames by `NextCommand` offsets.
 /// Returns the raw byte slices (as owned Vec<u8>) for each sub-frame.
+#[cfg(any(test, feature = "fuzzing"))]
 pub(crate) fn split_compound(data: &[u8]) -> Result<Vec<Vec<u8>>> {
+    Ok(split_compound_ranges(data)?
+        .into_iter()
+        .map(|sub| data[sub].to_vec())
+        .collect())
+}
+
+/// Where each sub-frame of a preprocessed frame sits, by `NextCommand`
+/// offsets: the frame is split without copying any of it.
+fn split_compound_ranges(data: &[u8]) -> Result<Vec<std::ops::Range<usize>>> {
     let mut results = Vec::new();
     let mut offset = 0usize;
 
@@ -7219,7 +7315,7 @@ pub(crate) fn split_compound(data: &[u8]) -> Result<Vec<Vec<u8>>> {
             )));
         }
 
-        results.push(data[offset..sub_end].to_vec());
+        results.push(offset..sub_end);
         if next_cmd == 0 {
             break;
         }
@@ -7233,10 +7329,33 @@ pub(crate) fn split_compound(data: &[u8]) -> Result<Vec<Vec<u8>>> {
 ///
 /// Pack a header + body into raw SMB2 message bytes.
 pub(crate) fn pack_message(header: &Header, body: &dyn Pack) -> Vec<u8> {
-    let mut cursor = WriteCursor::new();
+    pack_message_with_headroom(header, body, 0)
+}
+
+/// [`pack_message`] behind `headroom` zero bytes, so a message that is about
+/// to be encrypted is packed where its frame is built (see
+/// [`encryption_headroom`]) rather than copied into one afterwards.
+fn pack_message_with_headroom(header: &Header, body: &dyn Pack, headroom: usize) -> Vec<u8> {
+    let mut cursor = WriteCursor::with_headroom(headroom);
+    cursor.reserve(Header::SIZE + body.packed_len_hint());
     header.pack(&mut cursor);
     body.pack(&mut cursor);
     cursor.into_inner()
+}
+
+/// What a compound sub-request is given besides its body's
+/// [`Pack::packed_len_hint`]: its header, its alignment padding and a body
+/// that didn't say how long it is (a FLUSH or CLOSE is 24 bytes).
+const COMPOUND_SUB_REQUEST_ROOM: usize = Header::SIZE + 8 + 128;
+
+/// How much room to leave in front of a message: the TRANSFORM_HEADER it
+/// gets when it is encrypted, nothing otherwise.
+fn encryption_headroom(should_encrypt: bool) -> usize {
+    if should_encrypt {
+        TransformHeader::SIZE
+    } else {
+        0
+    }
 }
 
 /// A cryptographically random GUID.
@@ -7566,6 +7685,9 @@ mod tests {
         assert_eq!(conn.compound_write_limit(), 30 * 65536);
         assert_eq!(conn.fundable_chunk(8 * 1024 * 1024), 32 * 65536);
         assert_eq!(conn.credit_capacity_for(512 * 1024), 6);
+
+        conn.set_one_frame_small_writes(true);
+        assert_eq!(conn.compound_write_limit(), 29 * 65536);
 
         // A window too small for any compound streams everything, and a
         // chunk never drops below one credit.
@@ -10440,6 +10562,85 @@ mod tests {
         mock.assert_fully_consumed();
     }
 
+    #[tokio::test]
+    async fn compound_packing_uses_request_local_offsets_and_sizes_each_body_once() {
+        use crate::msg::echo::EchoRequest;
+
+        struct EchoBody {
+            inspect_cursor: bool,
+            hint_calls: AtomicUsize,
+        }
+
+        impl Pack for EchoBody {
+            fn pack(&self, cursor: &mut WriteCursor) {
+                if !self.inspect_cursor {
+                    EchoRequest.pack(cursor);
+                    return;
+                }
+
+                let position = cursor.position();
+                let header_bytes = cursor.as_bytes();
+                let header = Header::unpack(&mut ReadCursor::new(header_bytes)).unwrap();
+                let visible_len = header_bytes.len();
+                cursor.write_u16_le(position as u16);
+                cursor.write_u16_le(visible_len as u16);
+                cursor.write_u16_le(0);
+                cursor.write_u16_le(header.message_id.0 as u16);
+                cursor.align_to(16);
+                cursor.set_u16_le_at(position + 4, cursor.position() as u16);
+            }
+
+            fn packed_len_hint(&self) -> usize {
+                self.hint_calls.fetch_add(1, Ordering::Relaxed);
+                if self.inspect_cursor {
+                    16
+                } else {
+                    0
+                }
+            }
+        }
+
+        let bodies = [false, true, false].map(|inspect_cursor| EchoBody {
+            inspect_cursor,
+            hint_calls: AtomicUsize::new(0),
+        });
+        let ops = bodies
+            .each_ref()
+            .map(|body| CompoundOp::new(Command::Echo, body, None));
+        let mock = Arc::new(MockTransport::new());
+        mock.enable_auto_rewrite_msg_id();
+        let responses = [0, 1, 2].map(|id| build_echo_response_with_msg_id(MessageId(id)));
+        mock.queue_response(build_compound_response_frame(&responses));
+        let conn = Connection::from_transport(
+            Box::new(mock.clone()),
+            Box::new(mock.clone()),
+            "test-server",
+        );
+        conn.set_credits(512);
+
+        let replies = conn.execute_compound(&ops).await.unwrap();
+        assert_eq!(replies.len(), 3);
+        assert!(replies.iter().all(Result::is_ok));
+        for body in &bodies {
+            assert_eq!(body.hint_calls.load(Ordering::Relaxed), 1);
+        }
+
+        assert_eq!(mock.sent_count(), 1);
+        let request = mock.sent_message(0).unwrap();
+        let ranges = split_compound_ranges(&request).unwrap();
+        assert_eq!(ranges, [0..72, 72..152, 152..220]);
+        let second = &request[ranges[1].clone()];
+        let mut cursor = ReadCursor::new(second);
+        let header = Header::unpack(&mut cursor).unwrap();
+        assert_eq!(header.next_command, 80);
+        assert_eq!(cursor.read_u16_le().unwrap(), Header::SIZE as u16);
+        assert_eq!(cursor.read_u16_le().unwrap(), Header::SIZE as u16);
+        assert_eq!(cursor.read_u16_le().unwrap(), 80);
+        assert_eq!(cursor.read_u16_le().unwrap(), 1);
+        assert_eq!(cursor.read_bytes(8).unwrap(), &[0; 8]);
+        mock.assert_fully_consumed();
+    }
+
     /// Compound partial failure: op 1 succeeds, op 2 returns an error
     /// status, op 3 succeeds. Outer result is `Ok(vec)`; inner is
     /// `[Ok, Ok(with-error-status), Ok]` — the per-sub-op error is
@@ -10585,7 +10786,7 @@ mod tests {
         // outlives the original handle along with everything else.
         cloned
             .inner
-            .send_and_count(b"\x00\x00\x00\x10ignore-me", Command::Echo)
+            .send_and_count(b"\x00\x00\x00\x10ignore-me".to_vec(), Command::Echo)
             .await
             .unwrap();
         assert_eq!(mock.sent_count(), 1);

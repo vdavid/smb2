@@ -253,6 +253,21 @@ pub struct ClientConfig {
     ///
     /// Default: `false`.
     pub require_encryption: bool,
+    /// Send a small write as one frame: CREATE + WRITE + FLUSH + CLOSE in a
+    /// single compound, one round trip per file instead of two.
+    ///
+    /// ❌ **Only for a server known to take a FLUSH in the middle of a
+    /// compound.** Windows Server answers it with `STATUS_INTERNAL_ERROR`
+    /// (the write then fails with [`Error::Protocol`] naming the FLUSH), and
+    /// Samba up to 4.15 crashes the connection's process. Samba 4.23 takes it.
+    /// See [`Tree::write_file_compound`] for the rule behind the default.
+    ///
+    /// Covers every write that goes out as a compound ([`Tree::write_file`]
+    /// below [`Connection::compound_write_limit`], and what is built on it),
+    /// on DFS target connections too.
+    ///
+    /// Default: `false`.
+    pub one_frame_small_writes: bool,
 }
 
 impl std::fmt::Debug for ClientConfig {
@@ -273,6 +288,7 @@ impl std::fmt::Debug for ClientConfig {
             response_timeout,
             previous_session_id,
             require_encryption,
+            one_frame_small_writes,
         } = self;
         f.debug_struct("ClientConfig")
             .field("addr", addr)
@@ -289,6 +305,7 @@ impl std::fmt::Debug for ClientConfig {
             .field("response_timeout", response_timeout)
             .field("previous_session_id", previous_session_id)
             .field("require_encryption", require_encryption)
+            .field("one_frame_small_writes", one_frame_small_writes)
             .finish()
     }
 }
@@ -336,6 +353,7 @@ impl Default for ClientConfig {
             response_timeout: Some(connection::RESPONSE_TIMEOUT),
             previous_session_id: None,
             require_encryption: false,
+            one_frame_small_writes: false,
         }
     }
 }
@@ -627,6 +645,7 @@ impl SmbClient {
         let mut conn = Connection::connect_with(&config.addr, config.connect_options()).await?;
         conn.set_compression_requested(config.compression);
         conn.set_require_encryption(config.require_encryption);
+        conn.set_one_frame_small_writes(config.one_frame_small_writes);
         // Before NEGOTIATE, so the handshake itself is bounded by it.
         conn.set_response_timeout(config.response_timeout);
         conn.negotiate().await?;
@@ -1640,6 +1659,7 @@ impl SmbClient {
         let mut conn = Connection::connect_with(target_addr, self.config.connect_options()).await?;
         conn.set_compression_requested(self.config.compression);
         conn.set_require_encryption(self.config.require_encryption);
+        conn.set_one_frame_small_writes(self.config.one_frame_small_writes);
         // The primary's deadline as it stands now, not the config's: the
         // consumer may have tuned it since `connect`. Before NEGOTIATE, so a
         // target that accepts and never answers can't hang the call.
@@ -2737,7 +2757,7 @@ impl SmbClient {
             let mut sent = 0;
             while sent < data.len() {
                 let len = (data.len() - sent).min(pipe.next_len() as usize);
-                pipe.send(data[sent..sent + len].to_vec()).await?;
+                pipe.send(&data[sent..sent + len]).await?;
                 sent += len;
                 if report(&pipe).is_break() {
                     return Ok(None);

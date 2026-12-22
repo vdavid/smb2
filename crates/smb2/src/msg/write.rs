@@ -64,7 +64,62 @@ impl WriteRequest {
 
 impl Pack for WriteRequest {
     fn pack(&self, cursor: &mut WriteCursor) {
-        cursor.write_u16_le(Self::STRUCTURE_SIZE);
+        WriteRequestRef {
+            data_offset: self.data_offset,
+            offset: self.offset,
+            file_id: self.file_id,
+            channel: self.channel,
+            remaining_bytes: self.remaining_bytes,
+            write_channel_info_offset: self.write_channel_info_offset,
+            write_channel_info_length: self.write_channel_info_length,
+            flags: self.flags,
+            data: &self.data,
+        }
+        .pack(cursor);
+    }
+
+    fn packed_len_hint(&self) -> usize {
+        WriteRequestRef::FIXED_LEN + self.data.len().max(1)
+    }
+}
+
+/// A [`WriteRequest`] that borrows its data, so a send path packs the
+/// caller's bytes straight into the frame instead of copying them into a
+/// request first. Same fields, same wire form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteRequestRef<'a> {
+    /// Offset from the beginning of the SMB2 header to the write data.
+    pub data_offset: u16,
+    /// File offset to start writing at.
+    pub offset: u64,
+    /// File handle to write to.
+    pub file_id: FileId,
+    /// Channel for RDMA operations (typically 0 = SMB2_CHANNEL_NONE).
+    pub channel: u32,
+    /// Remaining bytes in a multi-part write.
+    pub remaining_bytes: u32,
+    /// Write channel info offset (typically 0).
+    pub write_channel_info_offset: u16,
+    /// Write channel info length (typically 0).
+    pub write_channel_info_length: u16,
+    /// Flags for the write operation.
+    pub flags: u32,
+    /// The data to write.
+    pub data: &'a [u8],
+}
+
+impl WriteRequestRef<'_> {
+    /// Bytes in front of the data: the fixed part of the request.
+    const FIXED_LEN: usize = 48;
+}
+
+impl Pack for WriteRequestRef<'_> {
+    fn packed_len_hint(&self) -> usize {
+        Self::FIXED_LEN + self.data.len().max(1)
+    }
+
+    fn pack(&self, cursor: &mut WriteCursor) {
+        cursor.write_u16_le(WriteRequest::STRUCTURE_SIZE);
         cursor.write_u16_le(self.data_offset);
         cursor.write_u32_le(self.data.len() as u32); // Length
         cursor.write_u64_le(self.offset);
@@ -81,7 +136,7 @@ impl Pack for WriteRequest {
         if self.data.is_empty() {
             cursor.write_u8(0);
         } else {
-            cursor.write_bytes(&self.data);
+            cursor.write_bytes(self.data);
         }
     }
 }
@@ -266,6 +321,46 @@ mod tests {
 
         assert!(decoded.data.is_empty());
         assert_eq!(decoded.file_id, original.file_id);
+    }
+
+    #[test]
+    fn a_borrowing_request_packs_like_the_owning_one_and_says_how_long_it_is() {
+        for data in [&b""[..], &b"Hello"[..], &[0xA5; 4096][..]] {
+            let owning = WriteRequest {
+                data_offset: 0x70,
+                offset: 0x2000,
+                file_id: FileId {
+                    persistent: 7,
+                    volatile: 9,
+                },
+                channel: 0,
+                remaining_bytes: 3,
+                write_channel_info_offset: 0,
+                write_channel_info_length: 0,
+                flags: SMB2_WRITEFLAG_WRITE_THROUGH,
+                data: data.to_vec(),
+            };
+            let borrowing = WriteRequestRef {
+                data_offset: owning.data_offset,
+                offset: owning.offset,
+                file_id: owning.file_id,
+                channel: owning.channel,
+                remaining_bytes: owning.remaining_bytes,
+                write_channel_info_offset: owning.write_channel_info_offset,
+                write_channel_info_length: owning.write_channel_info_length,
+                flags: owning.flags,
+                data,
+            };
+
+            let mut from_owning = WriteCursor::new();
+            owning.pack(&mut from_owning);
+            let mut from_borrowing = WriteCursor::new();
+            borrowing.pack(&mut from_borrowing);
+
+            assert_eq!(from_borrowing.as_bytes(), from_owning.as_bytes());
+            assert_eq!(borrowing.packed_len_hint(), from_borrowing.as_bytes().len());
+            assert_eq!(owning.packed_len_hint(), from_owning.as_bytes().len());
+        }
     }
 
     #[test]
