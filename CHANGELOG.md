@@ -7,6 +7,8 @@ The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.45.0] - 2026-12-23
+
 ### Breaking
 
 - **`FileDownload::next_chunk` returns `bytes::Bytes`, and so do `Frame::body` and `Frame::raw`**, where they were `Vec<u8>`. A `Bytes` reads like a `&[u8]`, so code that writes or hashes a chunk compiles as it is; where you need an owned `Vec<u8>`, `Vec::from(chunk)` gives one, without a second allocation when the chunk is the only one holding its buffer. A chunk keeps the whole response it came in alive, so copy out a small piece you plan to keep. `collect`, `read_file`, and the other whole-file reads still return `Vec<u8>`.
@@ -14,11 +16,11 @@ The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- **`ClientConfig::one_frame_small_writes` (and `Connection::set_one_frame_small_writes`): small files in one round trip, for a server you know can take it.** A small write normally takes two round trips, because its FLUSH has to end its frame: Samba 4.4 through 4.15 (and early 4.16.x and 4.17.x) drops the connection otherwise, and Windows refuses the write. With this on, the CLOSE rides in the same frame, which on a link with latency moves small files up to about twice as fast. Works on Samba 4.18 and later. Default `false`; leave it off for a server you can't name. The data is flushed either way.
+- **`ClientConfig::one_frame_small_writes` (and `Connection::set_one_frame_small_writes`): small files in one round trip, for a server you know can take it.** A small write normally takes two round trips, because its FLUSH has to end its frame: Samba 4.4 through 4.15 (and early 4.16.x and 4.17.x) drops the connection otherwise, and Windows refuses the write. With this on, the CLOSE rides in the same frame, which helps most on a link with latency. Works on Samba 4.18 and later (tested on 4.20 and 4.23). Default `false`; leave it off for a server you can't name. The data is flushed either way. Thanks to [@IvanKuzavkov](https://github.com/IvanKuzavkov) for this and the copy savings below ([#72](https://github.com/vdavid/smb2/pull/72)).
 
 ### Changed
 
-- **Transfers copy each byte far less.** Uploads pack your bytes straight into the frame that goes out, encryption and decryption work in place, and a download hands you a view of the buffer the response arrived in. A 128 MiB transfer over a signed or encrypted connection allocates 67–83% less memory along the way and takes 9–21% less client CPU (Apple silicon, Docker Samba); the gain in speed depends on whether the client was the bottleneck. Nothing changes on the wire. Thanks, @IvanKuzavkov! (#72)
+- **Transfers copy each byte far less.** Uploads pack your bytes straight into the frame that goes out, encryption and decryption work in place, and a download hands you a view of the buffer the response arrived in. A 128 MiB transfer over a signed or encrypted connection allocates 67–83% less memory along the way and takes 9–21% less client CPU (Apple silicon, Docker Samba); the gain in speed depends on whether the client was the bottleneck. Nothing changes on the wire. Thanks to [@IvanKuzavkov](https://github.com/IvanKuzavkov) ([#72](https://github.com/vdavid/smb2/pull/72)).
 
 ### Fixed
 
