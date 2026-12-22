@@ -2050,9 +2050,9 @@ impl Tree {
             file_id: FileId::SENTINEL,
         };
 
-        // The default chain ends with FLUSH so servers can process it
-        // asynchronously. The opt-in is for servers that support FLUSH
-        // before CLOSE (AGENTS.md pitfall 33).
+        // ❌ By default nothing may follow the FLUSH: it's the op that goes
+        // async, and only the last op in a chain may (AGENTS.md pitfall 33).
+        // The CLOSE rides along only when the caller vouched for the server.
         let ops = [
             CompoundOp {
                 command: Command::Create,
@@ -8383,6 +8383,47 @@ mod tests {
             ]
         );
         // TreeConnect + the one chain: the handle it closed gets no second CLOSE.
+        assert_eq!(mock.sent_count(), 2);
+    }
+
+    /// A server that runs the CLOSE although the WRITE failed has let go of
+    /// the handle. A second CLOSE could hit a new open that got the same file
+    /// id (AGENTS.md pitfall 37).
+    #[tokio::test]
+    async fn a_one_frame_small_write_never_closes_twice_after_a_refused_write() {
+        let mock = Arc::new(MockTransport::new());
+        let mut conn = setup_connection(&mock);
+        conn.set_one_frame_small_writes(true);
+        mock.queue_response(build_tree_connect_response(TreeId(7), ShareType::Disk));
+        let tree = Tree::connect(&mut conn, "share").await.unwrap();
+
+        let file_id = FileId {
+            persistent: 7,
+            volatile: 8,
+        };
+        mock.queue_response(build_compound_response_frame(&[
+            build_create_response(file_id, 0),
+            build_status_reply(Command::Write, NtStatus::DISK_FULL),
+            build_flush_response(),
+            build_close_response(),
+        ]));
+
+        let err = tree
+            .write_file_compound(&mut conn, "full.txt", b"abc")
+            .await
+            .expect_err("a refused WRITE must not read as written");
+
+        assert!(
+            matches!(
+                err,
+                Error::Protocol {
+                    status: NtStatus::DISK_FULL,
+                    command: Command::Write,
+                }
+            ),
+            "got: {err:?}"
+        );
+        // TreeConnect + the one chain.
         assert_eq!(mock.sent_count(), 2);
     }
 

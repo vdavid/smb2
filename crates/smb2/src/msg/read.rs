@@ -319,6 +319,43 @@ mod tests {
         assert_eq!(decoded.channel, 0x0000_0001);
     }
 
+    /// The borrowing and the owning parse are two copies of one layout, so
+    /// they have to agree on every body, malformed ones included.
+    #[test]
+    fn data_in_accepts_and_refuses_what_unpack_does() {
+        let mut w = WriteCursor::new();
+        ReadResponse {
+            data_offset: 0x50,
+            data_remaining: 0,
+            flags: 0,
+            data: (0..100).collect(),
+        }
+        .pack(&mut w);
+        let whole = w.into_inner();
+
+        let mut wrong_size = whole.clone();
+        wrong_size[0] = 16;
+        let mut empty = whole.clone();
+        empty[4..8].fill(0);
+        let mut claims_too_much = whole.clone();
+        claims_too_much[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut padded = whole.clone();
+        padded.extend_from_slice(&[0xEE; 7]);
+
+        let mut bodies = vec![wrong_size, empty, claims_too_much, padded];
+        bodies.extend((0..=whole.len()).map(|len| whole[..len].to_vec()));
+        for body in bodies {
+            let owned = ReadResponse::unpack(&mut ReadCursor::new(&body)).map(|r| r.data);
+            let borrowed = ReadResponse::data_in(&body).map(<[u8]>::to_vec);
+            assert_eq!(
+                borrowed.map_err(|e| e.to_string()),
+                owned.map_err(|e| e.to_string()),
+                "body of {} bytes",
+                body.len()
+            );
+        }
+    }
+
     #[test]
     fn read_request_wrong_structure_size() {
         let mut buf = [0u8; 49];

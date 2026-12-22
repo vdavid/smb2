@@ -65,7 +65,7 @@ pub fn fuzz_compound_split(data: &[u8]) {
 }
 
 /// Fuzz the full receiver-loop parse path: compound split, plus parsing the
-/// header of every sub-frame. Mirrors what `prepare_sub_frame` does before
+/// header of every sub-frame. Mirrors what `inspect_sub_frame` does before
 /// it dispatches on `Command`.
 pub fn fuzz_frame_parse(data: &[u8]) {
     let subs = match crate::client::connection::split_compound(data) {

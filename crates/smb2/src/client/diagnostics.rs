@@ -530,7 +530,7 @@ pub struct MetricsSnapshot {
     /// Frames the receiver task could not parse (compound split,
     /// sub-frame header parse). Same teardown behavior. Covers both
     /// the `split_compound` parse-failure branch and the
-    /// `prepare_sub_frame` header-parse branch.
+    /// `inspect_sub_frame` header-parse branch.
     pub malformed_frames: u64,
     /// Sub-frames with `STATUS_NETWORK_SESSION_EXPIRED`. Counted
     /// per-sub-frame, not per session-event: a compound of N expired

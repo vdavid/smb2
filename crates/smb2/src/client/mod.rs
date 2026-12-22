@@ -257,10 +257,20 @@ pub struct ClientConfig {
     /// single compound, one round trip per file instead of two.
     ///
     /// ❌ **Only for a server known to take a FLUSH in the middle of a
-    /// compound.** Windows Server answers it with `STATUS_INTERNAL_ERROR`
-    /// (the write then fails with [`Error::Protocol`] naming the FLUSH), and
-    /// Samba up to 4.15 crashes the connection's process. Samba 4.23 takes it.
-    /// See [`Tree::write_file_compound`] for the rule behind the default.
+    /// compound.** Leave it off for a server you can't name, like whatever
+    /// NAS a user connects to:
+    ///
+    /// - Samba 4.4 through 4.15, and early 4.16.x and 4.17.x, crash the
+    ///   connection's process, so the connection drops within a file or two.
+    ///   Plenty of NAS firmware still ships these.
+    /// - Windows answers with `STATUS_INTERNAL_ERROR`, so every small write
+    ///   fails with [`Error::Protocol`] naming the FLUSH. By then the file
+    ///   exists, and nothing vouches for its content.
+    /// - Samba 4.18 and later takes it (tested on 4.20 and 4.23).
+    ///
+    /// The data is flushed either way, so this trades nothing but
+    /// compatibility for the round trip. See [`Tree::write_file_compound`] for
+    /// the rule behind the default.
     ///
     /// Covers every write that goes out as a compound ([`Tree::write_file`]
     /// below [`Connection::compound_write_limit`], and what is built on it),

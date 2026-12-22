@@ -7266,7 +7266,8 @@ fn decrypt_frame(data: &mut [u8], inner: &Inner) -> Result<()> {
 }
 
 /// Split a preprocessed frame into sub-frames by `NextCommand` offsets.
-/// Returns the raw byte slices (as owned Vec<u8>) for each sub-frame.
+/// Returns a copy of each sub-frame. The receiver loop uses
+/// [`split_compound_ranges`], which copies nothing.
 #[cfg(any(test, feature = "fuzzing"))]
 pub(crate) fn split_compound(data: &[u8]) -> Result<Vec<Vec<u8>>> {
     Ok(split_compound_ranges(data)?

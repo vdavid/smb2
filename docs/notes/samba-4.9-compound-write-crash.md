@@ -48,5 +48,6 @@ Samba 4.15.13 prints the same, with `tevent_req.c:291`.
 ## If it comes back
 
 A consumer reporting "the connection dies on small-file copies but large ones are fine" against an older NAS is this
-shape. Check that no compound puts an op that can go async (FLUSH first of all) anywhere but last, then check the
-server's Samba version.
+shape. Check that the consumer didn't turn on `ClientConfig::one_frame_small_writes` (it sends exactly the old four-op
+chain, for servers known to take it), then that no compound puts an op that can go async (FLUSH first of all) anywhere
+but last, then the server's Samba version.

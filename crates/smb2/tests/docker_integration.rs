@@ -1427,6 +1427,91 @@ async fn guest_compound_write() {
     tree.disconnect(&mut conn).await.expect("disconnect failed");
 }
 
+/// Write, read back, and delete small files on `tree` with
+/// `one_frame_small_writes` on. Four requests per write means Samba took the
+/// whole chain: a CLOSE it failed there would be sent again as a fifth. (The
+/// default shape is four requests too, so the counters don't tell the two
+/// apart; the mock test `a_one_frame_small_write_carries_its_close_and_sends_nothing_after`
+/// pins the frame.)
+async fn one_frame_writes_round_trip(conn: &mut Connection, tree: &Tree, name: &str) {
+    conn.set_one_frame_small_writes(true);
+    for (i, len) in [0usize, 1, 4096, 6148, 65_536, 300_000]
+        .into_iter()
+        .enumerate()
+    {
+        let path = format!("docker_test_one_frame_{name}_{i}.tmp");
+        let data: Vec<u8> = (0..len).map(|b| (b % 251) as u8).collect();
+
+        let before = conn.diagnostics().metrics;
+        let written = tree.write_file(conn, &path, &data).await;
+        assert_eq!(or_dump(written, conn, &path), len as u64);
+        let after = conn.diagnostics().metrics;
+        assert_eq!(after.requests_sent - before.requests_sent, 4, "{path}");
+        assert_eq!(
+            after.compound_requests_sent - before.compound_requests_sent,
+            1,
+            "{path}"
+        );
+
+        // The handle is gone: a delete would meet a sharing violation if not.
+        let read = tree.read_file(conn, &path).await;
+        assert_eq!(or_dump(read, conn, &path), data, "{path}");
+        or_dump(tree.delete_file(conn, &path).await, conn, &path);
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_one_frame_small_write_lands_flushed_and_closed() {
+    let _ = env_logger::try_init();
+    let (mut conn, tree) = connect_guest().await;
+    one_frame_writes_round_trip(&mut conn, &tree, "guest").await;
+}
+
+/// Each sub-request of the one frame is signed on its own, padding included.
+#[tokio::test]
+#[ignore]
+async fn a_one_frame_small_write_works_signed() {
+    let _ = env_logger::try_init();
+    let client = testuser_client(SIGNING_ADDR).await;
+    let mut conn = client.connection().clone();
+    let tree = Tree::connect(&mut conn, "private")
+        .await
+        .expect("tree connect failed");
+    one_frame_writes_round_trip(&mut conn, &tree, "signed").await;
+}
+
+/// The whole chain goes under one TRANSFORM_HEADER. Through `ClientConfig`,
+/// so the setting is proven to reach the connection.
+#[tokio::test]
+#[ignore]
+async fn a_one_frame_small_write_works_encrypted_with_every_cipher() {
+    use smb2::client::Cipher;
+    let _ = env_logger::try_init();
+    for (addr, share, cipher) in [
+        (ENCRYPTION_ADDR, "private", Cipher::Aes128Gcm),
+        (ENCRYPTION_AES128_ADDR, "private", Cipher::Aes128Ccm),
+        (ENCRYPTION_AES256_ADDR, "encrypted", Cipher::Aes256Gcm),
+        (ENCRYPTION_AES256_CCM_ADDR, "private", Cipher::Aes256Ccm),
+    ] {
+        let mut client = SmbClient::connect(ClientConfig {
+            addr: addr.to_string(),
+            timeout: TIMEOUT,
+            username: "testuser".to_string(),
+            password: "testpass".to_string(),
+            one_frame_small_writes: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_or_else(|e| panic!("connect to {addr} failed: {e}"));
+        assert!(client.connection().one_frame_small_writes());
+        let tree = client.connect_share(share).await.expect("connect_share");
+        assert_encrypts(&client, &tree, cipher);
+        let mut conn = client.connection().clone();
+        one_frame_writes_round_trip(&mut conn, &tree, "encrypted").await;
+    }
+}
+
 // ── Pipelined I/O (smb-guest) ────────────────────────────────────────
 
 #[tokio::test]
