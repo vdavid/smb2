@@ -2436,6 +2436,11 @@ struct Inner {
     /// other way to end the connection inside it.
     #[cfg(test)]
     before_queueing: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once, in the gap between a request finding no credit and it
+    /// judging whether one can still come. An answer landing right there is
+    /// issue #81, and nothing awaits in the gap either.
+    #[cfg(test)]
+    before_judging_credits: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Handle for the ECHO keepalive task. Aborted with the others when the
     /// last `Connection` clone drops.
     keepalive_task: StdMutex<Option<rt::TaskHandle>>,
@@ -2744,6 +2749,8 @@ impl Inner {
             writer_task: StdMutex::new(None),
             #[cfg(test)]
             before_queueing: StdMutex::new(None),
+            #[cfg(test)]
+            before_judging_credits: StdMutex::new(None),
             keepalive_task: StdMutex::new(None),
             receiver_task: StdMutex::new(None),
             sweeper_task: StdMutex::new(None),
@@ -3039,16 +3046,22 @@ impl Inner {
         }
     }
 
-    /// Whether no answer is on its way to bring credits back: no caller waits
-    /// for one, and the window has no request on the wire.
+    /// Whether waiting for `charge` credits is pointless: no answer is on its
+    /// way to bring any back, and the ones the server left us aren't enough.
     ///
-    /// Both, because a request whose caller went away still gets its answer,
-    /// and that answer still grants. A dropped writer abandons its in-flight
-    /// WRITEs that way, and their grants are what fund its CLOSE: counting
-    /// only callers declared that CLOSE starved at once, and the handle stayed
-    /// open until the session ended.
-    fn nothing_outstanding(&self) -> bool {
-        self.waiters.lock().unwrap().is_empty() && !self.credits.anything_in_flight()
+    /// No answer on its way means that no caller waits for one, and that the
+    /// window has no request on the wire. Both, because a request whose caller
+    /// went away still gets its answer, and that answer still grants. A
+    /// dropped writer abandons its in-flight WRITEs that way, and their grants
+    /// are what fund its CLOSE: counting only callers declared that CLOSE
+    /// starved at once, and the handle stayed open until the session ended.
+    ///
+    /// ❌ Don't conclude it from there being no answer on its way and no
+    /// credit on hand (issue #81). The last answer can land between the two
+    /// looks, and its credit can already belong to a request that hasn't sent
+    /// yet. Neither is on hand, and both come back.
+    fn starved(&self, charge: u16) -> bool {
+        self.waiters.lock().unwrap().is_empty() && !self.credits.may_yet_fund(charge)
     }
 
     /// Reserve `charge` credits for a request that is about to be sent.
@@ -3060,9 +3073,11 @@ impl Inner {
     /// Waiting is bounded four ways, because an unbounded wait would trade
     /// the over-spend hang for a starvation hang:
     ///
-    /// 1. Nothing outstanding and not enough on hand: no grant can ever
-    ///    arrive, so fail immediately rather than wait out the deadline (see
-    ///    [`nothing_outstanding`](Self::nothing_outstanding)).
+    /// 1. Nothing outstanding and not enough left in the whole window: no
+    ///    grant can ever arrive, so fail immediately rather than wait out the
+    ///    deadline (see [`starved`](Self::starved)). Checked again while
+    ///    waiting, since the last answer can land mid-wait and grant too
+    ///    little.
     /// 2. The charge is wider than a window the server has stopped growing
     ///    (`CreditPool::can_never_fund`): no grant can ever be enough, and on
     ///    the fair pool every request queued behind it would wait too, so fail
@@ -3078,7 +3093,9 @@ impl Inner {
         if self.credits.is_closed() || self.disconnected.load(Ordering::Acquire) {
             return Err(Error::Disconnected);
         }
-        if self.nothing_outstanding() {
+        #[cfg(test)]
+        self.run_before_judging_credits();
+        if self.starved(charge) {
             // Every credit the server will ever return rides on a response,
             // and there is no request outstanding to carry one.
             return Err(self.starvation(charge, Duration::ZERO));
@@ -3125,7 +3142,9 @@ impl Inner {
                     };
                 }
                 Either::Right((_, still_reserving)) => {
-                    if self.nothing_outstanding()
+                    #[cfg(test)]
+                    self.run_before_judging_credits();
+                    if self.starved(charge)
                         || self.credits.can_never_fund(charge)
                         || rt::now() >= deadline
                     {
@@ -3137,6 +3156,14 @@ impl Inner {
                     reserving = still_reserving;
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    fn run_before_judging_credits(&self) {
+        let hook = self.before_judging_credits.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
         }
     }
 
@@ -9232,6 +9259,149 @@ mod tests {
             "waited {:?} for credits that could never arrive",
             started.elapsed()
         );
+    }
+
+    /// A connection whose one credit rides on an ECHO nobody waits for any
+    /// more, the way a dropped writer leaves its last WRITE behind. Its
+    /// answer is up to [`answer_the_last_request`].
+    async fn connection_with_its_last_credit_in_flight(mock: &Arc<MockTransport>) -> Connection {
+        let conn = Connection::from_transport(
+            Box::new(Arc::clone(mock)),
+            Box::new(Arc::clone(mock)),
+            "test-server",
+        );
+        conn.set_credits(1);
+        drop(echo(&conn, 1).await.expect("there is a credit for it"));
+        assert_eq!((mock.sent_count(), conn.credits()), (1, 0));
+        conn
+    }
+
+    /// Dispatch an ECHO charging `charge`.
+    async fn echo(conn: &Connection, charge: u16) -> Result<WaiterGuard> {
+        let charge = CreditCharge(charge);
+        conn.dispatch_with_credits(Command::Echo, &crate::msg::echo::EchoRequest, None, charge)
+            .await
+    }
+
+    /// [`echo`], started and now waiting for its credit. Nothing else gets a
+    /// turn meanwhile.
+    fn echo_in_line(
+        conn: &Connection,
+        charge: u16,
+    ) -> Pin<Box<impl Future<Output = Result<WaiterGuard>> + '_>> {
+        let mut request = Box::pin(echo(conn, charge));
+        let first_poll = futures_util::FutureExt::now_or_never(request.as_mut());
+        if let Some(ended) = first_poll {
+            panic!("it had to wait, and ended with {:?}", ended.map(drop));
+        }
+        request
+    }
+
+    /// What the receiver task does with the credits on the last request's
+    /// answer, without giving any other task a turn.
+    fn answer_the_last_request(inner: &Inner, credits: u16) {
+        let last = MessageId(inner.next_message_id.load(Ordering::Acquire) - 1);
+        inner.credits.answer(last, credits);
+    }
+
+    /// Land that answer in the gap before the next request judges whether a
+    /// credit can still come.
+    fn answer_right_before_the_verdict(conn: &Connection) {
+        let inner = Arc::downgrade(&conn.inner);
+        let answer = move || answer_the_last_request(&inner.upgrade().unwrap(), 1);
+        *conn.inner.before_judging_credits.lock().unwrap() = Some(Box::new(answer));
+    }
+
+    /// Issue #81. The answer lands after the request looked for a credit and
+    /// before it looks whether an answer is still out. Both looks came up
+    /// empty, and the request failed with its credit on hand.
+    #[tokio::test(start_paused = true)]
+    async fn a_credit_that_lands_during_the_starvation_check_is_not_missed() {
+        let mock = Arc::new(MockTransport::new());
+        let conn = connection_with_its_last_credit_in_flight(&mock).await;
+        answer_right_before_the_verdict(&conn);
+        let started = tokio::time::Instant::now();
+
+        let request = echo(&conn, 1).await;
+
+        assert!(request.is_ok(), "{:?}", request.err());
+        assert_eq!(started.elapsed(), Duration::ZERO, "nothing to wait for");
+        assert_eq!(mock.sent_count(), 2);
+    }
+
+    /// The same gap in the recheck a waiting request makes every 250 ms.
+    #[tokio::test(start_paused = true)]
+    async fn a_credit_that_lands_during_a_recheck_is_not_missed() {
+        let mock = Arc::new(MockTransport::new());
+        let conn = connection_with_its_last_credit_in_flight(&mock).await;
+        let waiting = echo_in_line(&conn, 1);
+        answer_right_before_the_verdict(&conn);
+
+        let request = waiting.await;
+
+        assert!(request.is_ok(), "{:?}", request.err());
+        assert_eq!(mock.sent_count(), 2);
+        assert_eq!(conn.metrics().credit_starvations, 0);
+    }
+
+    /// A credit can be neither on hand nor on the wire: it already belongs to
+    /// a request ahead in line that hasn't had its turn to run yet. That
+    /// request brings it back, so the next one waits for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_credit_handed_to_a_request_ahead_in_line_is_worth_waiting_for() {
+        let mock = Arc::new(MockTransport::new());
+        let conn = connection_with_its_last_credit_in_flight(&mock).await;
+        let ahead = echo_in_line(&conn, 1);
+        answer_the_last_request(&conn.inner, 1);
+
+        let behind = echo_in_line(&conn, 1);
+
+        let ahead = ahead.await;
+        assert!(ahead.is_ok(), "{:?}", ahead.err());
+        answer_the_last_request(&conn.inner, 1);
+        let behind = behind.await;
+        assert!(behind.is_ok(), "{:?}", behind.err());
+        assert_eq!(mock.sent_count(), 3);
+    }
+
+    /// Nor does a credit another request took and hasn't sent yet count as
+    /// gone: it goes out, or comes back unused as it does here.
+    #[tokio::test(start_paused = true)]
+    async fn a_credit_held_by_a_request_not_sent_yet_is_worth_waiting_for() {
+        let mock = Arc::new(MockTransport::new());
+        let conn = connection_with_its_last_credit_in_flight(&mock).await;
+        answer_the_last_request(&conn.inner, 1);
+        let held = conn.inner.credits.try_reserve(1).unwrap();
+        let waiting = echo_in_line(&conn, 1);
+
+        drop(held);
+
+        let request = waiting.await;
+        assert!(request.is_ok(), "{:?}", request.err());
+    }
+
+    /// With every answer in and the whole window too narrow, a request still
+    /// gives up at its next recheck, and hands what it had gathered to the
+    /// one behind it, which that's enough for.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_too_wide_for_what_is_left_gives_way_to_the_next() {
+        let mock = Arc::new(MockTransport::new());
+        let conn = connection_with_its_last_credit_in_flight(&mock).await;
+        let wide = echo_in_line(&conn, 4);
+        let started = tokio::time::Instant::now();
+        answer_the_last_request(&conn.inner, 2);
+
+        let narrow = echo_in_line(&conn, 1);
+
+        let wide = wide.await.map(drop);
+        assert!(
+            matches!(wide, Err(Error::CreditStarvation { needed: 4, .. })),
+            "{wide:?}"
+        );
+        let narrow = narrow.await;
+        assert!(narrow.is_ok(), "{:?}", narrow.err());
+        assert!(started.elapsed() <= 2 * CREDIT_STARVATION_RECHECK);
+        assert_eq!(mock.sent_count(), 2);
     }
 
     /// The other half of the gate: parking is temporary. A grant on a

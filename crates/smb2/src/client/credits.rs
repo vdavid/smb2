@@ -352,9 +352,24 @@ impl CreditPool {
         self.ceiling().is_some_and(|ceiling| charge > ceiling)
     }
 
-    /// Whether a request is on the wire (or about to be) whose answer, and
-    /// so whose grant, hasn't come back yet, whether or not anyone still
-    /// waits for that answer.
+    /// Whether `charge` credits can still come together: an answer is on its
+    /// way, whether or not anyone still waits for it, or the window holds that
+    /// many already.
+    ///
+    /// The window, ❌ not the unspent permits. With nothing in flight, its
+    /// credits are all on this side, but not all of them on hand: some may
+    /// belong to a request that hasn't sent yet, or sit with one waiting ahead
+    /// in line. That request sends, gives up, or goes away, and each of them
+    /// brings the credits back. Read in one step with what's in flight, so an
+    /// answer landing meanwhile counts as one or the other.
+    pub(crate) fn may_yet_fund(&self, charge: u16) -> bool {
+        let budget = self.current();
+        let window = budget.window.lock().unwrap();
+        window.in_flight > 0 || window.size >= i64::from(charge)
+    }
+
+    /// Whether a request is on the wire whose answer hasn't come back yet.
+    #[cfg(test)]
     pub(crate) fn anything_in_flight(&self) -> bool {
         self.current().window.lock().unwrap().in_flight > 0
     }
@@ -453,7 +468,10 @@ impl CreditPool {
     #[cfg(test)]
     pub(crate) fn set_available(&self, credits: u16) {
         let budget = self.current();
-        budget.window.lock().unwrap().size = i64::from(credits);
+        {
+            let mut window = budget.window.lock().unwrap();
+            window.size = i64::from(credits) + window.in_flight;
+        }
         let permits = &budget.permits;
         let have = permits.available_permits();
         let want = usize::from(credits);

@@ -644,6 +644,67 @@ async fn without_byte_counts_the_send_timeout_is_per_frame() {
     assert_took(took, 20, 21);
 }
 
+// ── Waiting for a credit ───────────────────────────────────────────────
+
+/// A request with no credit left for it hasn't been sent, so none of the
+/// clocks above are its own. It still ends: with the connection, or after its
+/// own 30 seconds.
+#[tokio::test(start_paused = true)]
+async fn a_request_waiting_for_a_credit_ends_whatever_the_server_does() {
+    /// Uses up `credits` with one small WRITE and, for the second credit, a
+    /// big one, then sends one more that has to wait.
+    async fn one_too_many(
+        socket: &Arc<Socket>,
+        credits: u16,
+        after_the_first: impl FnOnce(&Connection),
+    ) -> (Connection, Ended) {
+        let conn = socket.connect();
+        conn.set_credits(credits);
+        let _first = write_of(&conn, KIB);
+        sleep(Duration::from_secs(1)).await;
+        after_the_first(&conn);
+        let _second = (credits > 1).then(|| write_of(&conn, 1000 * KIB));
+        sleep(Duration::from_millis(10)).await;
+        assert_eq!(conn.credits(), 0);
+        let ended = end_of(write_of(&conn, KIB)).await;
+        (conn, ended)
+    }
+
+    // The server is dead: the verdict on it ends the wait too.
+    let (conn, (result, took)) = one_too_many(&Socket::new(), 1, |_| {}).await;
+    assert!(matches!(result, Err(Error::Disconnected)), "{result:?}");
+    assert_took(took, 28, 30);
+    assert!(conn.is_disconnected());
+
+    // The socket is stuck: so does the send timeout.
+    let socket = Socket::new();
+    let (conn, (result, took)) = one_too_many(&socket, 2, |_| socket.stick()).await;
+    assert!(matches!(result, Err(Error::Disconnected)), "{result:?}");
+    assert_took(took, 19, 21);
+    assert!(conn.is_disconnected());
+
+    // Our own data still leaves: the connection lives on, the wait doesn't.
+    let socket = Socket::new();
+    let slow = |_: &Connection| socket.slow_to(20 * KIB);
+    let (conn, (result, took)) = one_too_many(&socket, 2, slow).await;
+    assert!(
+        matches!(result, Err(Error::CreditStarvation { .. })),
+        "{result:?}"
+    );
+    assert_took(took, 30, 31);
+    assert!(!conn.is_disconnected());
+
+    // No keepalive, so nobody ever declares the server dead.
+    let quiet = |conn: &Connection| conn.set_keepalive(None);
+    let (conn, (result, took)) = one_too_many(&Socket::new(), 1, quiet).await;
+    assert!(
+        matches!(result, Err(Error::CreditStarvation { .. })),
+        "{result:?}"
+    );
+    assert_took(took, 30, 31);
+    assert!(!conn.is_disconnected());
+}
+
 // ── A laptop back from sleep ───────────────────────────────────────────
 
 /// Neither a probe in line nor a half-sent frame aged while nobody ran.

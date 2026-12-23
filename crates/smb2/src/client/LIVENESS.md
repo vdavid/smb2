@@ -26,6 +26,7 @@ Times are at the defaults: 30 s response timeout, 20 s send timeout, 5 s keepali
 - **A laptop back from sleep.** The time asleep is taken off every clock here, the frame going out and the probe included (`forgive_scheduling_stall`). If the connection didn't survive, it ends within what was left of the 30 s, or of the 20 s for a frame half sent (15 s if less was left).
 - **One frame on a very slow link.** It gets more than its 20 s as long as the socket takes bytes or the server answers earlier requests, and 2 minutes in all.
 - **A server that answers while our socket takes nothing.** 2 minutes, then `SendTimeout`: it's alive, but this connection doesn't work.
+- **A request waiting for a credit.** It hasn't been sent, so it has its own limit: `CreditStarvation` after 30 s (`set_credit_wait_timeout`), and the connection stays. Sooner if the connection ends first (`Disconnected`), or once no answer is on its way and the credits left can't cover it (`CreditStarvation`, within 250 ms).
 
 Every wait has an end while the timeouts and the keepalive are on: a request 3 minutes after the last sign of life for it, a frame 2 minutes after it started. ❌ Don't drop either ceiling: a CHANGE_NOTIFY has no deadline of its own, and a socket can take a byte now and then forever.
 
@@ -41,6 +42,7 @@ With the keepalive off there's no probe and no verdict: a request ends with `Tim
 
 ## Known limits
 
+- **The wait for a credit isn't corrected for sleep.** On a system whose clock runs on during sleep, a request that waited for one as the laptop went to sleep fails with `CreditStarvation` right after waking. It was never sent, so a retry is safe.
 - **A probe the operating system buffered counts as sent**, though the server may not have it yet. On a slow link with several megabytes buffered, a server that would answer can still be declared dead. ❌ Don't let draining overrule a probe that's out: a host whose SMB service hangs still takes data for a while, and it would be noticed later than it is now.
 - **Frames bigger than the link moves in about 15 s, on macOS**: the system takes a few megabytes whole and then nothing, and the server can't answer before it has all of one. So neither sign comes, and an upload with 2 MiB frames at 100 KB/s still ends after 20 s (1 MiB ones get through; on Linux, 3 MiB ones do too; all measured 2026-12-23). The crate's own uploads stay far below that (512 KiB each, and `Connection::quick_write_limit` for the one-frame kind); a `with_chunk_size` of several megabytes doesn't. Telling the two apart takes the system's own count of undelivered bytes (`SO_NWRITE`, `SIOCOUTQ`), which needs `unsafe` or a new dependency.
 - **A server that takes our data and never answers is noticed later than one that takes nothing**, for as long as a backlog holds the probe back.
