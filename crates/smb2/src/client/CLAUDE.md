@@ -112,6 +112,13 @@ The queue takes ownership of the packed frame. WRITE requests borrow their paylo
   ❌ Don't watch `SocketLife` there: it ends before the writer answers a failed write, so `SendFailed` would be lost.
   ❌ Don't add a time limit: slow isn't dead. ❌ Don't take the queue from `inner.write_tx` when settling: a revival
   swaps it.
+- **A request belongs to one session, from its id to its socket** (`Connection::enter_session`). The session id, the
+  `MessageId`, the waiter, and the writer's queue are taken in one step under the waiters lock, which a revival takes
+  before it changes any of them. ❌ Never look one of them up later: they used to be read one by one, with the packing,
+  signing, and encrypting in between, and a whole revival fits in there for a big WRITE. The dead session's frame then
+  went out on the NEW socket: with stale tree and file ids, unsigned on a signed session (the revival had wiped the key),
+  and its `MessageId` pushed a live request out of the map. Pinned by
+  `a_request_built_across_a_revival_never_reaches_the_new_socket`.
 - **A dead connection doesn't finish its write.** Once `SocketLife` ends, the writer drops the frame it's writing, so
   its caller and everyone queued behind it hear `Disconnected` at once and the socket closes. It used to finish the frame
   first, which on a stuck socket took the whole send deadline, or forever with `set_send_timeout(None)`. The write is
@@ -129,7 +136,7 @@ The queue takes ownership of the packed frame. WRITE requests borrow their paylo
 
 ## In-flight bookkeeping: registered vs sent
 
-`register_waiter` returns a `WaiterGuard` that removes its map entry on `Drop`, so an aborted caller can't leak one.
+`insert_waiter` returns a `WaiterGuard` that removes its map entry on `Drop`, so an aborted caller can't leak one.
 Before that, only the response deadline removed a waiter, which inflated the diagnostic and made `reserve_credits`'
 "is anything outstanding?" starvation check permanently true.
 

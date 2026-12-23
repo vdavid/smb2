@@ -640,10 +640,19 @@ struct WriteJob {
     done: oneshot::Sender<Result<()>>,
 }
 
-/// A request built and registered, with its bytes as they go on the wire.
+/// A connection's waiting requests, by the `MessageId` their answer carries.
+type Waiters = HashMap<MessageId, Waiter>;
+
+/// The way to one socket's writer task. A revival makes a new one, so a frame
+/// in an old one can't end up on the new socket.
+type WriteQueue = mpsc::Sender<WriteJob>;
+
+/// A request built and registered, with its bytes as they go on the wire and
+/// the queue they go into.
 struct PreparedRequest {
     msg_id: MessageId,
     guard: WaiterGuard,
+    queue: WriteQueue,
     wire: Vec<u8>,
     shape: WireShape,
 }
@@ -689,7 +698,6 @@ impl std::fmt::Display for WireShape {
 pub(crate) struct QueuedRequest {
     conn: Connection,
     command: Command,
-    msg_id: MessageId,
     guard: WaiterGuard,
     frame: QueuedFrame,
 }
@@ -701,12 +709,11 @@ impl QueuedRequest {
         let QueuedRequest {
             conn,
             command,
-            msg_id,
             mut guard,
             frame,
         } = self;
         frame.settle().await?;
-        conn.inner.mark_sent(&[msg_id]);
+        conn.inner.mark_sent([&guard]);
         conn.await_response_in_place(&mut guard, command).await
     }
 }
@@ -2080,7 +2087,7 @@ struct Inbound {
 /// `Connection` is only a handle to `Arc<Inner>`.
 struct Inner {
     /// Per-request routing: msg_id → oneshot sender waiting for its response.
-    waiters: StdMutex<HashMap<MessageId, Waiter>>,
+    waiters: StdMutex<Waiters>,
     /// How long a request may go unanswered before the sweeper warns, or `None`
     /// to stay silent. Consumers with a legitimately slow server tune or disable
     /// it; see `Connection::set_stale_request_warning`.
@@ -2154,7 +2161,7 @@ struct Inner {
     /// writer task that drains it. That is what makes a frame built for the
     /// dead session unable to reach the new socket: its queue no longer has a
     /// reader, so the send fails instead of landing on a stranger.
-    write_tx: StdMutex<mpsc::Sender<WriteJob>>,
+    write_tx: StdMutex<WriteQueue>,
     /// MessageIds whose caller went away before the response landed, newest
     /// last, capped at [`ABANDONED_ID_MEMORY`].
     ///
@@ -2462,7 +2469,7 @@ impl Inner {
         units.target
     }
 
-    fn new(write_tx: mpsc::Sender<WriteJob>, server_name: String) -> Self {
+    fn new(write_tx: WriteQueue, server_name: String) -> Self {
         Self {
             waiters: StdMutex::new(HashMap::new()),
             stale_request_after: StdMutex::new(Some(STALE_WAITER_AFTER)),
@@ -2541,14 +2548,19 @@ impl Inner {
     /// `wire_bytes_sent` counter. The single funnel for every outbound
     /// frame — keeps `wire_bytes_sent` from drifting as new send sites
     /// are added.
-    async fn send_and_count(self: &Arc<Self>, bytes: Vec<u8>, command: Command) -> Result<()> {
-        // Snapshot the queue rather than holding the lock across the await: a
-        // revival may swap it underneath us, and enqueuing into the retired
-        // queue is exactly right — that frame belongs to the dead session and
-        // must not reach the new socket.
-        let write_tx = self.write_tx.lock().unwrap().clone();
-        let (job, frame) = self.write_job(&write_tx, bytes, command);
-        if write_tx.send(job).await.is_err() {
+    ///
+    /// `queue` is the one the frame was built for, taken together with the
+    /// session it's stamped with (see [`Connection::enter_session`]). ❌ Never
+    /// look it up here: a revival may have swapped it since, and a frame of
+    /// the dead session must not reach the new socket.
+    async fn send_and_count(
+        self: &Arc<Self>,
+        queue: &WriteQueue,
+        bytes: Vec<u8>,
+        command: Command,
+    ) -> Result<()> {
+        let (job, frame) = self.write_job(queue, bytes, command);
+        if queue.send(job).await.is_err() {
             // The writer task is gone, so the connection is dead.
             return Err(Error::Disconnected);
         }
@@ -2560,7 +2572,7 @@ impl Inner {
     /// settled or dropped.
     fn write_job(
         self: &Arc<Self>,
-        queue: &mpsc::Sender<WriteJob>,
+        queue: &WriteQueue,
         bytes: Vec<u8>,
         command: Command,
     ) -> (WriteJob, QueuedFrame) {
@@ -2595,7 +2607,7 @@ struct QueuedFrame {
     /// The queue the frame went into, so [`settle`](Self::settle) hears when
     /// the writer reading it stops. ❌ Never read it off `inner` instead: a
     /// revival swaps that one for the new socket's.
-    queue: mpsc::Sender<WriteJob>,
+    queue: WriteQueue,
     done: oneshot::Receiver<Result<()>>,
     len: usize,
     command: Command,
@@ -2687,15 +2699,18 @@ impl Inner {
         }
     }
 
-    /// Note that `msg_id`'s bytes have reached the transport.
+    /// Note that these requests' bytes have reached the transport.
     ///
     /// Also restarts the response deadline: the clock measures the server's
     /// silence, and the server has only now been asked.
-    fn mark_sent(&self, msg_ids: &[MessageId]) {
+    fn mark_sent<'a>(&self, guards: impl IntoIterator<Item = &'a WaiterGuard>) {
         let now = std::time::Instant::now();
         let mut waiters = self.waiters.lock().unwrap();
-        for id in msg_ids {
-            if let Some(w) = waiters.get_mut(id) {
+        for guard in guards {
+            // Not one from before a revival, whose `MessageId` may be a new
+            // request's by now.
+            let ours = |w: &&mut Waiter| w.serial == guard.serial;
+            if let Some(w) = waiters.get_mut(&guard.msg_id).filter(ours) {
                 w.sent_at = Some(now);
                 w.last_activity = now;
             }
@@ -3508,23 +3523,24 @@ impl Connection {
         // seeding a permit in the pool, which anything racing the handshake
         // could spend — see `CreditReservation::exempt`.
         let reservation = CreditReservation::exempt();
+        let (guard, _, queue) = self.enter_session(None, |waiters, _| {
+            let msg_id = self.allocate_msg_id(1);
+            self.insert_waiter(waiters, msg_id, Command::Negotiate)
+        })?;
         let mut header = Header::new_request(Command::Negotiate);
-        let msg_id = self.allocate_msg_id(1);
-        header.message_id = msg_id;
+        header.message_id = guard.msg_id();
         header.credits = 1;
         let req_bytes = pack_message(&header, &request);
 
         // Update preauth hash with request bytes.
         self.inner.preauth_hasher.lock().unwrap().update(&req_bytes);
 
-        let guard = self.register_waiter(msg_id, Command::Negotiate)?;
-
         let rtt_start = std::time::Instant::now();
         self.inner
-            .send_and_count(req_bytes, Command::Negotiate)
+            .send_and_count(&queue, req_bytes, Command::Negotiate)
             .await?;
         reservation.commit();
-        self.inner.mark_sent(&[msg_id]);
+        self.inner.mark_sent([&guard]);
 
         // Through the response deadline like every other request: a server
         // that accepts the socket and never answers would otherwise hang the
@@ -4368,8 +4384,8 @@ impl Connection {
         self.session_for_request()?;
         let charge = credit_charge.0.max(1);
         let mut reservation = self.reserve_credits_in_turn(charge, command).await?;
-        let session_id = self.session_for_request()?;
-        let msg_id = self.allocate_msg_id(charge as u64);
+        let (guard, session_id, queue) = self.register_request(None, command, charge, tree_id)?;
+        let msg_id = guard.msg_id();
 
         let mut header = Header::new_request(command);
         header.message_id = msg_id;
@@ -4395,8 +4411,6 @@ impl Connection {
         let mut msg_bytes = pack_message_with_headroom(&header, body, headroom);
         let captured = msg_bytes[headroom..].to_vec();
 
-        let guard = self.register_request_waiter(msg_id, command, session_id, tree_id)?;
-
         let wire_bytes = if should_encrypt {
             match self.encrypt_frame(msg_bytes) {
                 Ok(enc) => enc,
@@ -4417,9 +4431,11 @@ impl Connection {
             msg_bytes
         };
 
-        self.inner.send_and_count(wire_bytes, command).await?;
+        self.inner
+            .send_and_count(&queue, wire_bytes, command)
+            .await?;
         reservation.commit();
-        self.inner.mark_sent(&[msg_id]);
+        self.inner.mark_sent([&guard]);
         // TRACE, not DEBUG: per-request frame plumbing. Fires for every request, so at
         // DEBUG it floods a consumer during high-throughput ops (e.g. a recursive
         // directory scan). Lifecycle/errors stay at DEBUG. See AGENTS.md § Logging.
@@ -4481,8 +4497,8 @@ impl Connection {
         // numbers per request), and a reservation that has to wait must not
         // leave a hole in the sequence window meanwhile.
         let mut reservation = self.reserve_credits_in_turn(charge, command).await?;
-        let session_id = self.session_for_request()?;
-        let msg_id = self.allocate_msg_id(charge as u64);
+        let (guard, session_id, queue) = self.register_request(None, command, charge, tree_id)?;
+        let msg_id = guard.msg_id();
 
         let mut header = Header::new_request(command);
         header.message_id = msg_id;
@@ -4507,14 +4523,6 @@ impl Connection {
         let mut msg_bytes =
             pack_message_with_headroom(&header, body, encryption_headroom(should_encrypt));
 
-        // Register waiter BEFORE send so the receiver task can match any
-        // fast-arriving response. `register_waiter` atomically rechecks
-        // `disconnected` under the waiters lock, so a receiver-task
-        // teardown between the early fast-path check above and this
-        // insertion returns `Err(Disconnected)` instead of leaving a
-        // ghost Sender that never gets routed.
-        let guard = self.register_request_waiter(msg_id, command, session_id, tree_id)?;
-
         // Build the wire bytes with encryption / signing / compression.
         let wire_bytes = if should_encrypt {
             match self.encrypt_frame(msg_bytes) {
@@ -4537,10 +4545,10 @@ impl Connection {
                 if let Some(compressed) = compress_message(&msg_bytes, Header::SIZE) {
                     let framed = build_compressed_frame(&compressed);
                     let framed_len = framed.len();
-                    match self.inner.send_and_count(framed, command).await {
+                    match self.inner.send_and_count(&queue, framed, command).await {
                         Ok(()) => {
                             reservation.commit();
-                            self.inner.mark_sent(&[msg_id]);
+                            self.inner.mark_sent([&guard]);
                             // TRACE: per-request frame plumbing (see execute_cap above).
                             trace!(
                                 "execute: cmd={:?}, msg_id={}, credit_charge={}, tree_id={:?}, signed={}, compressed {}->{} bytes",
@@ -4560,12 +4568,12 @@ impl Connection {
         };
 
         let wire_len = wire_bytes.len();
-        if let Err(e) = self.inner.send_and_count(wire_bytes, command).await {
+        if let Err(e) = self.inner.send_and_count(&queue, wire_bytes, command).await {
             guard.deregister();
             return Err(e);
         }
         reservation.commit();
-        self.inner.mark_sent(&[msg_id]);
+        self.inner.mark_sent([&guard]);
         // TRACE: per-request frame plumbing (see execute_cap above).
         trace!(
             "execute: cmd={:?}, msg_id={}, credit_charge={}, tree_id={:?}, signed={}, encrypted={}, len={}",
@@ -4641,10 +4649,13 @@ impl Connection {
         charge: u16,
         mut reservation: CreditReservation,
     ) -> Result<WaiterGuard> {
-        let request = self.prepare_request(command, body, tree_id, charge, &mut reservation)?;
-        self.inner.send_and_count(request.wire, command).await?;
+        let request =
+            self.prepare_request(None, command, body, tree_id, charge, &mut reservation)?;
+        self.inner
+            .send_and_count(&request.queue, request.wire, command)
+            .await?;
         reservation.commit();
-        self.inner.mark_sent(&[request.msg_id]);
+        self.inner.mark_sent([&request.guard]);
         trace!(
             "dispatch: cmd={:?}, msg_id={}, credit_charge={}, tree_id={:?}, {}",
             command,
@@ -4701,11 +4712,12 @@ impl Connection {
         command: Command,
         body: &dyn Pack,
         tree_id: Option<TreeId>,
-        write_tx: &mpsc::Sender<WriteJob>,
+        write_tx: &WriteQueue,
         slot: mpsc::Permit<'_, WriteJob>,
         mut reservation: CreditReservation,
     ) -> Result<QueuedRequest> {
-        let request = self.prepare_request(command, body, tree_id, 1, &mut reservation)?;
+        let request =
+            self.prepare_request(Some(write_tx), command, body, tree_id, 1, &mut reservation)?;
         #[cfg(test)]
         if let Some(hook) = self.inner.before_queueing.lock().unwrap().take() {
             hook();
@@ -4730,7 +4742,6 @@ impl Connection {
         Ok(QueuedRequest {
             conn: self.clone(),
             command,
-            msg_id: request.msg_id,
             guard: request.guard,
             frame,
         })
@@ -4840,9 +4851,12 @@ impl Connection {
 
     /// Everything [`dispatch_reserved`](Self::dispatch_reserved) does before
     /// the send: the message id, the header, the waiter, and the bytes as
-    /// they go on the wire (signed, encrypted, or compressed).
+    /// they go on the wire (signed, encrypted, or compressed). `slot_in` is
+    /// for a caller that already holds its place in a queue (see
+    /// [`enter_session`](Self::enter_session)).
     fn prepare_request(
         &self,
+        slot_in: Option<&WriteQueue>,
         command: Command,
         body: &dyn Pack,
         tree_id: Option<TreeId>,
@@ -4852,8 +4866,9 @@ impl Connection {
         if self.inner.disconnected.load(Ordering::Acquire) {
             return Err(Error::Disconnected);
         }
-        let session_id = self.session_for_request()?;
-        let msg_id = self.allocate_msg_id(charge as u64);
+        let (guard, session_id, queue) =
+            self.register_request(slot_in, command, charge, tree_id)?;
+        let msg_id = guard.msg_id();
 
         let mut header = Header::new_request(command);
         header.message_id = msg_id;
@@ -4878,14 +4893,13 @@ impl Connection {
         let mut msg_bytes =
             pack_message_with_headroom(&header, body, encryption_headroom(should_encrypt));
 
-        let guard = self.register_request_waiter(msg_id, command, session_id, tree_id)?;
-
         if should_encrypt {
             let wire = self.encrypt_frame(msg_bytes)?;
             let shape = WireShape::Encrypted { len: wire.len() };
             return Ok(PreparedRequest {
                 msg_id,
                 guard,
+                queue,
                 wire,
                 shape,
             });
@@ -4907,6 +4921,7 @@ impl Connection {
                 return Ok(PreparedRequest {
                     msg_id,
                     guard,
+                    queue,
                     wire,
                     shape,
                 });
@@ -4919,6 +4934,7 @@ impl Connection {
         Ok(PreparedRequest {
             msg_id,
             guard,
+            queue,
             wire: msg_bytes,
             shape,
         })
@@ -5072,11 +5088,6 @@ impl Connection {
         }
         self.session_for_request()?;
 
-        let (should_sign, should_encrypt) = {
-            let c = self.inner.crypto.lock().unwrap();
-            (c.should_sign, c.should_encrypt)
-        };
-
         // One frame, but the server charges every sub-request, so reserve the
         // whole chain up front — reserving per sub-op could let another task
         // slip in between and leave this compound half-funded on the wire.
@@ -5088,8 +5099,38 @@ impl Connection {
             .reserve_credits_in_turn(total_charge, ops[0].command)
             .await?;
 
-        let session_id = self.session_for_request()?;
-        let mut message_ids: Vec<MessageId> = Vec::with_capacity(ops.len());
+        // One `oneshot::Receiver` per sub-op, in the same order as `ops`, and
+        // all of them before the send. The guards deregister on drop, so an
+        // error anywhere below unwinds every sub-op's map entry without a
+        // manual rollback list.
+        //
+        // A CREATE whose chain closes it is closed by that CLOSE, so it must
+        // not be closed again if the caller goes away (see `OrphanedOpen`).
+        // A related CLOSE closes the most recent CREATE's handle, so that is
+        // a CREATE whose next CREATE-or-CLOSE is a CLOSE.
+        let (mut guards, session_id, queue) = self.enter_session(None, |waiters, session_id| {
+            ops.iter()
+                .enumerate()
+                .map(|(idx, op)| {
+                    let charge = op.credit_charge.0.max(1);
+                    let mut guard =
+                        self.insert_request(waiters, op.command, charge, session_id, op.tree_id);
+                    let closed_later = ops[idx + 1..]
+                        .iter()
+                        .find(|op| matches!(op.command, Command::Create | Command::Close))
+                        .is_some_and(|op| op.command == Command::Close);
+                    if closed_later {
+                        guard.orphan = None;
+                    }
+                    guard
+                })
+                .collect::<VecDeque<_>>()
+        })?;
+        let (should_sign, should_encrypt) = {
+            let c = self.inner.crypto.lock().unwrap();
+            (c.should_sign, c.should_encrypt)
+        };
+
         // Every sub-request is packed straight into the one buffer that goes
         // on the wire, each starting 8-byte aligned behind the one before.
         let headroom = encryption_headroom(should_encrypt);
@@ -5107,7 +5148,7 @@ impl Connection {
 
         for (i, (op, start)) in ops.iter().zip(&mut starts).enumerate() {
             let charge = op.credit_charge.0.max(1);
-            let msg_id = self.allocate_msg_id(charge as u64);
+            let msg_id = guards[i].msg_id();
 
             let mut header = Header::new_request(op.command);
             header.message_id = msg_id;
@@ -5125,7 +5166,6 @@ impl Connection {
                 header.flags |= HeaderFlags::new(HeaderFlags::DFS_OPERATIONS);
             }
 
-            message_ids.push(msg_id);
             // Reserve at the actual position in case an earlier body used
             // more than its allowance.
             cursor.reserve(*start);
@@ -5151,56 +5191,32 @@ impl Connection {
             if let (Some(key), Some(algo)) = (&c.signing_key, &c.signing_algorithm) {
                 for (i, pair) in starts.windows(2).enumerate() {
                     let sub_req = &mut compound_buf[headroom + pair[0]..headroom + pair[1]];
-                    signing::sign_message(sub_req, key, *algo, message_ids[i].0, false)?;
+                    signing::sign_message(sub_req, key, *algo, guards[i].msg_id().0, false)?;
                 }
             }
-        }
-
-        // Register one oneshot::Receiver per sub-op BEFORE the send,
-        // collected in the same order as `ops` / `message_ids`. On any
-        // registration error, unregister the ones we already inserted.
-        // The guards deregister on drop, so an error anywhere below unwinds
-        // every sub-op's map entry without a manual rollback list.
-        //
-        // A CREATE whose chain closes it is closed by that CLOSE, so it must
-        // not be closed again if the caller goes away (see `OrphanedOpen`).
-        // A related CLOSE closes the most recent CREATE's handle, so that is
-        // a CREATE whose next CREATE-or-CLOSE is a CLOSE.
-        let mut guards: VecDeque<WaiterGuard> = VecDeque::with_capacity(message_ids.len());
-        for (idx, id) in message_ids.iter().enumerate() {
-            let closed_later = ops[idx + 1..]
-                .iter()
-                .find(|op| matches!(op.command, Command::Create | Command::Close))
-                .is_some_and(|op| op.command == Command::Close);
-            let mut guard =
-                self.register_request_waiter(*id, ops[idx].command, session_id, ops[idx].tree_id)?;
-            if closed_later {
-                guard.orphan = None;
-            }
-            guards.push_back(guard);
         }
 
         let total_len = compound_buf.len() - headroom;
         let send_result = if should_encrypt {
             match self.encrypt_frame(compound_buf) {
-                Ok(enc) => self.inner.send_and_count(enc, ops[0].command).await,
+                Ok(enc) => self.inner.send_and_count(&queue, enc, ops[0].command).await,
                 Err(e) => return Err(e),
             }
         } else {
             self.inner
-                .send_and_count(compound_buf, ops[0].command)
+                .send_and_count(&queue, compound_buf, ops[0].command)
                 .await
         };
         send_result?;
         reservation.commit();
-        self.inner.mark_sent(&message_ids);
+        self.inner.mark_sent(&guards);
 
         // TRACE: per-request frame plumbing (see execute_cap above).
         trace!(
             "execute_compound: {} operations, total_len={}, msg_ids={:?}, signed={}, encrypted={}",
             ops.len(),
             total_len,
-            message_ids.iter().map(|m| m.0).collect::<Vec<_>>(),
+            guards.iter().map(|g| g.msg_id().0).collect::<Vec<_>>(),
             should_sign,
             should_encrypt,
         );
@@ -5280,6 +5296,9 @@ impl Connection {
         //   client to wait out a response deadline for an answer that was
         //   never coming.
         //
+        // The queue before either check, so a CANCEL that passes them can only
+        // go to the socket they were true of.
+        let queue = self.inner.write_tx.lock().unwrap().clone();
         // Not an error: nothing is wrong, the request being cancelled died
         // with its session and the server has already forgotten it.
         if generation != self.generation() || self.session_id() == SessionId(0) {
@@ -5340,7 +5359,7 @@ impl Connection {
         if should_encrypt {
             let encrypted = self.encrypt_frame(msg_bytes)?;
             self.inner
-                .send_and_count(encrypted, Command::Cancel)
+                .send_and_count(&queue, encrypted, Command::Cancel)
                 .await?;
             trace!(
                 "send_cancel: msg_id={}, async_id={:?}, encrypted",
@@ -5360,7 +5379,7 @@ impl Connection {
                 }
             }
             self.inner
-                .send_and_count(msg_bytes, Command::Cancel)
+                .send_and_count(&queue, msg_bytes, Command::Cancel)
                 .await?;
             trace!(
                 "send_cancel: msg_id={}, async_id={:?}, signed={}",
@@ -5456,22 +5475,95 @@ impl Connection {
         MessageId(first)
     }
 
-    /// Register a waiter in the shared map and return the Receiver.
+    /// Run `register` on the connection as it is right now, and hand back the
+    /// session and the queue that go with what it registered.
     ///
-    /// Atomically checks `disconnected` under the waiters lock. If the
-    /// connection died between `send_request`'s fast-path check and
-    /// this call, returns `Err(Disconnected)` without inserting —
-    /// prevents a TOCTOU where the receiver task has already drained
-    /// the waiters map but we'd insert a new entry that no one will
-    /// ever route to, leaving the caller hanging on `rx.await`.
+    /// **All of it is one step, under the waiters lock**, and that is what
+    /// keeps a request in one session: its session id, its `MessageId`, its
+    /// place in the map, and the socket its frame goes to. A revival takes
+    /// that lock before it changes any of them, so it comes either before all
+    /// of this or after. After, the request is told `Disconnected`, and its
+    /// frame ends in a queue nobody reads. ❌ Never take one of the four
+    /// anywhere else: building a frame takes long enough (signing or
+    /// encrypting a big WRITE) for a whole reconnect to fit in.
     ///
-    /// `fan_error_to_waiters` sets `disconnected = true` under the
-    /// same lock, making the two paths strictly ordered.
-    fn register_waiter(&self, msg_id: MessageId, command: Command) -> Result<WaiterGuard> {
+    /// The lock is also why nobody hangs. `fan_error_to_waiters` sets
+    /// `disconnected` under it, so a request is either in the map before the
+    /// fan-out, or refused here.
+    ///
+    /// `slot_in` is a queue the caller already holds a slot in. If a revival
+    /// has replaced it since, the request is refused before it takes a
+    /// `MessageId`: one never sent leaves a hole in the new session's
+    /// sequence that Samba can't move past.
+    ///
+    /// ❌ `register` must not drop a [`WaiterGuard`]: that takes the lock.
+    fn enter_session<T>(
+        &self,
+        slot_in: Option<&WriteQueue>,
+        register: impl FnOnce(&mut Waiters, SessionId) -> T,
+    ) -> Result<(T, SessionId, WriteQueue)> {
         let mut waiters = self.inner.waiters.lock().unwrap();
+        let session_id = self.session_for_request()?;
         if self.inner.disconnected.load(Ordering::Acquire) {
             return Err(Error::Disconnected);
         }
+        let queue = self.inner.write_tx.lock().unwrap().clone();
+        if slot_in.is_some_and(|slot| !slot.same_channel(&queue)) {
+            return Err(Error::Disconnected);
+        }
+        Ok((register(&mut waiters, session_id), session_id, queue))
+    }
+
+    /// [`enter_session`](Self::enter_session) for a single request.
+    fn register_request(
+        &self,
+        slot_in: Option<&WriteQueue>,
+        command: Command,
+        charge: u16,
+        tree_id: Option<TreeId>,
+    ) -> Result<(WaiterGuard, SessionId, WriteQueue)> {
+        self.enter_session(slot_in, |waiters, session_id| {
+            self.insert_request(waiters, command, charge, session_id, tree_id)
+        })
+    }
+
+    /// Give a request going out on `session_id` and `tree_id` its `MessageId`
+    /// and its waiter: a CREATE also gets the means to close what it opens if
+    /// its caller goes away first (see [`OrphanedOpen`]).
+    fn insert_request(
+        &self,
+        waiters: &mut Waiters,
+        command: Command,
+        charge: u16,
+        session_id: SessionId,
+        tree_id: Option<TreeId>,
+    ) -> WaiterGuard {
+        let msg_id = self.allocate_msg_id(charge as u64);
+        let mut guard = self.insert_waiter(waiters, msg_id, command);
+        if command == Command::Create && session_id != SessionId(0) {
+            if let Some(tree_id) = tree_id {
+                guard.orphan = Some(OrphanedOpen {
+                    pin: SessionPin {
+                        connection: self.inner.client_guid,
+                        generation: guard.generation,
+                        session_id,
+                    },
+                    tree_id,
+                    file_id: None,
+                });
+            }
+        }
+        guard
+    }
+
+    /// Put a waiter for `msg_id` in the map. Before the send, so the receiver
+    /// task can match a fast answer.
+    fn insert_waiter(
+        &self,
+        waiters: &mut Waiters,
+        msg_id: MessageId,
+        command: Command,
+    ) -> WaiterGuard {
         let (tx, rx) = oneshot::channel();
         let now = std::time::Instant::now();
         let serial = self
@@ -5490,8 +5582,8 @@ impl Connection {
                 async_id: None,
             },
         );
-        trace!("register_waiter: msg_id={}", msg_id.0);
-        Ok(WaiterGuard {
+        trace!("insert_waiter: msg_id={}", msg_id.0);
+        WaiterGuard {
             inner: Arc::clone(&self.inner),
             msg_id,
             generation: self.inner.revivals.load(Ordering::Acquire),
@@ -5501,37 +5593,16 @@ impl Connection {
             arrived_at: None,
             orphan: None,
             orphan_noted: false,
-        })
+        }
     }
 
-    /// [`register_waiter`](Self::register_waiter) for a request going out on
-    /// `session_id` and `tree_id`: a CREATE also gets the means to close what
-    /// it opens if its caller goes away first (see [`OrphanedOpen`]).
-    fn register_request_waiter(
-        &self,
-        msg_id: MessageId,
-        command: Command,
-        session_id: SessionId,
-        tree_id: Option<TreeId>,
-    ) -> Result<WaiterGuard> {
-        let mut guard = self.register_waiter(msg_id, command)?;
-        if command == Command::Create && session_id != SessionId(0) {
-            if let Some(tree_id) = tree_id {
-                guard.orphan = Some(OrphanedOpen {
-                    // The generation the guard took, not a fresh read: if a
-                    // revival slipped in since the session id was read, the
-                    // pin is already stale and the CLOSE is never sent.
-                    pin: SessionPin {
-                        connection: self.inner.client_guid,
-                        generation: guard.generation,
-                        session_id,
-                    },
-                    tree_id,
-                    file_id: None,
-                });
-            }
-        }
-        Ok(guard)
+    /// Register a waiter for a frame the test makes up itself.
+    #[cfg(test)]
+    fn register_waiter(&self, msg_id: MessageId, command: Command) -> Result<WaiterGuard> {
+        self.enter_session(None, |waiters, _| {
+            self.insert_waiter(waiters, msg_id, command)
+        })
+        .map(|(guard, ..)| guard)
     }
 
     /// Set how long a request may go unanswered before the background sweeper
@@ -7305,7 +7376,7 @@ fn inspect_sub_frame(
 /// and clear the waiters map. Marks the connection as disconnected so
 /// new sends fail-fast.
 ///
-/// `disconnected` is set UNDER the waiters lock so `register_waiter` sees
+/// `disconnected` is set UNDER the waiters lock so `enter_session` sees
 /// either "still alive → insert succeeds" or "dead → insert rejected",
 /// never "inserted but already drained" (which would leave the caller
 /// hanging on `rx.await`).
@@ -10924,9 +10995,10 @@ mod tests {
 
         // Send should still work: the writer task lives on Inner, so it
         // outlives the original handle along with everything else.
+        let queue = cloned.inner.write_tx.lock().unwrap().clone();
         cloned
             .inner
-            .send_and_count(b"\x00\x00\x00\x10ignore-me".to_vec(), Command::Echo)
+            .send_and_count(&queue, b"\x00\x00\x00\x10ignore-me".to_vec(), Command::Echo)
             .await
             .unwrap();
         assert_eq!(mock.sent_count(), 1);
@@ -11394,6 +11466,73 @@ mod send_path_liveness_tests {
         assert_eq!(header.command, Command::Close);
     }
 
+    /// A body that brings the connection back on a new socket while it's being
+    /// packed: the whole reconnect falls between a request getting its
+    /// MessageId and its frame being ready.
+    struct RevivesMidBuild {
+        conn: Connection,
+        revived: Arc<MockTransport>,
+        done: AtomicBool,
+    }
+
+    impl Pack for RevivesMidBuild {
+        fn pack(&self, cursor: &mut crate::pack::WriteCursor) {
+            if !self.done.swap(true, Ordering::Relaxed) {
+                revive_on(&self.conn, &self.revived);
+            }
+            EchoRequest.pack(cursor);
+        }
+    }
+
+    /// A frame belongs to the session it was built for. One still being built
+    /// when a revival came through used to go out on the NEW socket: with the
+    /// dead session's ids on it, where a server that hands out the same ids
+    /// again would run it on another file, and unsigned, since the revival had
+    /// just wiped the key. It also took its old MessageId along, so the
+    /// server's refusal could reach a request of the new session as its
+    /// answer.
+    #[tokio::test]
+    async fn a_request_built_across_a_revival_never_reaches_the_new_socket() {
+        for way in 0..5 {
+            let conn = connection_with_a_session(&Arc::new(MockTransport::new()));
+            conn.inner.next_message_id.store(7, Ordering::Relaxed);
+            let body = RevivesMidBuild {
+                conn: conn.clone(),
+                revived: Arc::new(MockTransport::new()),
+                done: AtomicBool::new(false),
+            };
+            let echo = CompoundOp::new(Command::Echo, &EchoRequest, None);
+            let revives = CompoundOp::new(Command::Echo, &body, None);
+            let sending = async {
+                match way {
+                    0 => conn.execute(Command::Echo, &body, None).await.err(),
+                    1 => conn
+                        .execute_capturing_request(Command::Echo, &body, None)
+                        .await
+                        .err(),
+                    2 => conn.dispatch(Command::Echo, &body, None).await.err(),
+                    3 => conn.execute_compound(&[echo, revives]).await.err(),
+                    _ => match conn.dispatch_without_waiting(Command::Echo, &body, None) {
+                        Ok(queued) => queued.expect("nothing to wait for").response().await.err(),
+                        Err(e) => Some(e),
+                    },
+                }
+            };
+            let err = tokio::time::timeout(Duration::from_secs(5), sending)
+                .await
+                .unwrap_or_else(|_| panic!("way {way}: it's waiting on the new session"));
+
+            assert!(
+                matches!(err, Some(Error::Disconnected)),
+                "way {way}: got {err:?}"
+            );
+            assert_eq!(body.revived.sent_count(), 0, "way {way}");
+            assert!(conn.outstanding_requests().is_empty(), "way {way}");
+            assert_eq!(conn.next_message_id(), 0, "way {way}");
+            assert_eq!(conn.credits(), 64, "way {way}");
+        }
+    }
+
     /// Notes, whenever a teardown wakes it, whether a revival could start at
     /// that moment. One starts by taking the waiters lock.
     struct CouldRevive {
@@ -11583,7 +11722,7 @@ mod send_path_liveness_tests {
         assert_told_disconnected(queued).await;
         assert_eq!(mock.sent_count(), 0, "the dead socket got nothing");
         wait_for(|| (revived.sent_count() == 1).then_some(())).await;
-        revived.queue_response(echo_response(on_the_new_socket.msg_id));
+        revived.queue_response(echo_response(on_the_new_socket.guard.msg_id()));
         tokio::time::timeout(TOLD_WITHIN, on_the_new_socket.response())
             .await
             .expect("the new connection answers")
@@ -11699,7 +11838,7 @@ mod send_path_liveness_tests {
         };
         let slow = queue(&conn);
         let behind = queue(&conn);
-        let answers = [slow.msg_id, behind.msg_id].map(echo_response);
+        let answers = [slow.guard.msg_id(), behind.guard.msg_id()].map(echo_response);
         let mut both =
             tokio::spawn(async move { tokio::join!(slow.response(), behind.response()) });
 
