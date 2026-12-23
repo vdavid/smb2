@@ -31,7 +31,7 @@ Every wait has an end while the timeouts and the keepalive are on: a request 3 m
 
 With the keepalive off there's no probe and no verdict: a request ends with `Timeout`, and the connection stays. A CHANGE_NOTIFY then waits for as long as it takes, which was always so.
 
-**Waiting isn't sleeping.** The sleep correction goes by whether the connection's loops still tick, so the keepalive loop ticks on while its probe is stuck. ❌ Without that, one stuck frame made the connection take its own waits for sleep and put the send timeout off again and again. And a correction never moves a clock past now.
+**Waiting isn't sleeping.** The sleep correction goes by whether the connection's loops still tick, so the keepalive loop ticks on while its probe is stuck, at the pace `set_keepalive` asks for right now. ❌ Without that, one stuck frame made the connection take its own waits for sleep and put the send timeout off again and again. A `set_keepalive` call made while a probe was stuck did the same, since the loop kept its old pace. And a correction never moves a clock past now.
 
 ## The evidence
 

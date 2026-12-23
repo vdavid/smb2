@@ -1513,10 +1513,7 @@ async fn keepalive_loop(weak: Weak<Inner>) {
         // effect five seconds later is a setter nobody can reason about. One
         // timer per second per connection is not the cost worth chasing.
         let tick = match weak.upgrade() {
-            Some(inner) => {
-                let after = (*inner.keepalive_after.lock().unwrap()).unwrap_or(KEEPALIVE_AFTER);
-                Inner::keepalive_tick(after)
-            }
+            Some(inner) => inner.current_tick(),
             None => return, // last Connection clone dropped
         };
         rt::sleep(tick).await;
@@ -1562,10 +1559,12 @@ async fn keepalive_loop(weak: Weak<Inner>) {
         // The heartbeat goes on while the probe waits, which behind a stuck
         // frame can be long. ❌ Without it nothing may tick at all, and the
         // next loop to wake takes its own wait for a stall and puts the
-        // deadlines off, over and over.
+        // deadlines off, over and over. The same happens at a pace slower than
+        // the one the stall check expects, so ❌ don't keep the tick this
+        // probe started with: `set_keepalive` may have changed it since.
         let mut probe = pin!(conn.echo_probe(after));
         let outcome = loop {
-            match select(probe.as_mut(), rt::sleep(Inner::keepalive_tick(after))).await {
+            match select(probe.as_mut(), rt::sleep(inner.current_tick())).await {
                 Either::Left((outcome, _)) => break outcome,
                 Either::Right(_) => {
                     inner.forgive_scheduling_stall();
@@ -3392,6 +3391,12 @@ impl Inner {
             .saturating_duration_since(witness)
             .saturating_sub(Self::keepalive_tick(after))
             >= after
+    }
+
+    /// [`keepalive_tick`](Self::keepalive_tick) at the threshold set right
+    /// now, which the stall check goes by too.
+    fn current_tick(&self) -> Duration {
+        Self::keepalive_tick((*self.keepalive_after.lock().unwrap()).unwrap_or(KEEPALIVE_AFTER))
     }
 
     /// How often the keepalive loop wakes to check the liveness clock.

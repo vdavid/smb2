@@ -16,7 +16,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::{advance, sleep, timeout, Instant};
 
-use crate::client::connection::{pack_message, Connection};
+use crate::client::connection::{pack_message, Connection, SessionReviver};
 use crate::client::diagnostics::{Liveness, ProbeEvidence};
 use crate::error::{Error, Result};
 use crate::msg::change_notify::ChangeNotifyRequest;
@@ -165,6 +165,20 @@ impl TransportReceive for Socket {
             }
             self.arrived.notified().await;
         }
+    }
+}
+
+/// Brings a connection back on this socket.
+struct Dials(Arc<Socket>);
+
+#[async_trait]
+impl SessionReviver for Dials {
+    async fn dial(&self) -> Result<(Box<dyn TransportSend>, Box<dyn TransportReceive>)> {
+        Ok((Box::new(Arc::clone(&self.0)), Box::new(Arc::clone(&self.0))))
+    }
+
+    async fn reauthenticate(&self, _conn: &mut Connection) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -543,6 +557,77 @@ async fn a_server_that_answers_but_takes_nothing_ends_after_six_send_timeouts() 
     answering.abort();
 }
 
+/// Answers that come just before the patience runs out, every time, with a
+/// queue behind the stuck frame: still two minutes, and everybody hears at
+/// once.
+#[tokio::test(start_paused = true)]
+async fn answers_just_in_time_do_not_move_the_ceiling_for_a_whole_queue() {
+    for keepalive in [Some(Duration::from_secs(5)), None] {
+        let socket = Socket::new();
+        let conn = socket.connect();
+        conn.set_keepalive(keepalive);
+        let _asked: Vec<_> = (0..30).map(|_| write_of(&conn, KIB)).collect();
+        sleep(Duration::from_secs(1)).await;
+        socket.stick();
+        let stuck = write_of(&conn, 1000 * KIB);
+        let behind: Vec<_> = (0..200).map(|_| write_of(&conn, KIB)).collect();
+        let answering = {
+            let socket = Arc::clone(&socket);
+            tokio::spawn(async move {
+                for (id, _) in socket.taken(Command::Write) {
+                    sleep(Duration::from_millis(14_900)).await;
+                    socket.answer(Command::Write, id);
+                }
+            })
+        };
+
+        let (result, took) = end_of(stuck).await;
+
+        assert!(
+            matches!(result, Err(Error::SendTimeout { .. })),
+            "{result:?}"
+        );
+        assert_took(took, 120, 121);
+        for request in behind {
+            let (result, took) = end_of(request).await;
+            assert!(matches!(result, Err(Error::Disconnected)), "{result:?}");
+            assert_took(took, 120, 121);
+        }
+        answering.abort();
+    }
+}
+
+/// What the old session's server said buys the new socket nothing.
+#[tokio::test(start_paused = true)]
+async fn after_a_reconnect_a_stuck_frame_gets_the_plain_send_timeout() {
+    let (old, new) = (Socket::new(), Socket::new());
+    let conn = old.connect();
+    conn.set_reviver(Some(Arc::new(Dials(Arc::clone(&new)))));
+    let first = write_of(&conn, KIB);
+    sleep(Duration::from_secs(1)).await;
+    old.stick();
+    let cut_off = write_of(&conn, 1000 * KIB);
+    sleep(Duration::from_secs(1)).await;
+    old.answer(Command::Write, old.taken(Command::Write)[0].0);
+    assert!(end_of(first).await.0.is_ok());
+    conn.mark_dead();
+    conn.reconnect_if_needed().await.unwrap();
+    conn.set_credits(512);
+    assert!(end_of(cut_off).await.0.is_err());
+    new.stick();
+
+    let stuck = write_of(&conn, 1000 * KIB);
+    // The dead socket may go on delivering; nobody listens to it.
+    old.answer(Command::Write, MessageId(1));
+    let (result, took) = end_of(stuck).await;
+
+    assert!(
+        matches!(result, Err(Error::SendTimeout { .. })),
+        "{result:?}"
+    );
+    assert_took(took, 20, 21);
+}
+
 /// A transport that can't see inside a frame keeps the timeout it had.
 #[tokio::test(start_paused = true)]
 async fn without_byte_counts_the_send_timeout_is_per_frame() {
@@ -653,6 +738,30 @@ async fn a_waiting_probe_does_not_put_off_the_send_timeout() {
         assert_took(took, 20, 21);
         assert_eq!(conn.diagnostics().metrics.scheduling_stalls, stalls);
     }
+}
+
+/// The same when the keepalive is made quicker while its probe is stuck. The
+/// loop then has to tick at the new pace: at the old one, each of its own
+/// ticks looked like a sleep, and the send timeout moved on with the clock.
+#[tokio::test(start_paused = true)]
+async fn a_quicker_keepalive_behind_a_stuck_frame_does_not_put_off_the_send_timeout() {
+    let socket = Socket::new();
+    let conn = socket.connect();
+    conn.set_response_timeout(Some(Duration::from_secs(300)));
+    let _waiting = write_of(&conn, KIB);
+    sleep(Duration::from_secs(1)).await;
+    socket.stick();
+    let stuck = write_of(&conn, 1000 * KIB);
+    sleep(Duration::from_secs(10)).await;
+
+    conn.set_keepalive(Some(Duration::from_millis(500)));
+    let (result, took) = end_of(stuck).await;
+
+    assert!(
+        matches!(result, Err(Error::SendTimeout { .. })),
+        "{result:?}"
+    );
+    assert_took(took, 20, 22);
 }
 
 /// However short the timeout, a frame the socket takes at once goes out.
