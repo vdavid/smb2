@@ -787,11 +787,25 @@ impl SocketLife {
 /// Ends a [`SocketLife`] when dropped, so a task holding one of the socket's
 /// halves ends it however the task stops: returning, panicking, or being
 /// aborted.
-struct EndsSocketLife(SocketLife);
+///
+/// And if nobody has torn the connection down by then, that happens here too.
+/// A task that knows why it stops says so before it goes, so this is for a
+/// panic: a connection with a dead task and no `disconnected` fails every
+/// request, and nothing ever revives it.
+struct EndsSocketLife {
+    life: SocketLife,
+    inner: Weak<Inner>,
+}
 
 impl Drop for EndsSocketLife {
     fn drop(&mut self) {
-        self.0.end();
+        // ❌ Not with a poisoned lock: panicking again while unwinding aborts
+        // the whole process.
+        let inner = self.inner.upgrade();
+        if let Some(inner) = inner.filter(|inner| !inner.waiters.is_poisoned()) {
+            fail_socket(&inner, &self.life, &Error::Disconnected);
+        }
+        self.life.end();
     }
 }
 
@@ -845,7 +859,10 @@ async fn write_frames(
     inner: Weak<Inner>,
     life: SocketLife,
 ) {
-    let _ends_life = EndsSocketLife(life.clone());
+    let _ends_life = EndsSocketLife {
+        life: life.clone(),
+        inner: inner.clone(),
+    };
     let mut ended = pin!(life.ended());
     loop {
         // `ended` first: once the socket is finished with, nothing queued
@@ -6869,7 +6886,10 @@ async fn receiver_loop(
     feed: Option<Arc<ReceiveProgress>>,
     life: SocketLife,
 ) {
-    let _ends_life = EndsSocketLife(life.clone());
+    let _ends_life = EndsSocketLife {
+        life: life.clone(),
+        inner: weak.clone(),
+    };
     let mut ended = pin!(life.ended());
     loop {
         // Dropping a half-read frame is fine here: `ended` means the
@@ -11717,6 +11737,63 @@ mod send_path_liveness_tests {
         dying
             .assert_the_new_session_is_untouched(&conn, "a failed write")
             .await;
+    }
+
+    /// Panics on its first call after `go`, as a bug in a transport would (or
+    /// one of ours, in the task that reads what the server sent).
+    struct Panics {
+        go: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl TransportReceive for Panics {
+        async fn receive(&self) -> Result<Vec<u8>> {
+            self.go.notified().await;
+            panic!("a bug in the transport's receive");
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TransportSend for Panics {
+        async fn send(&self, _: &[u8]) -> Result<()> {
+            self.go.notified().await;
+            panic!("a bug in the transport's send");
+        }
+    }
+
+    /// A panic in a background task ended the socket but told nobody: requests
+    /// in flight waited out the response deadline, new ones failed with
+    /// `Disconnected`, and the connection still said it was alive, so
+    /// `reconnect_if_needed` had nothing to do.
+    #[tokio::test]
+    async fn a_panic_in_a_background_task_leaves_a_connection_that_can_be_revived() {
+        for what in ["receive", "send"] {
+            let go = Arc::new(tokio::sync::Notify::new());
+            let panics = Box::new(Panics { go: go.clone() });
+            let mock = Arc::new(MockTransport::new());
+            let conn = match what {
+                "receive" => {
+                    Connection::from_transport(Box::new(Arc::clone(&mock)), panics, "test-server")
+                }
+                _ => Connection::from_transport(panics, Box::new(Arc::clone(&mock)), "test-server"),
+            };
+            start_a_session(&conn);
+            let in_flight = conn
+                .dispatch_without_waiting(Command::Echo, &EchoRequest, None)
+                .unwrap()
+                .expect("a credit and a slot are free");
+
+            go.notify_one();
+
+            let answer = tokio::time::timeout(Duration::from_secs(5), in_flight.response())
+                .await
+                .unwrap_or_else(|_| panic!("{what}: the request in flight must hear of it"));
+            assert!(
+                matches!(answer, Err(Error::Disconnected)),
+                "{what}: got {answer:?}"
+            );
+            assert!(conn.is_disconnected(), "{what}: or nothing revives it");
+        }
     }
 
     /// Notes, whenever a teardown wakes it, whether a revival could start at
