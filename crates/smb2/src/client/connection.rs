@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use futures_util::future::{select, Either};
@@ -770,6 +770,11 @@ impl SocketLife {
         self.0.send_replace(true);
     }
 
+    /// Whether [`end`](Self::end) has been called.
+    fn is_over(&self) -> bool {
+        *self.0.borrow()
+    }
+
     /// Resolves once [`end`](Self::end) has been called, at once if it already
     /// has been.
     async fn ended(&self) {
@@ -926,7 +931,7 @@ async fn write_frames(
             // Before answering the caller, so it finds the connection already
             // dead: a caller that reacts by checking `is_disconnected` or by
             // reviving must not see the dead socket as live.
-            fan_error_to_waiters(&strong, &Error::Disconnected);
+            fail_socket(&strong, &life, &Error::Disconnected);
             let _ = job.done.send(result);
             return;
         }
@@ -2668,6 +2673,19 @@ impl Drop for QueuedFrame {
 }
 
 impl Inner {
+    /// The waiters, or `None` if `life`'s socket isn't this connection's any
+    /// more.
+    ///
+    /// What the receiver task goes through for everything a frame changes. It
+    /// can be busy decrypting a big one while somebody else declares the
+    /// connection dead and brings it back, and by then the frame's
+    /// `MessageId` can be a new request's. No revival starts while the lock
+    /// is held, since it first ends the old socket's life under it.
+    fn waiters_of(&self, life: &SocketLife) -> Option<MutexGuard<'_, Waiters>> {
+        let waiters = self.waiters.lock().unwrap();
+        (!life.is_over()).then_some(waiters)
+    }
+
     /// How the send side looks as of `now`, and advance the sweeper's memory.
     ///
     /// ❌ Only the connection sweeper may call this: it consumes the previous
@@ -6871,7 +6889,7 @@ async fn receiver_loop(
             Err(e) => {
                 debug!("receiver_loop: transport error: {}, shutting down", e);
                 let count = inner.waiters.lock().unwrap().len();
-                fan_error_to_waiters(&inner, &e);
+                fail_socket(&inner, &life, &e);
                 // Idle teardown (no in-flight requests) is routine: the server
                 // or OS reaps a session that's been quiet long enough. Real
                 // disconnects with pending waiters stay at WARN because they
@@ -6933,7 +6951,7 @@ async fn receiver_loop(
                         e
                     );
                     let count = inner.waiters.lock().unwrap().len();
-                    fan_error_to_waiters(&inner, &e);
+                    fail_socket(&inner, &life, &e);
                     warn!(
                         "receiver_loop: exiting after fan-error to {} waiters",
                         count
@@ -6960,7 +6978,7 @@ async fn receiver_loop(
                         e
                     );
                     let count = inner.waiters.lock().unwrap().len();
-                    fan_error_to_waiters(&inner, &e);
+                    fail_socket(&inner, &life, &e);
                     warn!(
                         "receiver_loop: exiting after fan-error to {} waiters",
                         count
@@ -6983,7 +7001,7 @@ async fn receiver_loop(
                     e
                 );
                 let count = inner.waiters.lock().unwrap().len();
-                fan_error_to_waiters(&inner, &e);
+                fail_socket(&inner, &life, &e);
                 warn!(
                     "receiver_loop: exiting after fan-error to {} waiters",
                     count
@@ -7002,7 +7020,7 @@ async fn receiver_loop(
         let mut verdicts: Vec<(MessageId, Result<Header>, std::ops::Range<usize>)> = Vec::new();
         for sub in sub_frames {
             let sub = start + sub.start..start + sub.end;
-            match inspect_sub_frame(&mut decoded[sub.clone()], was_encrypted, &inner) {
+            match inspect_sub_frame(&mut decoded[sub.clone()], was_encrypted, &inner, &life) {
                 Ok(SubFrameVerdict::Route(msg_id, result)) => verdicts.push((msg_id, result, sub)),
                 Ok(SubFrameVerdict::Skip) => { /* notification / STATUS_PENDING */ }
                 Ok(SubFrameVerdict::AckOplockBreak(brk, tree_id)) => {
@@ -7018,7 +7036,7 @@ async fn receiver_loop(
                         e
                     );
                     let count = inner.waiters.lock().unwrap().len();
-                    fan_error_to_waiters(&inner, &e);
+                    fail_socket(&inner, &life, &e);
                     warn!(
                         "receiver_loop: exiting after fan-error to {} waiters",
                         count
@@ -7051,7 +7069,13 @@ async fn receiver_loop(
         };
 
         for (msg_id, result) in routable {
-            let waiter = inner.waiters.lock().unwrap().remove(&msg_id);
+            // The connection died while this frame was being worked on, and
+            // may be back by now: nobody left in the map asked this socket.
+            let Some(mut waiters) = inner.waiters_of(&life) else {
+                return;
+            };
+            let waiter = waiters.remove(&msg_id);
+            drop(waiters);
             if let (Some(w), Ok(frame)) = (&waiter, &result) {
                 inner.note_round_trip(w, frame.raw.len());
             }
@@ -7191,7 +7215,9 @@ enum SubFrameVerdict {
 #[cfg(test)]
 fn prepare_sub_frame(sub: &[u8], was_encrypted: bool, inner: &Inner) -> Result<SubFrameAction> {
     let mut owned = sub.to_vec();
-    Ok(match inspect_sub_frame(&mut owned, was_encrypted, inner)? {
+    let life = inner.socket_life.lock().unwrap().clone();
+    let verdict = inspect_sub_frame(&mut owned, was_encrypted, inner, &life)?;
+    Ok(match verdict {
         SubFrameVerdict::Route(msg_id, result) => {
             let raw = Bytes::from(owned);
             let frame = result.map(|header| Frame {
@@ -7215,12 +7241,16 @@ fn prepare_sub_frame(sub: &[u8], was_encrypted: bool, inner: &Inner) -> Result<S
 /// (header parse failure on a sub-frame the compound-splitter claimed was
 /// valid — the receiver loop fans the error to all waiters and exits).
 ///
+/// `life` is that of the socket the frame came in on: once it's over, the
+/// frame says nothing about this connection any more and is skipped.
+///
 /// `sub` is mutable only so its signature can be verified in place; it comes
 /// back byte for byte as it went in.
 fn inspect_sub_frame(
     sub: &mut [u8],
     was_encrypted: bool,
     inner: &Inner,
+    life: &SocketLife,
 ) -> Result<SubFrameVerdict> {
     // Parse the header. A failure here means split_compound produced a
     // chunk that doesn't start with a valid SMB2 header — the framing is
@@ -7247,7 +7277,12 @@ fn inspect_sub_frame(
     // what let concurrent senders each spend the same credits. The request's
     // share of the WINDOW is settled here, though, which is how the pool learns
     // whether the server is still growing it (see `credits.rs`).
-    inner.credits.answer(header.message_id, header.credits);
+    {
+        let Some(_waiters) = inner.waiters_of(life) else {
+            return Ok(SubFrameVerdict::Skip);
+        };
+        inner.credits.answer(header.message_id, header.credits);
+    }
 
     // Oplock break notification: MessageId=UNSOLICITED.
     if header.message_id == MessageId::UNSOLICITED {
@@ -7297,7 +7332,8 @@ fn inspect_sub_frame(
         // "Still working on it" is a sign of life: restart the caller's
         // response deadline (MS-SMB2 § 3.2.5.1.5). Without this, a legitimately
         // slow operation the server has acknowledged would be timed out.
-        if let Some(waiter) = inner.waiters.lock().unwrap().get_mut(&header.message_id) {
+        let mut waiters = inner.waiters_of(life);
+        if let Some(waiter) = waiters.as_mut().and_then(|w| w.get_mut(&header.message_id)) {
             waiter.last_activity = std::time::Instant::now();
             // Remember the id a CANCEL for this request will have to carry
             // (MS-SMB2 § 3.2.4.24). The interim response is the only place the
@@ -7392,8 +7428,22 @@ fn inspect_sub_frame(
 /// socket or its credits, on a connection that then said it was alive: every
 /// request failed, and nothing was ever going to revive it.
 fn fan_error_to_waiters(inner: &Inner, e: &Error) {
+    tear_down(inner, None, e);
+}
+
+/// [`fan_error_to_waiters`] for one of the tasks holding a socket's halves:
+/// a no-op once `life` is over, because the connection may be on another
+/// socket by then, which this one's failure says nothing about.
+fn fail_socket(inner: &Inner, life: &SocketLife, e: &Error) {
+    tear_down(inner, Some(life), e);
+}
+
+fn tear_down(inner: &Inner, only_if_on: Option<&SocketLife>, e: &Error) {
     let drained: Vec<(MessageId, Waiter)> = {
         let mut waiters = inner.waiters.lock().unwrap();
+        if only_if_on.is_some_and(SocketLife::is_over) {
+            return;
+        }
         inner.disconnected.store(true, Ordering::Release);
         inner.socket_life.lock().unwrap().end();
         // Sends parked on credits are waiting for a grant that can no longer
@@ -11531,6 +11581,142 @@ mod send_path_liveness_tests {
             assert_eq!(conn.next_message_id(), 0, "way {way}");
             assert_eq!(conn.credits(), 64, "way {way}");
         }
+    }
+
+    /// A socket whose very last word comes just as a revival replaces it: the
+    /// first call on this half brings the connection back on `revived`, puts
+    /// a request on the new session, and only then returns `last_word`. The
+    /// dead socket's task then carries on with it, as it does when it was
+    /// already past its last await.
+    struct LastWord {
+        conn: StdMutex<Option<Connection>>,
+        go: tokio::sync::Notify,
+        revived: Arc<MockTransport>,
+        last_word: StdMutex<Option<Result<Vec<u8>>>>,
+        new_request: StdMutex<Option<QueuedRequest>>,
+        said: AtomicBool,
+    }
+
+    impl LastWord {
+        fn new(last_word: Result<Vec<u8>>) -> Arc<Self> {
+            Arc::new(Self {
+                conn: StdMutex::new(None),
+                go: tokio::sync::Notify::new(),
+                revived: Arc::new(MockTransport::new()),
+                last_word: StdMutex::new(Some(last_word)),
+                new_request: StdMutex::new(None),
+                said: AtomicBool::new(false),
+            })
+        }
+
+        async fn say(&self) -> Result<Vec<u8>> {
+            self.go.notified().await;
+            let conn = self.conn.lock().unwrap().take().expect("said only once");
+            revive_on(&conn, &self.revived);
+            let request = conn
+                .dispatch_without_waiting(Command::Echo, &EchoRequest, None)
+                .unwrap();
+            *self.new_request.lock().unwrap() = request;
+            self.said.store(true, Ordering::Release);
+            self.last_word.lock().unwrap().take().unwrap()
+        }
+
+        /// The new session's request still gets its own answer, and only that.
+        async fn assert_the_new_session_is_untouched(&self, conn: &Connection, what: &str) {
+            wait_for(|| self.said.load(Ordering::Acquire).then_some(())).await;
+            let request = self.new_request.lock().unwrap().take().unwrap();
+            let msg_id = request.guard.msg_id();
+            assert_eq!(msg_id, MessageId(0), "{what}: or this proves nothing");
+            wait_for(|| (self.revived.sent_count() == 1).then_some(())).await;
+            let outstanding = conn.outstanding_requests();
+            assert_eq!(outstanding.len(), 1, "{what}");
+            assert_eq!(outstanding[0].async_id, None, "{what}");
+            // The new socket's answer grants 7; the dead one's word granted 1.
+            let mut header = response_header(Command::Echo, msg_id);
+            header.credits = 7;
+            self.revived
+                .queue_response(pack_message(&header, &crate::msg::echo::EchoResponse));
+
+            let answer = tokio::time::timeout(Duration::from_secs(5), request.response())
+                .await
+                .unwrap_or_else(|_| panic!("{what}: the answer is on the wire"))
+                .unwrap_or_else(|e| panic!("{what}: got {e:?}"));
+            assert_eq!(answer.header.credits, 7, "{what}: the dead socket's answer");
+            assert_eq!(conn.credits(), 64 - 1 + 7, "{what}");
+            assert!(!conn.is_disconnected(), "{what}");
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TransportReceive for LastWord {
+        async fn receive(&self) -> Result<Vec<u8>> {
+            self.say().await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TransportSend for LastWord {
+        async fn send(&self, _: &[u8]) -> Result<()> {
+            self.say().await.map(|_| ())
+        }
+    }
+
+    /// MessageIds restart with a revival, so an answer the dead socket's
+    /// receiver was still working on fits a request of the new session, which
+    /// then got it: for a READ, bytes of some other file. The same frame's
+    /// credits went to the new session, an interim one put its `AsyncId` on
+    /// the new request, and one it couldn't read, or an error, tore the
+    /// revived connection down.
+    #[tokio::test]
+    async fn the_dead_sockets_last_frame_never_touches_the_revived_session() {
+        let mut interim = response_header(Command::Echo, MessageId(0));
+        interim.status = NtStatus::PENDING;
+        interim.flags.set_async();
+        interim.async_id = Some(99);
+        for (what, last_word) in [
+            ("an answer", Ok(echo_response(MessageId(0)))),
+            (
+                "an interim answer",
+                Ok(pack_message(&interim, &crate::msg::echo::EchoResponse)),
+            ),
+            ("a frame it can't read", Ok(vec![0xFE; 80])),
+            ("an error", Err(Error::Disconnected)),
+        ] {
+            let dying = LastWord::new(last_word);
+            let conn = Connection::from_transport(
+                Box::new(MockTransport::new()),
+                Box::new(Arc::clone(&dying)),
+                "test-server",
+            );
+            start_a_session(&conn);
+            *dying.conn.lock().unwrap() = Some(conn.clone());
+            dying.go.notify_one();
+
+            dying.assert_the_new_session_is_untouched(&conn, what).await;
+        }
+    }
+
+    /// And the dead socket's writer: its failed write tears down its own
+    /// connection, not the revived one.
+    #[tokio::test]
+    async fn the_dead_sockets_last_write_never_touches_the_revived_session() {
+        let broken = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        let dying = LastWord::new(Err(Error::Io(broken)));
+        let conn = Connection::from_transport(
+            Box::new(Arc::clone(&dying)),
+            Box::new(MockTransport::new()),
+            "test-server",
+        );
+        start_a_session(&conn);
+        *dying.conn.lock().unwrap() = Some(conn.clone());
+        dying.go.notify_one();
+
+        let old = conn.execute(Command::Echo, &EchoRequest, None).await;
+
+        assert!(matches!(old, Err(Error::SendFailed { .. })), "got {old:?}");
+        dying
+            .assert_the_new_session_is_untouched(&conn, "a failed write")
+            .await;
     }
 
     /// Notes, whenever a teardown wakes it, whether a revival could start at
