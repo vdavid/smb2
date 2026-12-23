@@ -6644,7 +6644,8 @@ impl Connection {
     ///    message id makes the server drop the connection for a sequence gap,
     ///    and stale signing keys make every frame fail verification.
     /// 3. Rebuild the plumbing.
-    /// 4. Clear `disconnected` LAST, which is what reopens the gate.
+    /// 4. Fresh credits, and clear `disconnected` LAST, which is what reopens
+    ///    the gate. Not if the new socket is already finished with.
     fn install_transport(
         &self,
         sender: Box<dyn TransportSend>,
@@ -6655,7 +6656,6 @@ impl Connection {
         // Anything still registered was asked of a server that is gone.
         fan_error_to_waiters(inner, &Error::Disconnected);
 
-        inner.credits.reset();
         inner.next_message_id.store(0, Ordering::Release);
         {
             // Captured before the wipe: the next SESSION_SETUP announces it so
@@ -6705,7 +6705,15 @@ impl Connection {
         *inner.write_tx.lock().unwrap() = write_tx;
         spawn_plumbing(inner, sender, receiver, write_rx);
 
-        inner.disconnected.store(false, Ordering::Release);
+        // Under the lock every teardown takes. ❌ Not one by one: a teardown
+        // in between (a consumer's `mark_dead`, or the new socket failing at
+        // once) would end this socket or close its credits, on a connection
+        // that then says it's alive and that nothing revives.
+        let _waiters = inner.waiters.lock().unwrap();
+        inner.credits.reset();
+        if !inner.socket_life.lock().unwrap().is_over() {
+            inner.disconnected.store(false, Ordering::Release);
+        }
     }
 
     /// Tear the connection down: every waiter told, every new send refused,
@@ -11650,6 +11658,47 @@ mod send_path_liveness_tests {
             assert_eq!(conn.next_message_id(), 0, "way {way}");
             assert_eq!(conn.credits(), 64, "way {way}");
         }
+    }
+
+    /// A receive half whose installation is the moment somebody gives up on
+    /// the connection.
+    struct GivenUpOnWhileInstalling(Connection);
+
+    #[async_trait::async_trait]
+    impl TransportReceive for GivenUpOnWhileInstalling {
+        async fn receive(&self) -> Result<Vec<u8>> {
+            std::future::pending().await
+        }
+
+        fn receive_progress(&self) -> Option<Arc<ReceiveProgress>> {
+            self.0.mark_dead();
+            None
+        }
+    }
+
+    /// A teardown can land while a revival is swapping the socket in. It ends
+    /// that socket and closes its credits, and the revival then said the
+    /// connection was alive: every request failed, and `reconnect_if_needed`
+    /// saw nothing to do.
+    #[tokio::test]
+    async fn a_connection_given_up_on_mid_revival_does_not_come_back_as_alive() {
+        let conn = connection_with_a_session(&Arc::new(MockTransport::new()));
+        conn.install_transport(
+            Box::new(MockTransport::new()),
+            Box::new(GivenUpOnWhileInstalling(conn.clone())),
+        );
+        assert!(conn.is_disconnected(), "its socket is gone");
+
+        // So the next attempt has something to do, and works.
+        let mock = Arc::new(MockTransport::new());
+        revive_on(&conn, &mock);
+        assert!(!conn.is_disconnected());
+        let request = conn.dispatch(Command::Echo, &EchoRequest, None).await;
+        mock.queue_response(echo_response(request.as_ref().unwrap().msg_id()));
+        tokio::time::timeout(Duration::from_secs(5), request.unwrap().recv())
+            .await
+            .expect("the answer is on the wire")
+            .expect("the new socket is fine");
     }
 
     /// Credits belong to the session that granted them. A request that took
