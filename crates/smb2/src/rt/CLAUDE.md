@@ -7,7 +7,7 @@ runtime" section.
 ## Files
 
 - `mod.rs`: `backend()`, `spawn` / `try_spawn` (`None` where `spawn` would panic, for `Drop`) / `TaskHandle`, `sleep` / `sleep_until` / `Sleep`, `timeout` / `timeout_at` /
-  `Elapsed`, `yield_now`, and `Instant`
+  `Elapsed`, `yield_now`, `Instant`, and `now` / `since`
 - `net.rs`: `resolve`, `TcpStream` (split into `ReadHalf` / `WriteHalf`), `UdpSocket` (the KDC client's)
 - `tests.rs`: each contract scenario is one async fn, run once under `#[tokio::test]` and once under `smol::block_on`
 - The end-to-end proof lives elsewhere: `client/smol_runtime_tests.rs` (real loopback sockets, no tokio runtime) and
@@ -45,6 +45,8 @@ created from the same context, so one connection never mixes the two.
   `upload_tests`) run on tokio's paused clock, and tokio's `Instant` reads the std clock outside a runtime. In a
   smol-only build it's std's. Use `rt::Instant` everywhere, never `tokio::time::Instant` or `std::time::Instant` for
   anything a timer compares against.
+- **`rt::now()` / `rt::since()` are the same clock as a std instant**, for the liveness timestamps, whose type is std's
+  in the public API. ❌ Not `std::time::Instant::now()` there: it runs on while a test's paused clock stands still.
 - **The test suite needs the `tokio` feature.** It is written against tokio's paused clock, so a smol-only build is
   compile-checked (lib and examples), not tested. The smol behavior is tested under `--features smol` (both on) by
   the files above, and against real Samba by `tests/smol_integration.rs` on a smol-only build.

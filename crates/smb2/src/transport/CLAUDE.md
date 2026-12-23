@@ -8,7 +8,7 @@ Split transport traits for SMB2 message I/O. Two implementations: TCP and mock.
 |---|---|
 | `mod.rs` | `TransportSend`, `TransportReceive`, `Transport` traits |
 | `tcp.rs` | `TcpTransport` -- direct TCP to port 445, handles framing |
-| `progress.rs` | `ReceiveProgress` -- live byte counts for a frame still arriving |
+| `progress.rs` | `ReceiveProgress` / `SendProgress` -- live byte counts for a frame still arriving or going out |
 | `mock.rs` | `MockTransport` -- FIFO response queue for testing |
 
 ## Split traits
@@ -53,6 +53,18 @@ time into its liveness clock; see `client/CLAUDE.md` § Liveness for why that is
   connection back to calling a trickling frame silence. The tcp tests caught exactly that.
 - A transport that answers `None` (custom ones, the fault-injection `ScriptedServer`) still works: the receiver task
   counts whole frames into a counter of its own. `MockTransport` publishes, one whole frame per response.
+
+## Send progress: bytes leaving are a sign the socket works
+
+`TcpTransport::send` publishes every socket write to a `SendProgress`, handed out through
+`TransportSend::send_progress`. The connection reads it to tell a slow link from a stuck one, for the send timeout and
+the liveness verdict (`client/LIVENESS.md`).
+
+- **It counts what the operating system accepted**, not what the server received.
+- **A write is offered at most 256 KiB** (`WRITE_CHUNK`): Windows takes a non-blocking write whole while its buffer has
+  any room, so one big write would be followed by a long nothing on a link that's working.
+- ❌ **The `Arc<T>` blanket impl must forward it**, for the same reason as `receive_progress`.
+- A transport that answers `None` still works: the writer task counts whole frames, and the send timeout is per frame.
 
 ## The connect budget is per address, not per name
 

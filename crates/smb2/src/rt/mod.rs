@@ -60,6 +60,29 @@ fn to_std(instant: Instant) -> std::time::Instant {
     }
 }
 
+/// Now, on the crate's clock, as a std instant.
+///
+/// For a timestamp that has to be std's type (`ReceiveSnapshot::last_byte_at`
+/// is public) or is only ever compared with others like it. Reads the same
+/// clock the timers run on, so a test that pauses tokio's clock controls the
+/// liveness clocks too. ❌ Not `std::time::Instant::now()`, which keeps
+/// running while that clock stands still.
+pub(crate) fn now() -> std::time::Instant {
+    #[cfg(feature = "tokio")]
+    {
+        Instant::now().into_std()
+    }
+    #[cfg(not(feature = "tokio"))]
+    {
+        Instant::now()
+    }
+}
+
+/// How long ago `earlier` was, on [`now`]'s clock.
+pub(crate) fn since(earlier: std::time::Instant) -> Duration {
+    now().saturating_duration_since(earlier)
+}
+
 /// Which runtime a call runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Backend {

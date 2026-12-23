@@ -1,0 +1,42 @@
+# Busy or dead: what the server's silence means
+
+How a connection decides that a silent server is gone. The code is `Inner::judge_silence` and `send_in_time` in `connection.rs`; each case below is pinned in `busy_server_tests.rs`, at the default settings on a paused clock. The probe itself is in `CLAUDE.md` § Liveness.
+
+A silent server is either gone or busy, and the connection can't see which. It can see two things on its own side: whether it asked for a sign of life, and whether its own data still leaves. Those decide.
+
+## What counts
+
+- **Silence** runs from the later of two moments: the server's last byte, and the oldest unanswered request reaching the socket. It means nothing before 15 s (three keepalive intervals).
+- **A probe** is an SMB2 ECHO, sent after 5 s of silence. It counts from the moment the socket took its last byte, ❌ never from when it was queued, and it has 5 s to be answered.
+- **Still draining** means that bytes of ours are waiting, and the socket took at least one in the last 15 s. The send timeout asks the same about the frame going out, with its own value instead of the 15 s if that's shorter.
+- **A byte the socket took** is a byte the operating system accepted. It isn't proof that the server read it, or that it left this machine: the system buffers up to a few megabytes. With a backlog that buffer is full, so it takes more only as the other end takes some off. That's why draining needs a backlog: without one, the buffer accepts bytes for a dead host too.
+
+## The cases
+
+Times are at the defaults: 30 s response timeout, 20 s send timeout, 5 s keepalive. "Ends" means the connection is torn down and every request hears of it.
+
+- **A probe on the wire, unanswered.** Ends with `ServerUnresponsive` 30 s after the request went out. If the probe got out late, it still gets its 5 s first.
+- **A probe stuck in our own queue, bytes still leaving.** Nobody asked the server yet, so the request waits on. It ends when the probe has been out for 5 s without an answer, or when bytes stop leaving, and after 3 minutes of silence at the latest.
+- **A probe stuck in our own queue, nothing leaving.** The frame ahead of it ends the connection with `SendTimeout`, 20 s after it started, or 15 s after the socket's last byte if that's later. With the send timeout off, `ServerUnresponsive` after 30 s.
+- **No credit for a probe.** With nothing of ours waiting, everything is with the server and it answers none of it: `ServerUnresponsive` after 30 s. With a backlog, once that is out or stops moving, and after 3 minutes at the latest.
+- **A server that reads nothing for minutes, waiting for its disk.** From here it looks exactly like a dead one, and it ends the same way: after 30 s if everything was sent, after at most 20 s if a frame is stuck. Nothing the socket says can tell the two apart; only a second connection could.
+- **A dead server, or a cable pulled.** The same: 30 s, or at most 20 s after its last byte in the middle of an upload.
+- **A server that restarted.** Its reset or hang-up ends the connection with `Disconnected` at once. If none arrives, it's a dead server.
+- **A laptop back from sleep.** The time asleep is taken off every clock here, the frame going out and the probe included (`forgive_scheduling_stall`). If the connection didn't survive, it ends within what was left of the 30 s, or of the 20 s for a frame half sent (15 s if less was left).
+- **One frame on a very slow link.** It gets more than its 20 s as long as the socket takes bytes, and 2 minutes in all.
+
+Every wait has an end while the timeouts are on: a request 3 minutes after the last sign of life for it, a frame 2 minutes after it started. ❌ Don't drop either ceiling: a CHANGE_NOTIFY has no deadline of its own, and a socket can take a byte now and then forever.
+
+With the keepalive off there's no probe and no verdict: a request ends with `Timeout`, and the connection stays.
+
+## The evidence
+
+`Connection::last_unresponsive()` (also in the diagnostics, and in the `warn` line) says what a verdict rested on: what became of the probe, bytes unsent, when the socket last took one, and requests outstanding.
+
+**Decision:** it's not in `Error::ServerUnresponsive`. **Why:** `Error` is `#[non_exhaustive]`, but that variant isn't, so a new field breaks every `ServerUnresponsive { silent_for }` pattern and every place that builds one. A new variant would slip past code that reconnects on the old one.
+
+## Known limits
+
+- **A probe the operating system buffered counts as sent**, though the server may not have it yet. On a slow link with several megabytes buffered, a server that would answer can still be declared dead. ❌ Don't let draining overrule a probe that's out: a host whose SMB service hangs still takes data for a while, and it would be noticed later than it is now.
+- **A server that takes our data and never answers is noticed later than one that takes nothing**, for as long as a backlog holds the probe back.
+- **A transport that doesn't publish byte counts** (`TransportSend::send_progress`) is only seen to move when a whole frame is out, so it gets the send timeout per frame.

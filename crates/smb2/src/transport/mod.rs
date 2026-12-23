@@ -16,7 +16,7 @@ pub mod progress;
 pub mod tcp;
 
 pub use mock::MockTransport;
-pub use progress::{FrameProgress, ReceiveProgress, ReceiveSnapshot};
+pub use progress::{FrameProgress, ReceiveProgress, ReceiveSnapshot, SendProgress, SendSnapshot};
 pub use tcp::{ConnectAttempt, ConnectOptions, TcpTransport};
 
 use std::sync::Arc;
@@ -29,6 +29,20 @@ use async_trait::async_trait;
 pub trait TransportSend: Send + Sync {
     /// Send a complete SMB2 message (the implementation adds framing).
     async fn send(&self, data: &[u8]) -> Result<()>;
+
+    /// Live counts for what this transport is sending, published while a
+    /// frame is still going out, or `None` if it can't see inside a frame.
+    ///
+    /// A connection asks once, when it takes the transport over. The counts
+    /// tell it a slow link from a stuck one: with them, a frame may take
+    /// longer than the send timeout as long as bytes keep leaving. A transport
+    /// that returns `None` gets the send timeout per whole frame.
+    ///
+    /// Return the same `Arc` every time, and if this wraps another transport,
+    /// forward the call. See [`SendProgress`] for what to count.
+    fn send_progress(&self) -> Option<Arc<SendProgress>> {
+        None
+    }
 }
 
 /// Receive half of a transport connection.

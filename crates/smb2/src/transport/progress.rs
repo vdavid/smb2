@@ -1,4 +1,5 @@
-//! Live byte counts for what a transport is receiving.
+//! Live byte counts for what a transport is receiving ([`ReceiveProgress`])
+//! and sending ([`SendProgress`]).
 //!
 //! A transport hands the connection a frame only once the whole of it has
 //! arrived, and a large one can spend a long time arriving: an 8 MB READ
@@ -11,9 +12,44 @@
 //! message, so nothing may act on its bytes until the frame is complete and
 //! has passed verification. Knowing that bytes are landing is safe; knowing
 //! what they say is not.
+//!
+//! The sending side has the same shape for the same reason: a large WRITE can
+//! spend a long time going out, and "bytes are still leaving" is what tells a
+//! slow link from a stuck one.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+/// When a byte last moved, as an atomic: written on the hot path, readable
+/// from any thread.
+#[derive(Debug)]
+struct ByteClock {
+    epoch: Instant,
+    /// Nanoseconds from `epoch` to the last byte, plus one so zero can mean
+    /// "never".
+    last: AtomicU64,
+}
+
+impl ByteClock {
+    fn new() -> Self {
+        Self {
+            epoch: crate::rt::now(),
+            last: AtomicU64::new(0),
+        }
+    }
+
+    fn stamp(&self) {
+        let nanos = u64::try_from(crate::rt::since(self.epoch).as_nanos()).unwrap_or(u64::MAX - 1);
+        self.last.store(nanos + 1, Ordering::Relaxed);
+    }
+
+    fn read(&self) -> Option<Instant> {
+        match self.last.load(Ordering::Relaxed) {
+            0 => None,
+            nanos => self.epoch.checked_add(Duration::from_nanos(nanos - 1)),
+        }
+    }
+}
 
 /// "No frame is arriving", in [`ReceiveProgress::frame_len`].
 const NO_FRAME: u64 = u64::MAX;
@@ -37,13 +73,9 @@ const NO_FRAME: u64 = u64::MAX;
 /// torn read can never show a frame more than complete.
 #[derive(Debug)]
 pub struct ReceiveProgress {
-    /// What `last_byte_at` counts from.
-    epoch: Instant,
+    clock: ByteClock,
     /// Payload bytes received, every frame, the one still arriving included.
     bytes: AtomicU64,
-    /// Nanoseconds from `epoch` to the last byte, plus one so zero can mean
-    /// "never".
-    last_byte_at: AtomicU64,
     /// `bytes` as it stood when the current frame's prefix arrived.
     frame_start: AtomicU64,
     /// The current frame's payload length, or [`NO_FRAME`] between frames.
@@ -56,9 +88,8 @@ impl ReceiveProgress {
     /// A counter that has seen nothing yet.
     pub fn new() -> Self {
         Self {
-            epoch: Instant::now(),
+            clock: ByteClock::new(),
             bytes: AtomicU64::new(0),
-            last_byte_at: AtomicU64::new(0),
             frame_start: AtomicU64::new(0),
             frame_len: AtomicU64::new(NO_FRAME),
         }
@@ -68,7 +99,7 @@ impl ReceiveProgress {
     ///
     /// The prefix is bytes from the server too, so this stamps the clock.
     pub fn begin_frame(&self, len: usize) {
-        self.stamp();
+        self.clock.stamp();
         self.frame_start
             .store(self.bytes.load(Ordering::Relaxed), Ordering::Relaxed);
         self.frame_len.store(len as u64, Ordering::Release);
@@ -77,7 +108,7 @@ impl ReceiveProgress {
     /// `n` more payload bytes of the current frame have landed.
     pub fn record(&self, n: usize) {
         self.bytes.fetch_add(n as u64, Ordering::Relaxed);
-        self.stamp();
+        self.clock.stamp();
     }
 
     /// The current frame is over: complete, or abandoned because the
@@ -109,20 +140,11 @@ impl ReceiveProgress {
             received: bytes.saturating_sub(start).min(len),
             len,
         });
-        let last_byte_at = match self.last_byte_at.load(Ordering::Relaxed) {
-            0 => None,
-            nanos => self.epoch.checked_add(Duration::from_nanos(nanos - 1)),
-        };
         ReceiveSnapshot {
             bytes,
             frame,
-            last_byte_at,
+            last_byte_at: self.clock.read(),
         }
-    }
-
-    fn stamp(&self) {
-        let nanos = u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(u64::MAX - 1);
-        self.last_byte_at.store(nanos + 1, Ordering::Relaxed);
     }
 }
 
@@ -159,6 +181,65 @@ pub struct FrameProgress {
     pub received: u64,
     /// The frame's payload length, from its length prefix.
     pub len: u64,
+}
+
+/// Byte counts for what a transport is sending, published as the socket takes
+/// the bytes rather than when a frame is out, and readable from any thread.
+///
+/// A transport owns one, updates it from its send path, and hands it out
+/// through [`TransportSend::send_progress`](super::TransportSend::send_progress).
+///
+/// **What counts is a byte the socket accepted**, which is not a byte the
+/// server read, or even one that reached its machine: the operating system
+/// buffers up to a few megabytes. But once that buffer is full, it takes more
+/// only as the other end takes some off it, so a socket still accepting bytes
+/// under a backlog has someone on the other end.
+#[derive(Debug)]
+pub struct SendProgress {
+    clock: ByteClock,
+    bytes: AtomicU64,
+}
+
+impl SendProgress {
+    /// A counter that has seen nothing yet.
+    pub fn new() -> Self {
+        Self {
+            clock: ByteClock::new(),
+            bytes: AtomicU64::new(0),
+        }
+    }
+
+    /// The socket took `n` more payload bytes. Count the SMB2 message, not
+    /// the transport's own framing. `0` moves only the clock.
+    pub fn record(&self, n: usize) {
+        self.bytes.fetch_add(n as u64, Ordering::Relaxed);
+        self.clock.stamp();
+    }
+
+    /// What the socket has taken so far.
+    pub fn snapshot(&self) -> SendSnapshot {
+        SendSnapshot {
+            bytes: self.bytes.load(Ordering::Relaxed),
+            last_byte_at: self.clock.read(),
+        }
+    }
+}
+
+impl Default for SendProgress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A reading of a [`SendProgress`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SendSnapshot {
+    /// Payload bytes the socket has taken so far, the part of a frame still
+    /// going out included.
+    pub bytes: u64,
+    /// When the socket last took a byte, or `None` if it never has.
+    pub last_byte_at: Option<Instant>,
 }
 
 #[cfg(test)]

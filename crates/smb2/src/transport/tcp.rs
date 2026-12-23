@@ -19,7 +19,7 @@ use tokio::sync::Mutex;
 use crate::error::{Error, Result};
 use crate::rt::net::{self, ReadHalf, TcpStream, WriteHalf};
 use crate::rt::{self, Instant};
-use crate::transport::{ReceiveProgress, TransportReceive, TransportSend};
+use crate::transport::{ReceiveProgress, SendProgress, TransportReceive, TransportSend};
 
 /// Maximum frame size we accept (16 MB).
 ///
@@ -27,6 +27,14 @@ use crate::transport::{ReceiveProgress, TransportReceive, TransportSend};
 /// Real SMB2 messages are typically much smaller (the largest negotiated
 /// MaxReadSize/MaxWriteSize is usually 8 MB).
 const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+
+/// The most bytes one socket write is offered.
+///
+/// Windows takes a non-blocking write whole while its send buffer has any
+/// room, so a 15 MiB frame offered at once is one accepted write followed by
+/// a long nothing, and [`SendProgress`] would see a stuck socket where bytes
+/// are leaving. Pieces keep the count moving with the link on every system.
+const WRITE_CHUNK: usize = 256 * 1024;
 
 /// How a connect attempt is bounded, and how it is spread across the addresses
 /// a name resolves to.
@@ -125,6 +133,9 @@ pub struct TcpTransport {
     /// What `receive` has read so far, published per socket read. See
     /// [`ReceiveProgress`].
     progress: Arc<ReceiveProgress>,
+    /// What the socket has taken from `send` so far, published per socket
+    /// write. See [`SendProgress`].
+    sent: Arc<SendProgress>,
 }
 
 impl TcpTransport {
@@ -205,6 +216,7 @@ impl TcpTransport {
             reader: Mutex::new(reader),
             writer: Mutex::new(writer),
             progress: Arc::new(ReceiveProgress::new()),
+            sent: Arc::new(SendProgress::new()),
         }
     }
 }
@@ -365,11 +377,26 @@ impl TransportSend for TcpTransport {
 
         let mut writer = self.writer.lock().await;
         writer.write_all(&frame_header).await.map_err(Error::Io)?;
-        writer.write_all(data).await.map_err(Error::Io)?;
+        // `write_all` with a counter in it: every byte the socket takes is a
+        // sign that this side still drains.
+        let mut sent = 0;
+        while sent < len {
+            let end = len.min(sent + WRITE_CHUNK);
+            let n = writer.write(&data[sent..end]).await.map_err(Error::Io)?;
+            if n == 0 {
+                return Err(Error::Io(std::io::ErrorKind::WriteZero.into()));
+            }
+            sent += n;
+            self.sent.record(n);
+        }
         writer.flush().await.map_err(Error::Io)?;
 
         trace!("tcp: sent frame, len={}", len);
         Ok(())
+    }
+
+    fn send_progress(&self) -> Option<Arc<SendProgress>> {
+        Some(Arc::clone(&self.sent))
     }
 }
 
@@ -524,6 +551,53 @@ mod tests {
     fn frame_header_empty_payload() {
         let framed = frame_message(&[]);
         assert_eq!(framed, vec![0x00, 0x00, 0x00, 0x00]);
+    }
+
+    // ── Send progress ───────────────────────────────────────────────
+
+    /// The count moves inside a frame, as the far end makes room. Both
+    /// sockets' buffers are small, so most of the frame can't be buffered
+    /// away and the send has to wait for the reader.
+    #[tokio::test]
+    async fn send_progress_moves_while_a_frame_is_still_going_out() {
+        use tokio::io::AsyncReadExt;
+        const FRAME: usize = 15 * 1024 * 1024;
+        const READ: usize = 3 * 1024 * 1024;
+
+        let far = tokio::net::TcpSocket::new_v4().unwrap();
+        far.set_recv_buffer_size(64 * 1024).unwrap();
+        far.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = far.listen(1).unwrap();
+        let near = tokio::net::TcpSocket::new_v4().unwrap();
+        near.set_send_buffer_size(64 * 1024).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (near, far) = tokio::join!(near.connect(addr), listener.accept());
+        let mut far = far.unwrap().0;
+        let transport = Arc::new(TcpTransport::from_stream(near.unwrap().into()));
+        let progress = transport.send_progress().unwrap();
+
+        let sender = Arc::clone(&transport);
+        let sending = tokio::spawn(async move { sender.send(&vec![7; FRAME]).await });
+        far.read_exact(&mut vec![0; READ]).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            // What the far end read, less the 4-byte frame header.
+            while progress.snapshot().bytes < (READ - 4) as u64 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("bytes the far end has read were taken by our socket");
+        let partway = progress.snapshot();
+        assert!(partway.bytes < FRAME as u64, "{partway:?}");
+        assert!(partway.last_byte_at.is_some());
+        assert!(!sending.is_finished());
+
+        far.read_exact(&mut vec![0; FRAME + 4 - READ])
+            .await
+            .unwrap();
+        sending.await.unwrap().unwrap();
+        assert_eq!(progress.snapshot().bytes, FRAME as u64);
     }
 
     // ── Receive framing tests (using tokio_test-style mock streams) ──

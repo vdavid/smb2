@@ -6,6 +6,8 @@
 //! for batched concurrent operations.
 
 pub mod batch;
+#[cfg(test)]
+mod busy_server_tests;
 pub mod connection;
 mod connections;
 pub mod copy;
@@ -63,7 +65,7 @@ pub use dfs_policy::{DfsSignIn, DfsTargetPolicy};
 pub use diagnostics::{
     ClientInfo, ClientMetricsSnapshot, CompressionInfo, ConnectionDiagnostics, CreditInfo,
     DfsCacheEntry, Diagnostics, EncryptionInfo, InboundProgress, Liveness, MetricsSnapshot,
-    NegotiatedSummary, SessionDiagnostics, SigningInfo,
+    NegotiatedSummary, ProbeEvidence, SessionDiagnostics, SigningInfo, UnresponsiveEvidence,
 };
 pub use directory::{DirectoryReader, ListOptions};
 pub use durable::{DurableHandle, DurableOpen, FileIdentity};

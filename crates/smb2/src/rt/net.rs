@@ -170,6 +170,17 @@ enum WriteInner {
 }
 
 impl WriteHalf {
+    /// Write as much of `buf` as the socket takes now, waiting until it takes
+    /// something. `Ok(0)` means it never will again.
+    pub(crate) async fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match &mut self.0 {
+            #[cfg(feature = "tokio")]
+            WriteInner::Tokio(half) => half.write(buf).await,
+            #[cfg(feature = "smol")]
+            WriteInner::Smol(stream) => stream.write(buf).await,
+        }
+    }
+
     /// Write all of `buf`.
     pub(crate) async fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
         match &mut self.0 {

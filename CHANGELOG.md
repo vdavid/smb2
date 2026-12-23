@@ -5,6 +5,19 @@ All notable changes to smb2 will be documented in this file.
 The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/), and we use
 [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`Connection::last_unresponsive()` says what an `Error::ServerUnresponsive` rests on** ([#67](https://github.com/vdavid/smb2/issues/67)): whether a probe went out and when, how many bytes were still unsent, when the socket last took one, and how many requests were waiting. That tells a server that's gone from one that may only be saturated. It's in the diagnostics and the log line too, and it stays after a reconnect. The error itself is unchanged, so your matches keep compiling.
+- **`TransportSend::send_progress` and `SendProgress`**, for a transport of your own: publish the bytes your socket takes, and a slow link gets the extra time below. Without it, the send timeout stays per frame, as before.
+
+### Fixed
+
+- **A busy connection is no longer declared dead because the crate's own probe never got out** ([#67](https://github.com/vdavid/smb2/issues/67)). After 30 seconds of silence, a request failed with `Error::ServerUnresponsive` and took the connection down, even if the probe that asks the server for a sign of life was still waiting behind your upload. Such a request now waits as long as data keeps leaving, for at most 3 minutes, and a probe that gets out late has its 5 seconds to be answered. A dead server is still noticed after 30 seconds. One that takes your data but never answers can take longer, up to those 3 minutes. A server that stops reading altogether, say because it waits for a slow disk, still looks dead and still loses the connection.
+- **The send timeout no longer cuts off a frame that's still going out.** On a slow link, a big write had 20 seconds to leave as a whole, or the connection was torn down. It now gets more time while the socket keeps taking bytes, up to six times the timeout (2 minutes). A socket that takes nothing still fails after the same 20 seconds at most.
+- **Waking from sleep no longer fails a half-sent write at once.** The time asleep counted toward its send timeout on systems whose clock runs on during sleep. If the connection didn't survive the sleep, the write now fails up to 20 seconds after waking.
+
 ## [0.45.1] - 2026-12-23
 
 Mostly fixes for connections that drop or reconnect while requests are still in flight. We found nearly all of them with stress tests and by reading the code, and they take unlucky timing, but some could hang a request, or hand a read the wrong bytes. The ones about a reconnect only concern you if you reconnect (`ClientConfig::auto_reconnect`, or by hand) while requests or handles from before it are still around. The CLI gets all of them in 0.9.4.

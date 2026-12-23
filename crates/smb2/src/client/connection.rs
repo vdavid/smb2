@@ -12,7 +12,8 @@
 //! `docs/connection-actor.md`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::pin::pin;
+use std::future::Future;
+use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -379,12 +380,13 @@ const CREDIT_STARVATION_RECHECK: Duration = Duration::from_millis(250);
 pub(crate) const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long one frame may take to reach the socket before its caller gives up
-/// with [`Error::SendTimeout`].
+/// with [`Error::SendTimeout`], unless the socket still takes bytes: see
+/// [`send_in_time`].
 ///
 /// This bounds getting ONTO the wire, which no other deadline in the crate
 /// does: they all start once the server has been asked. Unlike the response
-/// deadline it has no refresh to lean on, so it has to cover a whole
-/// worst-case frame in one go: 20 s pushes a 1 MB `MaxWriteSize` frame at
+/// deadline it has no refresh to lean on when a transport can't see inside a
+/// frame, so it has to cover a whole worst-case one in one go: 20 s pushes a 1 MB `MaxWriteSize` frame at
 /// 50 KB/s, or an 8 MB one at 400 KB/s — links far worse than any Wi-Fi a
 /// transfer would be attempted over.
 ///
@@ -433,7 +435,7 @@ const KEEPALIVE_AFTER: Duration = Duration::from_secs(5);
 /// notice the silence, one to answer it), but a probe round that runs late on
 /// a loaded client would then read as a dead server. One number for both
 /// readings of this clock — [`Inner::liveness_is_proven`] and
-/// [`Inner::unresponsive_for`] — so no tuning pass can open a gap between
+/// [`Inner::judge_silence`] — so no tuning pass can open a gap between
 /// "no longer provably alive" and "unresponsive".
 const LIVENESS_WINDOW_PROBES: u32 = 3;
 
@@ -633,11 +635,140 @@ fn created_file_id(frame: &Frame) -> Option<FileId> {
 /// One frame waiting for the socket.
 struct WriteJob {
     bytes: Vec<u8>,
+    /// Counts `bytes` as unsent until the frame is out or discarded.
+    unsent: UnsentBytes,
     /// For the log line and the [`Error::SendTimeout`]; the first sub-op's
     /// command for a compound.
     command: Command,
     queued_at: std::time::Instant,
     done: oneshot::Sender<Result<()>>,
+}
+
+/// What a quiet server's silence says about it. See
+/// [`Inner::judge_silence`].
+enum Silence {
+    /// Nothing: too short, nothing outstanding, or the keepalive is off.
+    NoEvidence,
+    /// It's long, but the server hasn't been asked for a sign of life, or not
+    /// long enough ago, so waiting will tell.
+    NotAskedYet,
+    /// The server had every chance to say something.
+    Unresponsive(UnresponsiveEvidence),
+}
+
+/// What the liveness verdict knows about the keepalive's probes. One waiting
+/// in the send queue isn't here: it's an ECHO in the waiters map with no
+/// `sent_at`.
+#[derive(Default)]
+struct Probes {
+    /// When the socket took the first ECHO since the server last spoke. Later
+    /// ones don't move it: each unanswered one only adds to the first. Means
+    /// nothing once the server has spoken since.
+    unanswered_since: Option<Instant>,
+    /// When a round last had no credit to send a probe with, if none has been
+    /// sent since. Means nothing once the server has spoken since.
+    no_credit_at: Option<Instant>,
+}
+
+/// Whether `at` is set and the server hasn't spoken after it.
+fn said_nothing_since(at: Option<Instant>, heard: Option<Instant>) -> bool {
+    at.is_some_and(|at| heard.is_none_or(|heard| heard <= at))
+}
+
+/// One frame's share of `Inner::unsent_bytes`, for as long as it lives.
+///
+/// Held by the frame itself, not by its caller: a caller that goes away
+/// doesn't take its frame back, so the bytes are still in line.
+struct UnsentBytes {
+    total: Arc<AtomicU64>,
+    len: u64,
+}
+
+impl UnsentBytes {
+    fn new(total: &Arc<AtomicU64>, len: usize) -> Self {
+        total.fetch_add(len as u64, Ordering::Relaxed);
+        Self {
+            total: Arc::clone(total),
+            len: len as u64,
+        }
+    }
+}
+
+impl Drop for UnsentBytes {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.len, Ordering::Relaxed);
+    }
+}
+
+/// What one socket has taken off our hands, and the frame going into it now.
+///
+/// One per socket: a revival makes a new one, so the old writer can't mark
+/// anything on the new socket.
+struct Outbound {
+    progress: Arc<SendProgress>,
+    /// The transport can't see inside a frame, so the writer task counts
+    /// whole ones into `progress`.
+    whole_frames_only: bool,
+    clocks: StdMutex<OutboundClocks>,
+}
+
+#[derive(Default)]
+struct OutboundClocks {
+    /// When the socket last took a byte. The transport's own reading, moved
+    /// forward by [`Inner::forgive_scheduling_stall`] like every clock here.
+    last_byte_at: Option<Instant>,
+    /// The frame being written, if any.
+    writing: Option<FrameGoingOut>,
+}
+
+#[derive(Clone, Copy)]
+struct FrameGoingOut {
+    started_at: Instant,
+    /// `progress`'s count when the frame started.
+    bytes_before: u64,
+}
+
+impl Outbound {
+    fn new(published: Option<Arc<SendProgress>>) -> Self {
+        Self {
+            whole_frames_only: published.is_none(),
+            progress: published.unwrap_or_default(),
+            clocks: StdMutex::default(),
+        }
+    }
+
+    fn begin_frame(&self) {
+        self.clocks.lock().unwrap().writing = Some(FrameGoingOut {
+            started_at: rt::now(),
+            bytes_before: self.progress.snapshot().bytes,
+        });
+    }
+
+    fn end_frame(&self, len: usize, sent: bool) {
+        if sent && self.whole_frames_only {
+            self.progress.record(len);
+        }
+        self.clocks.lock().unwrap().writing = None;
+    }
+
+    /// The clocks with the transport's latest byte folded in. The later of
+    /// the two wins, so a corrected reading stays ahead of an older byte.
+    fn clocks(&self) -> MutexGuard<'_, OutboundClocks> {
+        let mut clocks = self.clocks.lock().unwrap();
+        clocks.last_byte_at = clocks
+            .last_byte_at
+            .max(self.progress.snapshot().last_byte_at);
+        clocks
+    }
+
+    /// How much of the frame going out the socket has taken.
+    fn taken_of_current_frame(&self) -> u64 {
+        let writing = self.clocks.lock().unwrap().writing;
+        writing.map_or(0, |frame| {
+            let bytes = self.progress.snapshot().bytes;
+            bytes.saturating_sub(frame.bytes_before)
+        })
+    }
 }
 
 /// A connection's waiting requests, by the `MessageId` their answer carries.
@@ -836,13 +967,14 @@ impl Drop for EndsSocketLife {
 /// queued behind it, and one still on its way into a slot reserved earlier.
 async fn writer_loop(
     sender: Arc<dyn TransportSend>,
+    outbound: Arc<Outbound>,
     mut rx: mpsc::Receiver<WriteJob>,
     inner: Weak<Inner>,
     life: SocketLife,
 ) {
     // Takes the socket and the life with it: ❌ neither may wait for the
     // drain below, which waits for callers.
-    write_frames(sender, &mut rx, inner, life).await;
+    write_frames(sender, outbound, &mut rx, inner, life).await;
     // Closing takes no new reservations and tells every `QueuedFrame` that
     // nothing more will be written. Slots already reserved stay usable, and
     // `recv` waits for each of them, so a frame that comes in late is freed
@@ -855,6 +987,7 @@ async fn writer_loop(
 /// [`writer_loop`] while the socket is good for writing.
 async fn write_frames(
     sender: Arc<dyn TransportSend>,
+    outbound: Arc<Outbound>,
     rx: &mut mpsc::Receiver<WriteJob>,
     inner: Weak<Inner>,
     life: SocketLife,
@@ -877,19 +1010,21 @@ async fn write_frames(
         };
         let deadline = *strong.send_timeout.lock().unwrap();
         let len = job.bytes.len();
-        let started = std::time::Instant::now();
+        let started = rt::now();
+        outbound.begin_frame();
 
         let sending = async {
+            let sending = pin!(sender.send(&job.bytes));
             match deadline {
-                Some(d) => match rt::timeout(d, sender.send(&job.bytes)).await {
-                    Ok(r) => r,
-                    Err(_) => Err(Error::SendTimeout {
+                Some(d) => match send_in_time(&strong, &outbound, d, sending).await {
+                    Some(r) => r,
+                    None => Err(Error::SendTimeout {
                         command: job.command,
                         bytes: len,
-                        waited: job.queued_at.elapsed(),
+                        waited: rt::since(job.queued_at),
                     }),
                 },
-                None => sender.send(&job.bytes).await,
+                None => sending.await,
             }
         };
         // The write first: one that finished counts as sent, and one that
@@ -903,7 +1038,10 @@ async fn write_frames(
             Either::Right(_) => return,
         };
 
-        let wrote_in = started.elapsed();
+        outbound.end_frame(len, result.is_ok());
+        drop(job.unsent);
+
+        let wrote_in = rt::since(started);
         let queued_for = started.saturating_duration_since(job.queued_at);
         if result.is_ok() {
             // Tallied, not logged. The sweeper reports the whole interval in
@@ -953,6 +1091,44 @@ async fn write_frames(
             return;
         }
         let _ = job.done.send(result);
+    }
+}
+
+/// Run one frame's write under the send timeout `limit`, or `None` when it's
+/// time to give up on the socket.
+///
+/// A frame gets `limit` whatever happens. Past that it gets more only while
+/// the socket [still takes bytes](Inner::drain_window), and
+/// [`ALIVE_DEADLINE_FACTOR`] times `limit` in all: a socket taking a byte now
+/// and then would otherwise hold its caller for good.
+async fn send_in_time(
+    inner: &Inner,
+    outbound: &Outbound,
+    limit: Duration,
+    mut sending: Pin<&mut (impl Future<Output = Result<()>> + Send)>,
+) -> Option<Result<()>> {
+    let patience = limit.min(inner.drain_window());
+    loop {
+        let left = {
+            let clocks = outbound.clocks();
+            let frame = clocks.writing?;
+            let age = rt::since(frame.started_at);
+            let by_frame = limit.saturating_sub(age);
+            let by_bytes = clocks
+                .last_byte_at
+                .map_or(Duration::ZERO, |at| patience.saturating_sub(rt::since(at)));
+            let ceiling = limit.saturating_mul(ALIVE_DEADLINE_FACTOR);
+            by_frame.max(by_bytes).min(ceiling.saturating_sub(age))
+        };
+        if left.is_zero() {
+            return None;
+        }
+        match rt::timeout(left, sending.as_mut()).await {
+            Ok(result) => return Some(result),
+            // Before the clocks are read again: time this process spent
+            // asleep isn't the socket's.
+            Err(_elapsed) => inner.forgive_scheduling_stall(),
+        };
     }
 }
 
@@ -1009,7 +1185,7 @@ struct OutstandingSplit {
 }
 
 fn classify_outstanding(inner: &Inner, threshold: std::time::Duration) -> OutstandingSplit {
-    let now = std::time::Instant::now();
+    let now = rt::now();
     let mut split = OutstandingSplit::default();
     for (id, w) in inner.waiters.lock().unwrap().iter() {
         let request = Outstanding {
@@ -1044,8 +1220,7 @@ enum SendSide {
     /// slow link explains the gap. A deep queue here is the link being slow,
     /// which is the transfer working.
     Draining,
-    /// Nothing has reached the socket for longer than a whole frame is allowed
-    /// to take. Whatever is wrong is on our side of the wire.
+    /// The socket has taken nothing for longer than the send timeout. Whatever is wrong is on our side of the wire.
     Stalled,
 }
 
@@ -1056,9 +1231,9 @@ enum SendSide {
 /// tighter opinion here would warn about links [`SEND_TIMEOUT`] was explicitly
 /// sized to accept.
 ///
-/// **Why anything shorter is wrong.** `wire_bytes_sent` only ticks when a WHOLE
-/// frame is out, so between completions it stands still by construction, and
-/// the gap between them is the per-frame write time. Judging a single sweep
+/// **Why anything shorter is wrong.** A transport that can't see inside a
+/// frame counts only WHOLE ones, so between completions the count stands
+/// still by construction, and the gap is the per-frame write time. Judging a single sweep
 /// interval would therefore call any link slower than one frame per
 /// [`STALE_WAITER_SWEEP`] a wedge: ~105 KB/s at a 1 MiB `MaxWriteSize`, ~840
 /// KB/s at the 8 MiB one Windows and several NAS boxes negotiate. `SEND_TIMEOUT`
@@ -1099,14 +1274,11 @@ struct SendSideReading {
 
 /// The sweeper's memory of the send side.
 #[derive(Debug)]
-struct SendProgress {
-    /// `metrics.wire_bytes_sent` as of the previous sweep.
-    ///
-    /// Deliberately the same reading `CreditInfo::send_queue_depth` documents
-    /// for consumers ("steadily non-zero while `wire_bytes_sent` stands still
-    /// means the send side is stuck"), so the crate's own warning and a
-    /// consumer's dashboard can't disagree.
-    wire_bytes_sent: u64,
+struct SweepMemory {
+    /// What the current socket had taken as of the previous sweep. Counted as
+    /// the socket takes bytes, so a large frame crawling onto a slow link
+    /// isn't mistaken for a stuck one.
+    bytes_taken: u64,
     /// When a sweep last saw that number change.
     last_progress: Instant,
     /// When the previous sweep ran.
@@ -1294,8 +1466,10 @@ fn spawn_plumbing(
     // SERVER hangs up (never, on a server that doesn't reap idle sessions).
     let weak = Arc::downgrade(inner);
     let writer_life = life.clone();
+    let outbound = Arc::new(Outbound::new(sender.send_progress()));
+    *inner.outbound.lock().unwrap() = Arc::clone(&outbound);
     let writer = rt::spawn(async move {
-        writer_loop(sender, write_rx, weak, writer_life).await;
+        writer_loop(sender, outbound, write_rx, weak, writer_life).await;
     });
     if let Some(old) = inner.writer_task.lock().unwrap().replace(writer) {
         old.abort();
@@ -1587,7 +1761,7 @@ fn sweep_connection(inner: &Inner) {
     // and back on. Both are consumed by whoever looks, so exactly one look per
     // sweep is the contract.
     let tolerance = stall_tolerance(*inner.send_timeout.lock().unwrap());
-    let reading = inner.observe_send_side(Instant::now(), tolerance);
+    let reading = inner.observe_send_side(rt::now(), tolerance);
     let activity = inner.send_tally.drain();
 
     let Some(threshold) = *inner.stale_request_after.lock().unwrap() else {
@@ -1610,6 +1784,7 @@ fn sweep_connection(inner: &Inner) {
 }
 
 use crate::client::credits::{self, CreditPool, CreditReservation};
+use crate::client::diagnostics::{ProbeEvidence, UnresponsiveEvidence};
 use crate::client::read_ahead;
 use crate::client::write_behind;
 use crate::crypto::compression::{compress_message, decompress_message, CompressedMessage};
@@ -1636,7 +1811,9 @@ use crate::msg::transform::{
 };
 use crate::pack::{Guid, Pack, ReadCursor, Unpack, WriteCursor};
 use crate::rt;
-use crate::transport::{ReceiveProgress, TcpTransport, TransportReceive, TransportSend};
+use crate::transport::{
+    ReceiveProgress, SendProgress, TcpTransport, TransportReceive, TransportSend,
+};
 use crate::types::flags::{Capabilities, HeaderFlags, SecurityMode};
 use crate::types::status::NtStatus;
 use crate::types::{
@@ -2118,7 +2295,17 @@ struct Inner {
     /// queue is deep because the link is slow" from "the queue is deep because
     /// nothing is moving" — two states the depth alone cannot separate, and
     /// only one of which is worth waking anyone up for.
-    send_progress: StdMutex<SendProgress>,
+    send_progress: StdMutex<SweepMemory>,
+    /// The current socket's send side: what it has taken and when. See
+    /// [`Outbound`].
+    outbound: StdMutex<Arc<Outbound>>,
+    /// Bytes in frames handed to the writer task and not written yet, the
+    /// frame it's writing included. See [`UnsentBytes`].
+    unsent_bytes: Arc<AtomicU64>,
+    /// What became of the keepalive's probes. See [`Probes`].
+    probes: StdMutex<Probes>,
+    /// What the last [`Error::ServerUnresponsive`] here rested on.
+    last_unresponsive: StdMutex<Option<UnresponsiveEvidence>>,
     /// What the writer task has done since the sweeper last looked.
     send_tally: SendTally,
     /// How long a request may go unanswered before its caller gives up, or
@@ -2495,10 +2682,14 @@ impl Inner {
         Self {
             waiters: StdMutex::new(HashMap::new()),
             stale_request_after: StdMutex::new(Some(STALE_WAITER_AFTER)),
-            send_progress: StdMutex::new(SendProgress {
-                wire_bytes_sent: 0,
-                last_progress: Instant::now(),
-                last_sweep: Instant::now(),
+            outbound: StdMutex::new(Arc::new(Outbound::new(None))),
+            unsent_bytes: Arc::default(),
+            probes: StdMutex::default(),
+            last_unresponsive: StdMutex::new(None),
+            send_progress: StdMutex::new(SweepMemory {
+                bytes_taken: 0,
+                last_progress: rt::now(),
+                last_sweep: rt::now(),
             }),
             send_tally: SendTally::default(),
             response_timeout: StdMutex::new(Some(RESPONSE_TIMEOUT)),
@@ -2507,7 +2698,7 @@ impl Inner {
                 progress: Arc::new(ReceiveProgress::new()),
                 retired_bytes: 0,
             }),
-            last_scheduled_at: StdMutex::new(std::time::Instant::now()),
+            last_scheduled_at: StdMutex::new(rt::now()),
             keepalive_after: StdMutex::new(Some(KEEPALIVE_AFTER)),
             long_poll_refresh: StdMutex::new(Some(LONG_POLL_REFRESH)),
             credits: CreditPool::new(),
@@ -2609,7 +2800,7 @@ impl Inner {
         command: Command,
     ) -> (WriteJob, QueuedFrame) {
         let (done_tx, done_rx) = oneshot::channel();
-        let queued_at = std::time::Instant::now();
+        let queued_at = rt::now();
         let frame = QueuedFrame {
             inner: Arc::clone(self),
             queue: queue.clone(),
@@ -2620,6 +2811,7 @@ impl Inner {
         };
         self.send_queue_depth.fetch_add(1, Ordering::Relaxed);
         let job = WriteJob {
+            unsent: UnsentBytes::new(&self.unsent_bytes, bytes.len()),
             bytes,
             command,
             queued_at,
@@ -2669,7 +2861,7 @@ impl QueuedFrame {
             Either::Right(_) => self.done.try_recv().ok(),
         };
         let (len, command) = (self.len, self.command);
-        let waited = self.queued_at.elapsed();
+        let waited = rt::since(self.queued_at);
         match outcome {
             // The writer task counts the bytes it actually wrote, so a frame
             // that never made it doesn't inflate `wire_bytes_sent` — the one
@@ -2728,15 +2920,15 @@ impl Inner {
     /// reading, so a second caller would leave the sweeper measuring silence
     /// from its own last look instead of from the last frame out.
     ///
-    /// `wire_bytes_sent` only ticks once a WHOLE frame has reached the socket,
-    /// which is what makes it the right witness — a writer parked mid-frame
-    /// moves nothing, and neither does this counter — and also why the verdict
-    /// needs [`stall_tolerance`] rather than "did it move since last time".
+    /// The witness is what the socket has taken, which a writer parked on a
+    /// stuck socket doesn't move. A transport that can't see inside a frame
+    /// moves it only once per whole frame, which is why the verdict needs
+    /// [`stall_tolerance`] rather than "did it move since last time".
     fn observe_send_side(&self, now: Instant, tolerance: Duration) -> SendSideReading {
-        let sent = self.metrics.wire_bytes_sent.load(Ordering::Relaxed);
+        let taken = self.outbound().progress.snapshot().bytes;
         let mut progress = self.send_progress.lock().unwrap();
-        if sent != progress.wire_bytes_sent {
-            progress.wire_bytes_sent = sent;
+        if taken != progress.bytes_taken {
+            progress.bytes_taken = taken;
             progress.last_progress = now;
         }
         let silent_for = now.saturating_duration_since(progress.last_progress);
@@ -2758,7 +2950,8 @@ impl Inner {
     /// Also restarts the response deadline: the clock measures the server's
     /// silence, and the server has only now been asked.
     fn mark_sent<'a>(&self, guards: impl IntoIterator<Item = &'a WaiterGuard>) {
-        let now = std::time::Instant::now();
+        let now = rt::now();
+        let heard = self.last_heard();
         let mut waiters = self.waiters.lock().unwrap();
         for guard in guards {
             // Not one from before a revival, whose `MessageId` may be a new
@@ -2767,6 +2960,13 @@ impl Inner {
             if let Some(w) = waiters.get_mut(&guard.msg_id).filter(ours) {
                 w.sent_at = Some(now);
                 w.last_activity = now;
+                if w.command == Command::Echo {
+                    let mut probes = self.probes.lock().unwrap();
+                    probes.no_credit_at = None;
+                    if !said_nothing_since(probes.unanswered_since, heard) {
+                        probes.unanswered_since = Some(now);
+                    }
+                }
             }
         }
     }
@@ -2804,7 +3004,7 @@ impl Inner {
         if !small || waiter.async_id.is_some() || response_len > ROUND_TRIP_SAMPLE_MAX {
             return;
         }
-        let sample = waiter.registered_at.elapsed();
+        let sample = rt::since(waiter.registered_at);
         let mut rtt = self.estimated_rtt.lock().unwrap();
         if let Some(current) = rtt.as_mut() {
             *current = (*current).min(sample);
@@ -2873,7 +3073,7 @@ impl Inner {
             self.credits.available()
         );
 
-        let started = std::time::Instant::now();
+        let started = rt::now();
         let deadline = started + self.credits.wait_timeout();
         let mut reserving = Box::pin(self.credits.reserve(charge));
         loop {
@@ -2888,7 +3088,7 @@ impl Inner {
                                 "credits: {:?} acquired {} credit(s) after {:?}",
                                 command,
                                 charge,
-                                started.elapsed()
+                                rt::since(started)
                             );
                             Ok(reservation)
                         }
@@ -2899,12 +3099,12 @@ impl Inner {
                 Either::Right((_, still_reserving)) => {
                     if self.nothing_outstanding()
                         || self.credits.can_never_fund(charge)
-                        || std::time::Instant::now() >= deadline
+                        || rt::now() >= deadline
                     {
                         self.metrics
                             .credit_starvations
                             .fetch_add(1, Ordering::Relaxed);
-                        return Err(self.starvation(charge, started.elapsed()));
+                        return Err(self.starvation(charge, rt::since(started)));
                     }
                     reserving = still_reserving;
                 }
@@ -2912,9 +3112,61 @@ impl Inner {
         }
     }
 
+    /// What a verdict of `silent_for` rests on right now.
+    fn unresponsive_evidence(&self, silent_for: Duration) -> UnresponsiveEvidence {
+        let now = rt::now();
+        let ago = |at: Instant| now.saturating_duration_since(at);
+        let (outstanding_requests, probe_queued_at) = {
+            let waiters = self.waiters.lock().unwrap();
+            let is_probe = |w: &&Waiter| w.command == Command::Echo;
+            let probes = waiters.values().filter(is_probe);
+            let queued = probes.clone().filter(|w| w.sent_at.is_none());
+            (
+                waiters.len() - probes.count(),
+                queued.map(|w| w.registered_at).min(),
+            )
+        };
+        let heard = self.last_heard();
+        let probe = {
+            let probes = self.probes.lock().unwrap();
+            let unanswered = probes
+                .unanswered_since
+                .filter(|&at| said_nothing_since(Some(at), heard));
+            if let Some(at) = unanswered {
+                ProbeEvidence::Unanswered { sent_ago: ago(at) }
+            } else if let Some(at) = probe_queued_at {
+                ProbeEvidence::Queued {
+                    queued_for: ago(at),
+                }
+            } else if said_nothing_since(probes.no_credit_at, heard) {
+                ProbeEvidence::NoCredit
+            } else {
+                ProbeEvidence::NotSent
+            }
+        };
+        UnresponsiveEvidence {
+            silent_for,
+            probe,
+            unsent_bytes: self.unsent(),
+            since_last_byte_sent: self.outbound().clocks().last_byte_at.map(ago),
+            outstanding_requests,
+        }
+    }
+
+    /// The current socket's send side.
+    fn outbound(&self) -> Arc<Outbound> {
+        Arc::clone(&self.outbound.lock().unwrap())
+    }
+
+    /// Bytes handed over and not taken by the socket yet.
+    fn unsent(&self) -> u64 {
+        let queued = self.unsent_bytes.load(Ordering::Relaxed);
+        queued.saturating_sub(self.outbound().taken_of_current_frame())
+    }
+
     /// Record that the server put a frame on the wire just now.
     fn note_server_spoke(&self) {
-        *self.last_frame_at.lock().unwrap() = Some(std::time::Instant::now());
+        *self.last_frame_at.lock().unwrap() = Some(rt::now());
     }
 
     /// Start reading inbound counts from a new transport's counter, retiring
@@ -2969,7 +3221,7 @@ impl Inner {
     /// How long since the server last said anything, or `None` if it never
     /// has.
     fn server_silent_for(&self) -> Option<Duration> {
-        let now = std::time::Instant::now();
+        let now = rt::now();
         self.last_heard().map(|t| now.saturating_duration_since(t))
     }
 
@@ -2988,7 +3240,7 @@ impl Inner {
     /// case, and conflating the two is the misdiagnosis the `sent_at` split
     /// exists to prevent.
     fn quiet_for(&self) -> Option<Duration> {
-        let now = std::time::Instant::now();
+        let now = rt::now();
         let oldest_sent = {
             let waiters = self.waiters.lock().unwrap();
             waiters.values().filter_map(|w| w.sent_at).min()?
@@ -3007,7 +3259,7 @@ impl Inner {
     /// we were running to hear the silence we are measuring. A system sleep,
     /// an App Nap, or a machine starved by a parallel build breaks that
     /// assumption: the wire looks silent for minutes because nobody was
-    /// listening, and [`unresponsive_for`](Self::unresponsive_for) then
+    /// listening, and [`judge_silence`](Self::judge_silence) then
     /// convicts a server that was answering the whole time. Cmdr saw three of
     /// these in twelve minutes on 2026-08-08 (62 s, 175 s, 355 s, a concurrent
     /// `cargo build` starving the app), each ending in a declared-dead session
@@ -3036,7 +3288,7 @@ impl Inner {
         // armed: "we were not running" is a fact about this process, and
         // `set_keepalive(None)` says nothing about it either way.
         let after = (*self.keepalive_after.lock().unwrap()).unwrap_or(KEEPALIVE_AFTER);
-        let now = std::time::Instant::now();
+        let now = rt::now();
         let stall = {
             let mut witness = self.last_scheduled_at.lock().unwrap();
             let gap = now
@@ -3062,6 +3314,25 @@ impl Inner {
                 shift(sent);
             }
         }
+        {
+            let mut probes = self.probes.lock().unwrap();
+            let Probes {
+                unanswered_since,
+                no_credit_at,
+            } = &mut *probes;
+            [unanswered_since, no_credit_at]
+                .into_iter()
+                .flatten()
+                .for_each(shift);
+        }
+        {
+            let outbound = self.outbound();
+            let mut clocks = outbound.clocks();
+            clocks.last_byte_at.iter_mut().for_each(shift);
+            if let Some(frame) = clocks.writing.as_mut() {
+                shift(&mut frame.started_at);
+            }
+        }
         self.metrics
             .scheduling_stalls
             .fetch_add(1, Ordering::Relaxed);
@@ -3084,7 +3355,7 @@ impl Inner {
     fn loops_are_behind(&self) -> bool {
         let after = (*self.keepalive_after.lock().unwrap()).unwrap_or(KEEPALIVE_AFTER);
         let witness = *self.last_scheduled_at.lock().unwrap();
-        std::time::Instant::now()
+        rt::now()
             .saturating_duration_since(witness)
             .saturating_sub(Self::keepalive_tick(after))
             >= after
@@ -3119,41 +3390,77 @@ impl Inner {
         }
     }
 
-    /// The other reading of the same clock: how long the server has been
-    /// silent while owing us something, when that silence is evidence rather
-    /// than an assumption.
+    /// What the server's silence says about it right now.
     ///
-    /// `Some` only when the keepalive is armed and the connection has been
-    /// quiet for longer than [`liveness_is_proven`](Self::liveness_is_proven)
-    /// tolerates. The keepalive is what makes the silence mean anything: it
-    /// has been asking a question that needs no disk and no share, so "busy
-    /// with a slow write" stops explaining the quiet. With probing off the
-    /// same reading is just a quiet connection, and this returns `None`.
+    /// The one place that decides busy or dead, for the response deadline, the
+    /// long polls, and [`Connection::liveness`]. `LIVENESS.md` beside this file lists every
+    /// case with its outcome and time.
     ///
-    /// Measured with [`quiet_for`](Self::quiet_for) rather than
+    /// Silence counts once it has lasted the liveness window, with the
+    /// keepalive armed and a request on the wire. Measured with
+    /// [`quiet_for`](Self::quiet_for) rather than
     /// [`server_silent_for`](Self::server_silent_for), so it never counts
-    /// silence from before we asked anything, and so a server that has said
-    /// nothing at all since the first request still counts — which
-    /// `server_silent_for` cannot express.
+    /// silence from before we asked anything, and a server that has never said
+    /// a word still counts.
     ///
-    /// A request that runs out of deadline while this reads `None` is ONE
-    /// stalled operation, not a dead link, and must not be reported as one.
+    /// Then it depends on whether the server was asked:
     ///
-    /// ⚠️ The check is that probing is ARMED, not that a probe actually reached
-    /// the wire. A probe with no credit on hand is skipped
-    /// (`keepalive_probes_skipped`), so a fully credit-starved connection can
-    /// reach this verdict on silence nobody put a question to. ❌ Don't
-    /// "tighten" it to require a sent probe without a design pass: credits run
-    /// out only when many requests are outstanding and the server has answered
-    /// none of them, which is the wedge shape itself, and downgrading that to
-    /// `Error::Timeout` would leave the connection standing while every waiter
-    /// burns its own deadline one at a time — exactly what
-    /// `declare_unresponsive` exists to replace. The premise is weaker there
-    /// than the doc above claims; the verdict is still the useful one.
-    fn unresponsive_for(&self) -> Option<Duration> {
-        let after = (*self.keepalive_after.lock().unwrap())?;
-        let quiet = self.quiet_for()?;
-        (quiet >= after * LIVENESS_WINDOW_PROBES).then_some(quiet)
+    /// - **A probe is on the wire**: dead, once the probe has had its answer
+    ///   window (`after`), counted from when the socket took it.
+    /// - **No probe got out**, because it waits in our own queue or there is
+    ///   no credit for one: nobody asked, so the silence proves nothing as long
+    ///   as our own backlog [still drains](Self::still_draining). ❌ Without
+    ///   that condition a session with no credits left would never end: all we
+    ///   have is with the server and it answers none of it, which is the wedge
+    ///   itself.
+    ///
+    /// ❌ Keep the ceiling. A long poll has no deadline of its own, so on a
+    /// connection that drains forever and hears nothing it would never end.
+    fn judge_silence(&self) -> Silence {
+        let Some(after) = *self.keepalive_after.lock().unwrap() else {
+            return Silence::NoEvidence;
+        };
+        let Some(quiet) = self.quiet_for() else {
+            return Silence::NoEvidence;
+        };
+        if quiet < after * LIVENESS_WINDOW_PROBES {
+            return Silence::NoEvidence;
+        }
+        let evidence = self.unresponsive_evidence(quiet);
+        let undecided = match evidence.probe {
+            ProbeEvidence::Unanswered { sent_ago } => sent_ago < after,
+            _ => self.still_draining(&evidence),
+        };
+        let ceiling = (*self.response_timeout.lock().unwrap())
+            .map(|timeout| timeout.saturating_mul(ALIVE_DEADLINE_FACTOR));
+        if undecided && ceiling.is_none_or(|ceiling| quiet < ceiling) {
+            Silence::NotAskedYet
+        } else {
+            Silence::Unresponsive(evidence)
+        }
+    }
+
+    /// How recently the socket must have taken a byte to count as draining.
+    ///
+    /// The liveness window, because a socket takes bytes in bursts: Linux
+    /// reports room again only once a third of the send buffer is free, which
+    /// on a slow link is many seconds of nothing.
+    fn drain_window(&self) -> Duration {
+        let after = *self.keepalive_after.lock().unwrap();
+        after
+            .unwrap_or(KEEPALIVE_AFTER)
+            .saturating_mul(LIVENESS_WINDOW_PROBES)
+    }
+
+    /// Whether bytes of ours are waiting and the socket still takes them.
+    ///
+    /// Both halves matter. Under a backlog the operating system's buffer is
+    /// full, so it takes more only as the other end takes some off it. With
+    /// nothing waiting, a byte it took says nothing: it buffers for a dead
+    /// host too.
+    fn still_draining(&self, evidence: &UnresponsiveEvidence) -> bool {
+        let recent = |ago| ago < self.drain_window();
+        evidence.unsent_bytes > 0 && evidence.since_last_byte_sent.is_some_and(recent)
     }
 
     /// How long ago `msg_id`'s frame reached the wire, or `None` if it is no
@@ -3165,7 +3472,7 @@ impl Inner {
     /// of those, right at the start, and a clock that restarted there would
     /// measure the same thing while claiming to measure registration age.
     fn waiter_sent_age(&self, msg_id: MessageId) -> Option<Duration> {
-        let now = std::time::Instant::now();
+        let now = rt::now();
         self.waiters
             .lock()
             .unwrap()
@@ -3183,7 +3490,7 @@ impl Inner {
     /// How long `msg_id` has gone without a sign of life, or `None` if it is
     /// no longer outstanding (its response has been routed).
     fn waiter_idle_for(&self, msg_id: MessageId) -> Option<Duration> {
-        let now = std::time::Instant::now();
+        let now = rt::now();
         self.waiters
             .lock()
             .unwrap()
@@ -3262,7 +3569,8 @@ pub(crate) struct Metrics {
     /// Probes sent and left unanswered. Two in a row tear the connection down.
     pub keepalive_failures: AtomicU64,
     /// Requests that outlived the base response deadline because the
-    /// connection was provably alive. This is the counter that says the
+    /// connection was provably alive, or because our own backlog was still
+    /// draining ahead of the probe. This is the counter that says the
     /// keepalive is earning its place: each tick is a slow-but-healthy
     /// operation that the deadline alone would have killed.
     pub response_deadline_extensions: AtomicU64,
@@ -3585,7 +3893,7 @@ impl Connection {
         // Update preauth hash with request bytes.
         self.inner.preauth_hasher.lock().unwrap().update(&req_bytes);
 
-        let rtt_start = std::time::Instant::now();
+        let rtt_start = rt::now();
         self.inner
             .send_and_count(&queue, req_bytes, Command::Negotiate, reservation)
             .await?;
@@ -3595,7 +3903,7 @@ impl Connection {
         // that accepts the socket and never answers would otherwise hang the
         // handshake (and any reconnect built on it) forever.
         let frame = self.await_response(guard, Command::Negotiate).await?;
-        *self.inner.estimated_rtt.lock().unwrap() = Some(rtt_start.elapsed());
+        *self.inner.estimated_rtt.lock().unwrap() = Some(rt::since(rtt_start));
 
         // Preauth hash update with response bytes.
         self.inner.preauth_hasher.lock().unwrap().update(&frame.raw);
@@ -5042,6 +5350,7 @@ impl Connection {
                 .metrics
                 .keepalive_probes_skipped
                 .fetch_add(1, Ordering::Relaxed);
+            self.inner.probes.lock().unwrap().no_credit_at = Some(rt::now());
             debug!(
                 "keepalive: no credit on hand for an ECHO probe, so this connection has no \
                  liveness signal until a grant comes back"
@@ -5653,7 +5962,7 @@ impl Connection {
         command: Command,
     ) -> WaiterGuard {
         let (tx, rx) = oneshot::channel();
-        let now = std::time::Instant::now();
+        let now = rt::now();
         let serial = self
             .inner
             .next_waiter_serial
@@ -5713,7 +6022,7 @@ impl Connection {
     /// The same data the sweeper warns from, for consumers that would rather
     /// render it than read logs.
     pub fn outstanding_requests(&self) -> Vec<crate::client::diagnostics::OutstandingRequest> {
-        let now = std::time::Instant::now();
+        let now = rt::now();
         let mut out: Vec<_> = self
             .inner
             .waiters
@@ -5776,9 +6085,11 @@ impl Connection {
         // here instead: this runs on the consumer's thread, and resetting the
         // shared witness from a thread that kept running would hide a starved
         // runtime from the loops that have to notice it.
-        if let Some(silent_for) = self.inner.unresponsive_for() {
+        if let Silence::Unresponsive(evidence) = self.inner.judge_silence() {
             if !self.inner.loops_are_behind() {
-                return Liveness::Unresponsive { silent_for };
+                return Liveness::Unresponsive {
+                    silent_for: evidence.silent_for,
+                };
             }
         }
         let window = (*self.inner.keepalive_after.lock().unwrap())
@@ -5788,6 +6099,17 @@ impl Connection {
             Some(heard) if heard < window => Liveness::Alive,
             _ => Liveness::Quiet { silent_for },
         }
+    }
+
+    /// What the last [`Error::ServerUnresponsive`] on this connection rested
+    /// on, or `None` if there was none.
+    ///
+    /// Outlives the verdict: still there on the dead connection, and after a
+    /// reconnect, until the next one replaces it. It's here and not in the
+    /// error because a new field there would break code that matches it.
+    /// See [`UnresponsiveEvidence`] for how to read it.
+    pub fn last_unresponsive(&self) -> Option<UnresponsiveEvidence> {
+        *self.inner.last_unresponsive.lock().unwrap()
     }
 
     /// Await a response, giving up if the server goes silent.
@@ -5802,14 +6124,15 @@ impl Connection {
     /// on a connection the keepalive has just proven alive gets a ceiling
     /// [`ALIVE_DEADLINE_FACTOR`] times the base, because on such a connection
     /// silence about one operation stops being evidence of death and becomes
-    /// evidence of a slow operation. That is the entire reason the keepalive
-    /// exists: without it there is one number for two situations, and every
+    /// evidence of a slow operation. The same goes for one whose probe is still
+    /// waiting behind data on its way out, since nobody has asked the server
+    /// yet. That is the entire reason the keepalive exists: without it there is one number for two situations, and every
     /// value of it is wrong for one of them.
     ///
     /// The same reading names the failure when the budget does run out. A
     /// connection that kept answering has one stalled operation on it
-    /// ([`Error::Timeout`]); a connection that answered nothing at all, ECHO
-    /// probes included, is a dead link ([`Error::ServerUnresponsive`]) and is
+    /// ([`Error::Timeout`]); a connection that answered nothing at all, though
+    /// it had every chance to ([`Inner::judge_silence`]), is a dead link ([`Error::ServerUnresponsive`]) and is
     /// torn down so every other waiter learns at once. Reaching that verdict
     /// always costs a request its full deadline first, so it can never lose
     /// anything the plain deadline was not already losing.
@@ -5896,26 +6219,31 @@ impl Connection {
                 if idle < timeout {
                     continue;
                 }
-                if idle < alive_ceiling && self.inner.liveness_is_proven() {
+                // Before dropping out of the waiters map: `quiet_for` measures
+                // from the oldest outstanding request, so a lone waiter that
+                // deregisters first takes the evidence with it.
+                let silence = self.inner.judge_silence();
+                let alive = self.inner.liveness_is_proven();
+                if idle < alive_ceiling && (alive || matches!(silence, Silence::NotAskedYet)) {
                     if !extended {
                         extended = true;
                         self.inner
                             .metrics
                             .response_deadline_extensions
                             .fetch_add(1, Ordering::Relaxed);
+                        let why = if alive {
+                            "the server is answering on this connection"
+                        } else {
+                            "our own data is still on its way out, ahead of the probe"
+                        };
                         debug!(
-                            "slow but alive: cmd={:?}, msg_id={}, silent for {:?}, but the \
-                                     server is answering on this connection; waiting up to {:?}",
+                            "slow but alive: cmd={:?}, msg_id={}, silent for {:?}, but {why}; \
+                             waiting up to {:?}",
                             command, msg_id.0, idle, alive_ceiling
                         );
                     }
                     continue;
                 }
-                // Read the connection's verdict BEFORE dropping out of
-                // the waiters map: `quiet_for` measures from the
-                // oldest outstanding request, so a lone waiter that
-                // deregisters first takes the evidence with it.
-                let verdict = self.inner.unresponsive_for();
                 // Ends the wait's borrow of the guard.
                 drop(receiving);
                 guard.give_up();
@@ -5927,8 +6255,8 @@ impl Connection {
                 // which: a connection that went quiet is a network or
                 // server death, while one that kept answering has a
                 // single stalled operation on it.
-                if let Some(silent_for) = verdict {
-                    return Err(self.declare_unresponsive(silent_for, command, msg_id));
+                if let Silence::Unresponsive(evidence) = silence {
+                    return Err(self.declare_unresponsive(evidence, command, msg_id));
                 }
                 warn!(
                     "no response: cmd={:?}, msg_id={}, silent for {:?}; giving up — \
@@ -6021,15 +6349,19 @@ impl Connection {
             // connection's clock instead of the request's, and held to the
             // response deadline's budget rather than to the shorter window that
             // merely withholds an extension.
-            if let Some(quiet) =
-                budget.and_then(|b| self.inner.unresponsive_for().filter(|q| *q >= b))
+            let verdict = match self.inner.judge_silence() {
+                Silence::Unresponsive(evidence) => Some(evidence),
+                _ => None,
+            };
+            if let Some(evidence) =
+                verdict.filter(|e| budget.is_some_and(|budget| e.silent_for >= budget))
             {
                 guard.deregister();
                 self.inner
                     .metrics
                     .response_timeouts
                     .fetch_add(1, Ordering::Relaxed);
-                return Err(self.declare_unresponsive(quiet, command, msg_id));
+                return Err(self.declare_unresponsive(evidence, command, msg_id));
             }
             let Some(registered_for) =
                 refresh.and_then(|r| self.inner.waiter_sent_age(msg_id).filter(|age| *age >= r))
@@ -6069,8 +6401,8 @@ impl Connection {
     /// The link is dead: end every wait on it at once and mark it so.
     ///
     /// Called only when a wait has already run out of budget AND the server
-    /// has put nothing at all on the wire, ECHO probes included. Both halves
-    /// matter. The budget is what keeps this from costing anything the plain
+    /// has put nothing at all on the wire though it had every chance to
+    /// ([`Inner::judge_silence`]). Both halves matter. The budget is what keeps this from costing anything the plain
     /// deadline was not already costing, and the connection-wide silence is
     /// what makes "dead link" a better description than "stalled operation" —
     /// telling the other waiters now beats each discovering it a deadline at a
@@ -6091,17 +6423,19 @@ impl Connection {
     /// [`forgive_scheduling_stall`](Inner::forgive_scheduling_stall).
     fn declare_unresponsive(
         &self,
-        silent_for: Duration,
+        evidence: UnresponsiveEvidence,
         command: Command,
         msg_id: MessageId,
     ) -> Error {
+        let silent_for = evidence.silent_for;
+        *self.inner.last_unresponsive.lock().unwrap() = Some(evidence);
         let err = Error::ServerUnresponsive { silent_for };
         warn!(
-            "the server has put nothing on the wire for {:?} while work was outstanding and every \
-             ECHO probe went unanswered; declaring the session dead (waiting on cmd={:?}, \
-             msg_id={}) and failing {} other waiter(s). Reconnecting is the recovery and it is \
-             automatic; if this repeats against one server, it is wedging sessions instead of \
-             closing them, so restart its SMB service or check the path to it",
+            "the server has put nothing on the wire for {:?} while work was outstanding; declaring \
+             the session dead (waiting on cmd={:?}, msg_id={}) and failing {} other waiter(s). \
+             Evidence: {evidence}. Reconnecting is the recovery and it is automatic; if this \
+             repeats against one server, it is wedging sessions or too busy to answer, so check \
+             its load, its SMB service, and the path to it",
             silent_for,
             command,
             msg_id.0,
@@ -6138,7 +6472,16 @@ impl Connection {
     /// How long one frame may take to reach the socket before its caller
     /// gives up with [`Error::SendTimeout`], or `None` to wait indefinitely.
     ///
-    /// Defaults to 20 s. This bounds getting ONTO the wire, which
+    /// Defaults to 20 s. Past it, a frame gets more time only while the socket
+    /// still takes bytes, and six times this value (two minutes) at most.
+    /// "Still takes bytes" means it accepted at least one within the last
+    /// three [keepalive](Self::set_keepalive) intervals (15 s), or within
+    /// this timeout if that's shorter. A custom transport has to publish its
+    /// byte counts for that
+    /// ([`TransportSend::send_progress`](crate::transport::TransportSend::send_progress));
+    /// without them, this is the limit for each whole frame.
+    ///
+    /// This bounds getting ONTO the wire, which
     /// [`set_response_timeout`](Self::set_response_timeout) does not: that
     /// clock only starts once the server has been asked. A socket that stops
     /// accepting writes while TCP stays `ESTABLISHED` is invisible to every
@@ -6146,8 +6489,7 @@ impl Connection {
     /// before this existed.
     ///
     /// Raise it for a link so slow that a `MaxWriteSize` frame legitimately
-    /// takes longer. ❌ Don't set it below the time a full-size write needs on
-    /// the slowest link you support, or healthy transfers will be cut off.
+    /// takes longer than six times this value.
     ///
     /// When it fires, the connection is torn down: a write abandoned partway
     /// leaves a partial frame on the wire, so the stream can't be resynced.
@@ -6291,6 +6633,10 @@ impl Connection {
     ///   CHANGE_NOTIFY waits indefinitely again. Both of those rest on
     ///   "nobody could get a word out of this server", which is a claim only
     ///   probing can support.
+    ///
+    /// The value also sets how long a probe has to be answered, counted from
+    /// when it reached the socket, and three times it is how long the server
+    /// has to be silent before that means anything.
     ///
     /// Independent of [`ClientConfig::auto_reconnect`](crate::client::ClientConfig::auto_reconnect):
     /// this decides how patient a deadline is, that decides whether a dead
@@ -6519,7 +6865,7 @@ impl Connection {
         let cooldown = self.reconnect_policy().failure_cooldown;
         let held = self.inner.last_revive_failure.lock().unwrap();
         let (at, err) = held.as_ref()?;
-        (at.elapsed() < cooldown).then(|| match err {
+        (rt::since(*at) < cooldown).then(|| match err {
             Error::ReconnectFailed {
                 attempts,
                 waited,
@@ -6547,7 +6893,7 @@ impl Connection {
             return Err(Error::Disconnected);
         }
 
-        let started = Instant::now();
+        let started = rt::now();
         // ONE timeout around the entire loop. Every attempt, every backoff,
         // and any dial or authentication that parks are all inside it, so
         // there is no path — not a wedged socket, not a reviver that never
@@ -6562,7 +6908,7 @@ impl Connection {
 
         match outcome {
             Ok(Ok(attempts)) => {
-                let took = started.elapsed();
+                let took = rt::since(started);
                 self.inner.revivals.fetch_add(1, Ordering::Release);
                 *self.inner.last_revive_failure.lock().unwrap() = None;
                 self.inner
@@ -6614,7 +6960,7 @@ impl Connection {
                 warn!(
                     "reconnect: attempt {attempt} of {} after {:?}, backing off {backoff:?}",
                     policy.max_attempts,
-                    started.elapsed()
+                    rt::since(started)
                 );
                 rt::sleep(backoff).await;
                 backoff = (backoff * 2).min(policy.max_backoff);
@@ -6688,6 +7034,7 @@ impl Connection {
         *inner.params.lock().unwrap() = None;
         *inner.session.lock().unwrap() = None;
         *inner.last_frame_at.lock().unwrap() = None;
+        *inner.probes.lock().unwrap() = Probes::default();
         *inner.estimated_rtt.lock().unwrap() = None;
         *inner.read_rate_hint.lock().unwrap() = None;
         *inner.write_rate_hint.lock().unwrap() = None;
@@ -6711,9 +7058,9 @@ impl Connection {
         // and owes nothing, and carrying the dead one's silence over would let
         // the first sweep after a revival call the fresh connection wedged.
         {
-            let now = Instant::now();
+            let now = rt::now();
             let mut progress = inner.send_progress.lock().unwrap();
-            progress.wire_bytes_sent = inner.metrics.wire_bytes_sent.load(Ordering::Relaxed);
+            progress.bytes_taken = 0;
             progress.last_progress = now;
             progress.last_sweep = now;
         }
@@ -6749,7 +7096,7 @@ impl Connection {
 
     /// Record and report a revival that gave up.
     fn give_up(&self, attempts: u32, started: Instant, cause: Error) -> Error {
-        let took = started.elapsed();
+        let took = rt::since(started);
         let reason = cause.to_string();
         let err = Error::ReconnectFailed {
             attempts,
@@ -6763,7 +7110,7 @@ impl Connection {
             .fetch_add(1, Ordering::Relaxed);
         error!("reconnect: gave up after {attempts} attempt(s) in {took:?}: {reason}");
         *self.inner.last_revive_failure.lock().unwrap() = Some((
-            Instant::now(),
+            rt::now(),
             Error::ReconnectFailed {
                 attempts,
                 waited: took,
@@ -6922,6 +7269,7 @@ impl Connection {
             outstanding: self.outstanding_requests(),
             inbound: self.inbound(),
             liveness: self.liveness(),
+            last_unresponsive: self.last_unresponsive(),
         }
     }
 }
@@ -7429,7 +7777,7 @@ fn inspect_sub_frame(
         // slow operation the server has acknowledged would be timed out.
         let mut waiters = inner.waiters_of(life);
         if let Some(waiter) = waiters.as_mut().and_then(|w| w.get_mut(&header.message_id)) {
-            waiter.last_activity = std::time::Instant::now();
+            waiter.last_activity = rt::now();
             // Remember the id a CANCEL for this request will have to carry
             // (MS-SMB2 § 3.2.4.24). The interim response is the only place the
             // server ever states it.
@@ -7796,6 +8144,12 @@ fn decompress_response(data: &[u8]) -> Result<Vec<u8>> {
 impl<T: TransportSend> TransportSend for Arc<T> {
     async fn send(&self, data: &[u8]) -> Result<()> {
         (**self).send(data).await
+    }
+
+    // ❌ Don't drop this forward either, for the reason below: a missing one
+    // puts every TCP connection back to a send timeout per whole frame.
+    fn send_progress(&self) -> Option<Arc<SendProgress>> {
+        (**self).send_progress()
     }
 }
 
@@ -9668,10 +10022,7 @@ mod tests {
     /// "Draining" means bytes actually reached the socket, which is the one
     /// reading that separates a slow link from a wedged send side.
     ///
-    /// Deliberately the same signal `CreditInfo::send_queue_depth` documents
-    /// for consumers ("steadily non-zero while `wire_bytes_sent` stands still
-    /// means the send side is stuck"), so the crate's own warning and a
-    /// consumer's dashboard can never disagree.
+    /// Counted as the socket takes them, so a large frame partway out counts.
     #[tokio::test]
     async fn draining_is_read_from_bytes_actually_reaching_the_socket() {
         let mock = Arc::new(MockTransport::new());
@@ -9683,10 +10034,7 @@ mod tests {
         let tolerance = Duration::from_secs(20);
         let t0 = Instant::now();
 
-        conn.inner
-            .metrics
-            .wire_bytes_sent
-            .fetch_add(1024, Ordering::Relaxed);
+        conn.inner.outbound().progress.record(1024);
         assert_eq!(
             conn.inner.observe_send_side(t0, tolerance).state,
             SendSide::Draining,
@@ -9701,10 +10049,7 @@ mod tests {
             "and then nothing did, for longer than one frame may take"
         );
 
-        conn.inner
-            .metrics
-            .wire_bytes_sent
-            .fetch_add(1024, Ordering::Relaxed);
+        conn.inner.outbound().progress.record(1024);
         assert_eq!(
             conn.inner
                 .observe_send_side(t0 + tolerance + Duration::from_secs(2), tolerance)
@@ -9716,9 +10061,10 @@ mod tests {
 
     /// A link too slow to finish a frame between two sweeps is NOT a wedge.
     ///
-    /// `wire_bytes_sent` only ticks on a WHOLE frame, so between completions it
-    /// stands still by construction, and judging a single sweep interval would
-    /// call any link slower than one frame per `STALE_WAITER_SWEEP` stalled:
+    /// A transport that can't see inside a frame counts only WHOLE ones, so
+    /// between completions the count stands still by construction, and judging
+    /// a single sweep interval would call any link slower than one frame per
+    /// `STALE_WAITER_SWEEP` stalled:
     /// ~105 KB/s at a 1 MiB `MaxWriteSize`, ~840 KB/s at the 8 MiB one Windows
     /// and several NAS boxes negotiate. `SEND_TIMEOUT` is sized for 50 KB/s and
     /// 400 KB/s, so that window would have warned across the whole band between
@@ -9755,10 +10101,7 @@ mod tests {
             now += STALE_WAITER_SWEEP;
             while completed + per_frame <= now.saturating_duration_since(start) {
                 completed += per_frame;
-                conn.inner
-                    .metrics
-                    .wire_bytes_sent
-                    .fetch_add(1_048_576, Ordering::Relaxed);
+                conn.inner.outbound().progress.record(1_048_576);
             }
             assert_eq!(
                 conn.inner.observe_send_side(now, tolerance).state,

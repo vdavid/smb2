@@ -21,7 +21,8 @@
 //! The snapshot acquires these locks, one at a time, in this order, never
 //! across an `.await`: `crypto → waiters → dfs_trees → estimated_rtt`,
 //! then, for the `inbound` and `liveness` readings, `inbound →
-//! last_frame_at` and `keepalive_after → waiters → inbound → last_frame_at`.
+//! last_frame_at` and `keepalive_after → waiters → inbound → last_frame_at →
+//! probes → outbound → response_timeout`, and last `last_unresponsive`.
 //! Each is held only as long as it takes to copy primitives out and
 //! release, and none is held while another is taken. `params` is an `OnceLock` (wait-free read). `preauth_hasher`
 //! and `receiver_task` are not touched by the snapshot.
@@ -166,6 +167,10 @@ pub struct ConnectionDiagnostics {
     /// Whether the server is still there, by the connection's own clocks.
     /// Same reading as [`Connection::liveness`](crate::client::Connection::liveness).
     pub liveness: Liveness,
+    /// What the last "server unresponsive" verdict on this connection rested
+    /// on, or `None` if there was none. Same reading as
+    /// [`Connection::last_unresponsive`](crate::client::Connection::last_unresponsive).
+    pub last_unresponsive: Option<UnresponsiveEvidence>,
 }
 
 /// What the server has put on the wire so far, counted as the bytes land
@@ -243,9 +248,10 @@ pub enum Liveness {
     /// past its response deadline the longer, alive-connection ceiling.
     Alive,
     /// Work is outstanding and the wire has been quiet for `silent_for`,
-    /// which proves nothing either way: either not for long enough yet, or
-    /// the keepalive is off, and without probes a quiet connection is only
-    /// quiet. It never becomes [`Unresponsive`](Self::Unresponsive) with the
+    /// which proves nothing either way: not for long enough yet, or the
+    /// probe is still in line behind data that keeps leaving, or it only just
+    /// went out, or the keepalive is off, and without probes a quiet
+    /// connection is only quiet. It never becomes [`Unresponsive`](Self::Unresponsive) with the
     /// keepalive off.
     Quiet {
         /// How long, measured from the later of the server's last byte and
@@ -254,12 +260,14 @@ pub enum Liveness {
     },
     /// The keepalive is armed, work is outstanding, and the server has put
     /// nothing at all on the wire for `silent_for`, past the liveness window,
-    /// ECHO replies included.
+    /// though it had every chance to: it left a probe unanswered, or none
+    /// could be sent and none of our data is leaving either.
     ///
     /// The verdict [`Error::ServerUnresponsive`](crate::Error::ServerUnresponsive)
     /// rests on. It isn't final while you read it (a byte arriving turns it
-    /// back into [`Alive`](Self::Alive)), and a slow operation on a loaded
-    /// server can't produce it, because answering a probe needs no disk.
+    /// back into [`Alive`](Self::Alive)). It doesn't always mean the server is
+    /// gone: some servers handle a connection's requests one at a time, and
+    /// one waiting for its disk doesn't answer a probe either.
     Unresponsive {
         /// Measured the same way as [`Quiet`](Self::Quiet)'s.
         silent_for: Duration,
@@ -268,6 +276,82 @@ pub enum Liveness {
     /// [`Connection::reconnect_if_needed`](crate::client::Connection::reconnect_if_needed),
     /// or it stays this way.
     Disconnected,
+}
+
+/// What the last
+/// [`Error::ServerUnresponsive`](crate::Error::ServerUnresponsive) on a
+/// connection rests on. Read with
+/// [`Connection::last_unresponsive`](crate::client::Connection::last_unresponsive).
+///
+/// It tells "gone" from "maybe only saturated". A probe that went unanswered
+/// with nothing waiting to be sent points at the server or the network. A
+/// probe that never got out, with megabytes still unsent, may be a server too
+/// busy to read, which a fresh connection could still reach.
+///
+/// Taken once, at the moment of the verdict. Every request that fails with it
+/// shares this one, and its `silent_for` is the error's.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct UnresponsiveEvidence {
+    /// How long the server had been silent, the same as the error's.
+    pub silent_for: Duration,
+    /// Whether the server was asked for a sign of life, and when.
+    pub probe: ProbeEvidence,
+    /// Bytes of requests the socket hadn't taken yet. What the operating
+    /// system had taken and not delivered isn't in here: it doesn't say.
+    pub unsent_bytes: u64,
+    /// How long before the verdict the socket last took a byte, or `None` if
+    /// it never did.
+    pub since_last_byte_sent: Option<Duration>,
+    /// Requests waiting for an answer, the ones still unsent included. An ECHO
+    /// isn't counted: that's the probe.
+    pub outstanding_requests: usize,
+}
+
+/// What became of the keepalive's question (an SMB2 ECHO) since the server
+/// last said anything.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub enum ProbeEvidence {
+    /// The socket took a probe, and no answer came.
+    Unanswered {
+        /// How long ago the first such probe went out.
+        sent_ago: Duration,
+    },
+    /// A probe was waiting behind other requests, so the server never got the
+    /// question.
+    Queued {
+        /// How long it had been waiting.
+        queued_for: Duration,
+    },
+    /// Every credit was spent on unanswered requests, so no probe could be
+    /// sent.
+    NoCredit,
+    /// No probe went out, for any other reason.
+    NotSent,
+}
+
+impl std::fmt::Display for UnresponsiveEvidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.probe {
+            ProbeEvidence::Unanswered { sent_ago } => {
+                write!(f, "probe sent {sent_ago:.1?} ago and unanswered")?
+            }
+            ProbeEvidence::Queued { queued_for } => {
+                write!(f, "probe stuck in the send queue for {queued_for:.1?}")?
+            }
+            ProbeEvidence::NoCredit => write!(f, "no probe sent, every credit was spent")?,
+            ProbeEvidence::NotSent => write!(f, "no probe sent")?,
+        }
+        write!(f, ", {} byte(s) unsent, ", self.unsent_bytes)?;
+        match self.since_last_byte_sent {
+            Some(ago) => write!(f, "last byte sent {ago:.1?} ago, ")?,
+            None => write!(f, "no byte ever sent, ")?,
+        }
+        write!(f, "{} request(s) outstanding", self.outstanding_requests)
+    }
 }
 
 /// Snapshot of [`NegotiatedParams`](crate::client::NegotiatedParams) for
@@ -598,7 +682,7 @@ pub struct MetricsSnapshot {
     /// Requests that went past
     /// [`Connection::set_response_timeout`](crate::client::connection::Connection::set_response_timeout)
     /// without being abandoned, because an ECHO had just proven the server
-    /// alive.
+    /// alive, or because the ECHO was still in line behind data on its way out.
     ///
     /// Each tick is a slow-but-healthy operation the deadline alone would have
     /// killed — a large write to a loaded spinning-disk NAS is the usual one.
@@ -806,6 +890,13 @@ fn fmt_connection_body(c: &ConnectionDiagnostics, f: &mut fmt::Formatter<'_>) ->
         },
         fmt_liveness(&c.liveness),
     )?;
+    if let Some(evidence) = &c.last_unresponsive {
+        writeln!(
+            f,
+            "  last declared unresponsive after {:.1?}: {evidence}",
+            evidence.silent_for
+        )?;
+    }
     if c.disconnected {
         writeln!(f, "  status: DISCONNECTED")?;
     }

@@ -743,6 +743,10 @@ pub enum Error {
     /// exactly this reason: ~700 requests sat registered as in-flight with
     /// zero bytes on the wire.
     ///
+    /// A slow link isn't enough for it: past the send timeout, a frame gets
+    /// more time as long as the socket still takes bytes, up to six times the
+    /// timeout.
+    ///
     /// The connection is torn down when this fires: a write abandoned partway
     /// leaves half a frame on the wire, so the stream can't be trusted again.
     /// Classifies as [`ErrorKind::TimedOut`] and reports as retryable.
@@ -792,11 +796,19 @@ pub enum Error {
     ///
     /// This is [`Error::Timeout`] with a second fact attached. Both mean a
     /// request went unanswered for its full budget; this one adds that the
-    /// server put *nothing* on the wire in the meantime, not even an answer to
-    /// the SMB2 ECHO probes the keepalive sends (MS-SMB2 § 2.2.28, a request
-    /// that touches no disk and no share). One stuck operation cannot look
-    /// like that, so the connection is torn down and every other waiter is
-    /// told at once rather than sitting out its own deadline one by one.
+    /// server put *nothing* on the wire in the meantime, though it had every
+    /// chance to. Either it left an SMB2 ECHO unanswered, which the keepalive
+    /// sends as a probe (MS-SMB2 § 2.2.28, a request that touches no disk and
+    /// no share), or no probe could be sent and none of our own data was
+    /// leaving either. So the connection is torn down and every other waiter
+    /// is told at once rather than sitting out its own deadline one by one.
+    ///
+    /// **It doesn't prove the server is gone.** Some servers handle one
+    /// connection's requests one at a time, and one waiting minutes for a slow
+    /// disk looks the same from here.
+    /// [`Connection::last_unresponsive`](crate::client::connection::Connection::last_unresponsive)
+    /// has what the verdict rests on: whether a probe went out and when, how
+    /// much was still unsent, and how many requests were waiting.
     ///
     /// The distinction from the other three is what it lets you conclude:
     ///

@@ -164,7 +164,7 @@ pub use client::session::Session;
 pub use client::diagnostics::{
     ClientInfo, ClientMetricsSnapshot, CompressionInfo, ConnectionDiagnostics, CreditInfo,
     DfsCacheEntry, Diagnostics, EncryptionInfo, InboundProgress, Liveness, MetricsSnapshot,
-    NegotiatedSummary, SessionDiagnostics, SigningInfo,
+    NegotiatedSummary, ProbeEvidence, SessionDiagnostics, SigningInfo, UnresponsiveEvidence,
 };
 
 // File watching
