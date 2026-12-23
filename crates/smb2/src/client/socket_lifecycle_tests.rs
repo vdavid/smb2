@@ -261,3 +261,60 @@ async fn a_request_the_server_got_whole_can_still_end_in_disconnected() {
     read_until_closed(&mut server, &mut wire).await;
     assert_eq!(whole_frames(&wire), 1, "the server has all of it");
 }
+
+/// Callers that go away while the socket is in the middle of their frame, or
+/// before it got there, don't tear it: the server gets every frame whole and
+/// in order, and the connection goes on. `TcpTransport` writes a frame in
+/// pieces, so this is what keeps another one from starting between two.
+#[tokio::test]
+async fn cancelled_callers_leave_every_frame_whole_and_in_order() {
+    const SIZES: [usize; 4] = [15 * 1024 * 1024, 700_000, 300_000, 5_000];
+    let (conn, mut server) = loopback().await;
+    conn.set_credits(64);
+    let mut writes = Vec::new();
+    for (queued, size) in SIZES.into_iter().enumerate() {
+        let sender = conn.clone();
+        writes.push(tokio::spawn(async move {
+            let _ = sender
+                .execute(crate::types::Command::Write, &Body(size), None)
+                .await;
+        }));
+        tokio::time::timeout(CLOSE_BUDGET, async {
+            while conn.diagnostics().credits.send_queue_depth <= queued {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the frame is queued");
+    }
+    // Partway into the first frame, past a few pieces of it.
+    let mut wire = vec![0u8; 600 * 1024];
+    server.read_exact(&mut wire).await.unwrap();
+    writes.iter().for_each(tokio::task::JoinHandle::abort);
+
+    let last = conn.clone();
+    let last = tokio::spawn(async move {
+        let _ = last
+            .execute(crate::types::Command::Echo, &Body(4), None)
+            .await;
+    });
+    // Every body is `Body`'s fill behind a 64-byte header.
+    let expected: usize = SIZES.into_iter().chain([4]).map(|size| 4 + 64 + size).sum();
+    let mut rest = vec![0u8; expected - wire.len()];
+    tokio::time::timeout(CLOSE_BUDGET, server.read_exact(&mut rest))
+        .await
+        .expect("all of it arrives")
+        .unwrap();
+    wire.extend(rest);
+
+    let mut left = &wire[..];
+    for size in SIZES.into_iter().chain([4]) {
+        let (header, rest) = left.split_first_chunk::<4>().unwrap();
+        assert_eq!(u32::from_be_bytes(*header) as usize, 64 + size);
+        assert_eq!(&rest[..4], b"\xfeSMB");
+        assert!(rest[64..64 + size].iter().all(|&byte| byte == 0xAB));
+        left = &rest[64 + size..];
+    }
+    assert!(!conn.is_disconnected());
+    last.abort();
+}
