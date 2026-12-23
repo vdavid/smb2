@@ -805,9 +805,9 @@ impl Drop for EndsSocketLife {
 /// alone and leaves the connection alive.
 ///
 /// Exits once the socket's [`SocketLife`] ends, so a connection declared dead
-/// lets go of the socket straight away. A frame already being written finishes
-/// (or times out) first; the ones still queued answer `Error::Disconnected`,
-/// and so does one still on its way into a slot reserved earlier.
+/// lets go of the socket straight away. Every frame not fully written by then
+/// answers `Error::Disconnected`: one stuck halfway into the socket, the ones
+/// queued behind it, and one still on its way into a slot reserved earlier.
 async fn writer_loop(
     sender: Arc<dyn TransportSend>,
     mut rx: mpsc::Receiver<WriteJob>,
@@ -850,16 +850,28 @@ async fn write_frames(
         let len = job.bytes.len();
         let started = std::time::Instant::now();
 
-        let result = match deadline {
-            Some(d) => match rt::timeout(d, sender.send(&job.bytes)).await {
-                Ok(r) => r,
-                Err(_) => Err(Error::SendTimeout {
-                    command: job.command,
-                    bytes: len,
-                    waited: job.queued_at.elapsed(),
-                }),
-            },
-            None => sender.send(&job.bytes).await,
+        let sending = async {
+            match deadline {
+                Some(d) => match rt::timeout(d, sender.send(&job.bytes)).await {
+                    Ok(r) => r,
+                    Err(_) => Err(Error::SendTimeout {
+                        command: job.command,
+                        bytes: len,
+                        waited: job.queued_at.elapsed(),
+                    }),
+                },
+                None => sender.send(&job.bytes).await,
+            }
+        };
+        // The write first: one that finished counts as sent, and one that
+        // failed says why, even when the connection died at the same moment.
+        // Otherwise a dead connection has no use for the rest of the frame,
+        // and a socket that takes no more bytes would hold up this caller and
+        // everyone queued behind it. Half a frame does no harm on a socket
+        // that is about to close.
+        let result = match select(pin!(sending), ended.as_mut()).await {
+            Either::Left((result, _)) => result,
+            Either::Right(_) => return,
         };
 
         let wrote_in = started.elapsed();
@@ -11648,6 +11660,43 @@ mod send_path_liveness_tests {
         let (slow, behind) = both.await.expect("task panicked");
         slow.expect("the slow frame went out in the end");
         behind.expect("and so did the one behind it");
+    }
+
+    /// A socket that stopped taking bytes must not hold up anyone once the
+    /// connection is declared dead: not the frame it is stuck on, and not the
+    /// ones behind it. With the send deadline off they waited forever.
+    #[tokio::test]
+    async fn frames_behind_a_stuck_write_fail_as_soon_as_the_connection_is_dead() {
+        let mock = Arc::new(MockTransport::new());
+        let conn = Connection::from_transport(
+            Box::new(StallingSend::new(Arc::clone(&mock), 0)),
+            Box::new(Arc::clone(&mock)),
+            "test-server",
+        );
+        start_a_session(&conn);
+        conn.set_send_timeout(None);
+        let tasks: Vec<_> = (0..3)
+            .map(|_| {
+                let c = conn.clone();
+                tokio::spawn(async move { c.execute(Command::Echo, &EchoRequest, None).await })
+            })
+            .collect();
+        wait_for(|| (conn.send_queue_depth() == 3).then_some(())).await;
+        // The writer has picked the first one up and is stuck in it.
+        let queue = conn.inner.write_tx.lock().unwrap().clone();
+        wait_for(|| (queue.capacity() == WRITE_QUEUE_DEPTH - 2).then_some(())).await;
+        drop(queue);
+
+        conn.mark_dead();
+
+        for task in tasks {
+            let answer = tokio::time::timeout(TOLD_WITHIN, task)
+                .await
+                .expect("a dead connection must not hold its callers")
+                .expect("task panicked");
+            assert!(matches!(answer, Err(Error::Disconnected)), "got {answer:?}");
+        }
+        assert_let_go(conn).await;
     }
 
     /// A caller that goes away before asking leaves nothing behind either.

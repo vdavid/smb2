@@ -112,6 +112,10 @@ The queue takes ownership of the packed frame. WRITE requests borrow their paylo
   ❌ Don't watch `SocketLife` there: it ends before the writer answers a failed write, so `SendFailed` would be lost.
   ❌ Don't add a time limit: slow isn't dead. ❌ Don't take the queue from `inner.write_tx` when settling: a revival
   swaps it.
+- **A dead connection doesn't finish its write.** Once `SocketLife` ends, the writer drops the frame it's writing, so
+  its caller and everyone queued behind it hear `Disconnected` at once and the socket closes. It used to finish the frame
+  first, which on a stuck socket took the whole send deadline, or forever with `set_send_timeout(None)`. The write is
+  polled first, so one that finished still counts as sent and one that failed still says why.
 - **Whole frames only.** `TcpTransport::send` writes a 4-byte length header and then the body. A caller cancelled
   between the two used to leave a header with no body on the wire and every later frame landed inside it — and
   consumers cancel constantly (a user aborting a copy). Queuing the frame as one message makes that unreachable.
