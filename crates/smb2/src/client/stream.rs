@@ -1303,10 +1303,10 @@ impl Drop for FileUpload<'_> {
 /// `abort` does. The CLOSE is queued before the drop returns, behind the
 /// WRITEs the writer already sent and ahead of anything sent on the
 /// connection after, so deleting the partial file right after dropping its
-/// writer finds it closed. Two exceptions: with no credit on hand the CLOSE
-/// goes out a moment later with no such order, and outside any async runtime
-/// in that same case it can't be sent, and the handle stays open until the
-/// session ends. A handle whose session already ended sends nothing.
+/// writer finds it closed. With no credit on hand the CLOSE keeps that place
+/// in line and goes out once there is one; outside any async runtime, the
+/// connection's next request then sends it. A handle whose session already
+/// ended sends nothing.
 ///
 /// The same holds for every type that owns an open handle:
 /// [`FileReader`], [`FileUpload`], [`FileDownload`],

@@ -1940,8 +1940,11 @@ impl Tree {
     /// same frame after the FLUSH (1 round trip), for a server known to take
     /// that. Whatever that chain leaves open still gets a standalone CLOSE.
     ///
-    /// Dropping the future after the first frame leaves the handle open until
-    /// the session ends, as with any multi-round-trip write.
+    /// Dropping the future after the first frame doesn't leave the handle open:
+    /// a CLOSE goes out once the server has answered the frame. The file itself
+    /// stays, whole or not. The one exception is a drop while the standalone
+    /// CLOSE is still waiting to be sent (no credit on hand, say): it isn't sent
+    /// again, and the handle stays open until the session ends.
     ///
     /// Creates the file, or REPLACES whatever holds the name (`FileOverwriteIf`).
     /// When the name must be new, use
@@ -9617,6 +9620,27 @@ mod tests {
             mock.queue_response(build_create_response(FID, 0));
             settle(&mock).await;
             assert!(closes(&mock).is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_small_write_dropped_before_its_answer_closes_its_handle() {
+            let mock = Arc::new(MockTransport::new());
+            let mut conn = setup_connection(&mock);
+            let tree = tree();
+            let write = tree.write_file_compound(&mut conn, "a.txt", b"abc");
+            let dropped = tokio::time::timeout(Duration::from_millis(50), write).await;
+            assert!(
+                dropped.is_err(),
+                "nothing was queued, so the write can't finish"
+            );
+            assert_eq!(mock.sent_count(), 1);
+
+            mock.queue_response(build_compound_response_frame(&[
+                build_create_response(FID, 0),
+                build_write_response(3),
+                build_flush_response(),
+            ]));
+            wait_until(|| closes(&mock) == vec![FID]).await;
         }
 
         /// A server may answer a compound's parts in separate frames, so the
