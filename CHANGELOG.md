@@ -5,7 +5,9 @@ All notable changes to smb2 will be documented in this file.
 The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/), and we use
 [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.45.2] - 2026-12-23
+
+Fixes for connections that were given up, and requests that failed, although the server was fine: during big uploads on slow links, after sleep, or in the moment the last credit came back. A server that's really gone is still noticed after 30 seconds in most cases. Some cases are left, see the notes below. The CLI gets all of the fixes in 0.9.5.
 
 ### Added
 
@@ -14,10 +16,18 @@ The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- **A busy connection is no longer declared dead because the crate's own probe never got out** ([#67](https://github.com/vdavid/smb2/issues/67)). After 30 seconds of silence, a request failed with `Error::ServerUnresponsive` and took the connection down, even if the probe that asks the server for a sign of life was still waiting behind your upload. Such a request now waits as long as data keeps leaving, for at most 3 minutes, and a probe that gets out late has its 5 seconds to be answered. A dead server is still noticed after 30 seconds. One that takes your data but never answers can take longer, up to those 3 minutes. A server that stops reading altogether, say because it waits for a slow disk, still looks dead and still loses the connection.
-- **The send timeout no longer cuts off a frame that's still going out.** On a slow link, a big write had 20 seconds to leave as a whole, or the connection was torn down. It now gets more time while the socket keeps taking bytes or the server keeps answering, up to six times the timeout (2 minutes). If neither happens, it still fails after the same 20 seconds at most. On macOS, writes too big for the link to move in about 15 seconds can still fail (2 MiB at 100 KB/s, say); the default 512 KiB ones are fine there too.
+- **A busy connection is no longer declared dead because the crate's own probe never got out** ([#67](https://github.com/vdavid/smb2/issues/67)). After 30 seconds of silence, a request failed with `Error::ServerUnresponsive` and took the connection down, even if the probe that asks the server for a sign of life was still waiting behind your upload. Such a request now waits as long as data keeps leaving, for at most 3 minutes, and a probe that gets out late has its 5 seconds to be answered. A dead server is still noticed after 30 seconds. One that takes your data but never answers can take longer, up to those 3 minutes.
+- **The send timeout no longer cuts off a frame that's still going out.** On a slow link, a big write had 20 seconds to leave as a whole, or the connection was torn down. It now gets more time while the socket keeps taking bytes or the server keeps answering, up to six times the timeout (2 minutes by default, or six times what you gave `set_send_timeout`). If neither happens, it still fails after the same 20 seconds at most.
 - **Waking from sleep no longer fails a half-sent write at once.** The time asleep counted toward its send timeout on systems whose clock runs on during sleep. If the connection didn't survive the sleep, the write now fails up to 20 seconds after waking.
-- **A request no longer fails with `Error::CreditStarvation` when its credit is there or about to come back** ([#81](https://github.com/vdavid/smb2/issues/81)). With all credits in use, a request could give up in the moment the last answer came in, or while the credit was with another request that hadn't gone out yet. It now waits for it. If it was the CLOSE of a dropped handle, the file stayed open on the server until the session ended. When no credit can come any more, it still fails at once.
+- **A request no longer fails with `Error::CreditStarvation` when its credit is there or about to come back** ([#81](https://github.com/vdavid/smb2/issues/81)). With all credits in use, a request could give up in the moment the last answer came in, or while the credit was with another request that hadn't gone out yet. It now waits for it. If it was the CLOSE of a dropped handle, the file stayed open on the server until the session ended. When no credit can come any more, it still fails right away.
+
+### Notes
+
+What can still go wrong with a server that's fine. None of it is new in this release:
+
+- **A server that stops reading altogether still loses the connection**, say one that waits longer than 20 to 30 seconds for a slow disk. From the client it looks the same as a dead one. That part of [#67](https://github.com/vdavid/smb2/issues/67) is still open.
+- **On macOS, writes too big for the link to move in about 15 seconds can still end the connection**, after 20 seconds: 2 MiB at 100 KB/s, say. The default 512 KiB ones got through at that speed. If you set a bigger chunk size, keep it small for slow links.
+- **A request waiting for a credit when the computer goes to sleep can fail with `Error::CreditStarvation` right after waking**, on systems whose clock runs on during sleep. It was never sent, so it's safe to retry.
 
 ## [0.45.1] - 2026-12-23
 
