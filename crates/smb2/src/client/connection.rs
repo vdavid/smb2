@@ -380,7 +380,7 @@ const CREDIT_STARVATION_RECHECK: Duration = Duration::from_millis(250);
 pub(crate) const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long one frame may take to reach the socket before its caller gives up
-/// with [`Error::SendTimeout`], unless the socket still takes bytes: see
+/// with [`Error::SendTimeout`], unless the link shows that it works: see
 /// [`send_in_time`].
 ///
 /// This bounds getting ONTO the wire, which no other deadline in the crate
@@ -1098,9 +1098,14 @@ async fn write_frames(
 /// time to give up on the socket.
 ///
 /// A frame gets `limit` whatever happens. Past that it gets more only while
-/// the socket [still takes bytes](Inner::drain_window), and
+/// the link shows it works: the socket took a byte lately
+/// ([`Inner::drain_window`]), or the server said something. And
 /// [`ALIVE_DEADLINE_FACTOR`] times `limit` in all: a socket taking a byte now
 /// and then would otherwise hold its caller for good.
+///
+/// ❌ The socket alone isn't enough. macOS can take 4 MiB at once and then
+/// nothing until most of it is delivered, 40 s at 100 KB/s, while the server
+/// answers one WRITE after another.
 async fn send_in_time(
     inner: &Inner,
     outbound: &Outbound,
@@ -1118,14 +1123,18 @@ async fn send_in_time(
         // Before the clocks are read: time this process spent asleep isn't
         // the socket's.
         inner.forgive_scheduling_stall();
+        let heard = inner.last_heard();
         let clocks = outbound.clocks();
         let age = rt::since(clocks.writing?.started_at);
         let by_frame = limit.saturating_sub(age);
-        let by_bytes = clocks
+        // A transport without byte counts keeps its plain timeout per frame.
+        let heard = heard.filter(|_| !outbound.whole_frames_only);
+        let by_link = clocks
             .last_byte_at
+            .max(heard)
             .map_or(Duration::ZERO, |at| patience.saturating_sub(rt::since(at)));
         let ceiling = limit.saturating_mul(ALIVE_DEADLINE_FACTOR);
-        left = by_frame.max(by_bytes).min(ceiling.saturating_sub(age));
+        left = by_frame.max(by_link).min(ceiling.saturating_sub(age));
         if left.is_zero() {
             return None;
         }
@@ -1220,7 +1229,8 @@ enum SendSide {
     /// slow link explains the gap. A deep queue here is the link being slow,
     /// which is the transfer working.
     Draining,
-    /// The socket has taken nothing for longer than the send timeout. Whatever is wrong is on our side of the wire.
+    /// The socket has taken nothing for longer than the send timeout, and the
+    /// server has said nothing either.
     Stalled,
 }
 
@@ -2938,8 +2948,12 @@ impl Inner {
     /// stuck socket doesn't move. A transport that can't see inside a frame
     /// moves it only once per whole frame, which is why the verdict needs
     /// [`stall_tolerance`] rather than "did it move since last time".
+    ///
+    /// A server that said something meanwhile rules a stall out, as it does
+    /// for [`send_in_time`].
     fn observe_send_side(&self, now: Instant, tolerance: Duration) -> SendSideReading {
         let taken = self.outbound().progress.snapshot().bytes;
+        let heard = self.last_heard();
         let mut progress = self.send_progress.lock().unwrap();
         if taken != progress.bytes_taken {
             progress.bytes_taken = taken;
@@ -2948,8 +2962,9 @@ impl Inner {
         let silent_for = now.saturating_duration_since(progress.last_progress);
         let window = now.saturating_duration_since(progress.last_sweep);
         progress.last_sweep = now;
+        let server_talks = heard.is_some_and(|at| now.saturating_duration_since(at) < tolerance);
         SendSideReading {
-            state: if silent_for >= tolerance {
+            state: if silent_for >= tolerance && !server_talks {
                 SendSide::Stalled
             } else {
                 SendSide::Draining
@@ -6477,6 +6492,11 @@ impl Connection {
     /// This is what keeps a server that stops answering while its TCP socket
     /// stays open from hanging a caller forever. Pass `None` only if your
     /// application imposes its own deadline.
+    ///
+    /// With the [keepalive](Self::set_keepalive) on, a request gets up to six
+    /// times this value (three minutes) in two cases: the server still answers
+    /// on this connection, or nobody could ask it yet, because the probe waits
+    /// behind an upload that's still going out.
     pub fn set_response_timeout(&self, after: Option<Duration>) {
         *self.inner.response_timeout.lock().unwrap() = after;
     }
@@ -6490,13 +6510,12 @@ impl Connection {
     /// How long one frame may take to reach the socket before its caller
     /// gives up with [`Error::SendTimeout`], or `None` to wait indefinitely.
     ///
-    /// Defaults to 20 s. Past it, a frame gets more time only while the socket
-    /// still takes bytes, and six times this value (two minutes) at most.
-    /// "Still takes bytes" means it accepted at least one within the last
-    /// three [keepalive](Self::set_keepalive) intervals (15 s), or within
-    /// this timeout if that's shorter. A custom transport has to publish its
-    /// byte counts for that
-    /// ([`TransportSend::send_progress`]);
+    /// Defaults to 20 s. Past it, a frame gets more time only while the link
+    /// shows that it works, and six times this value (two minutes) at most.
+    /// It works if the socket took a byte or the server said something within
+    /// the last three [keepalive](Self::set_keepalive) intervals (15 s), or
+    /// within this timeout if that's shorter. A custom transport has to
+    /// publish its byte counts for that ([`TransportSend::send_progress`]);
     /// without them, this is the limit for each whole frame.
     ///
     /// This bounds getting ONTO the wire, which
@@ -10075,6 +10094,33 @@ mod tests {
             SendSide::Draining,
             "one frame getting out clears the verdict"
         );
+    }
+
+    /// A socket that takes nothing while its buffer drains isn't a wedge as
+    /// long as the server answers: the send timeout tolerates it too.
+    #[tokio::test]
+    async fn a_send_side_with_a_talking_server_is_not_called_stalled() {
+        let mock = Arc::new(MockTransport::new());
+        let conn = Connection::from_transport(
+            Box::new(mock.clone()),
+            Box::new(mock.clone()),
+            "test-server",
+        );
+        let tolerance = Duration::from_secs(20);
+        let t0 = Instant::now();
+        conn.inner.outbound().progress.record(1024);
+        conn.inner.observe_send_side(t0, tolerance);
+
+        *conn.inner.last_frame_at.lock().unwrap() = Some(t0 + Duration::from_secs(20));
+        let talking = conn
+            .inner
+            .observe_send_side(t0 + Duration::from_secs(30), tolerance);
+        let silent = conn
+            .inner
+            .observe_send_side(t0 + Duration::from_secs(40), tolerance);
+
+        assert_eq!(talking.state, SendSide::Draining);
+        assert_eq!(silent.state, SendSide::Stalled);
     }
 
     /// A link too slow to finish a frame between two sweeps is NOT a wedge.

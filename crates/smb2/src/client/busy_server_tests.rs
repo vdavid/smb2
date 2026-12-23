@@ -483,6 +483,66 @@ async fn a_frame_that_only_trickles_out_ends_after_six_send_timeouts() {
     assert_took(took, 120, 121);
 }
 
+/// The operating system can swallow megabytes at once and then take nothing
+/// for as long as it needs to deliver them (macOS, 4 MiB, 40 s at 100 KB/s).
+/// The answers to what it does deliver say that the link works.
+#[tokio::test(start_paused = true)]
+async fn a_full_socket_buffer_is_not_a_stuck_socket_while_the_server_answers() {
+    let socket = Socket::new();
+    let conn = socket.connect();
+    let buffered: Vec<_> = (0..4).map(|_| write_of(&conn, 1000 * KIB)).collect();
+    sleep(Duration::from_secs(1)).await;
+    socket.stick();
+    let waiting = write_of(&conn, 1000 * KIB);
+
+    for (id, _) in socket.taken(Command::Write) {
+        sleep(Duration::from_secs(10)).await;
+        socket.answer(Command::Write, id);
+    }
+    sleep(Duration::from_secs(1)).await;
+    for write in buffered {
+        let (result, _) = end_of(write).await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    // And then the server dies: 15 s after its last word, that's that.
+    let (result, took) = end_of(waiting).await;
+    assert!(
+        matches!(result, Err(Error::SendTimeout { .. })),
+        "{result:?}"
+    );
+    assert_took(took, 54, 57);
+}
+
+/// Answers buy a stuck frame time, and no more than bytes would.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_answers_but_takes_nothing_ends_after_six_send_timeouts() {
+    let socket = Socket::new();
+    let conn = socket.connect();
+    let _asked: Vec<_> = (0..30).map(|_| write_of(&conn, KIB)).collect();
+    sleep(Duration::from_secs(1)).await;
+    socket.stick();
+    let stuck = write_of(&conn, 1000 * KIB);
+    let answering = {
+        let socket = Arc::clone(&socket);
+        tokio::spawn(async move {
+            for (id, _) in socket.taken(Command::Write) {
+                sleep(Duration::from_secs(5)).await;
+                socket.answer(Command::Write, id);
+            }
+        })
+    };
+
+    let (result, took) = end_of(stuck).await;
+
+    assert!(
+        matches!(result, Err(Error::SendTimeout { .. })),
+        "{result:?}"
+    );
+    assert_took(took, 120, 121);
+    answering.abort();
+}
+
 /// A transport that can't see inside a frame keeps the timeout it had.
 #[tokio::test(start_paused = true)]
 async fn without_byte_counts_the_send_timeout_is_per_frame() {

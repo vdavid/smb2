@@ -35,7 +35,8 @@ pub trait TransportSend: Send + Sync {
     ///
     /// A connection asks once, when it takes the transport over. The counts
     /// tell it a slow link from a stuck one: with them, a frame may take
-    /// longer than the send timeout as long as bytes keep leaving. A transport
+    /// longer than the send timeout as long as bytes keep leaving or the
+    /// server keeps answering. A transport
     /// that returns `None` gets the send timeout per whole frame.
     ///
     /// Return the same `Arc` every time, and if this wraps another transport,

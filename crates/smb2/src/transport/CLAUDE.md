@@ -60,7 +60,8 @@ time into its liveness clock; see `client/CLAUDE.md` § Liveness for why that is
 `TransportSend::send_progress`. The connection reads it to tell a slow link from a stuck one, for the send timeout and
 the liveness verdict (`client/LIVENESS.md`).
 
-- **It counts what the operating system accepted**, not what the server received.
+- **It counts what the operating system accepted**, not what the server received. ❌ And a pause doesn't prove a stuck
+  socket: macOS took 4 MiB of an upload at once, then nothing for 40 s while a 100 KB/s link delivered it (2026-12-23).
 - **A write is offered at most 256 KiB** (`WRITE_CHUNK`): Windows takes a non-blocking write whole while its buffer has
   any room, so one big write would be followed by a long nothing on a link that's working.
 - ❌ **The `Arc<T>` blanket impl must forward it**, for the same reason as `receive_progress`.

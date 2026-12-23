@@ -306,7 +306,7 @@ discover a new pitfall that involves 2+ modules, add it to this list.
     accepting writes while TCP stayed `ESTABLISHED` was invisible to all of them: a 2026-08-01 Cmdr wedge sat frozen 40
     minutes with ~700 requests registered as in-flight and zero bytes sent, and neither the response deadline nor the
     credit bound could fire because both live downstream of the send. The writer task times each frame out
-    (`Error::SendTimeout`, 20 s default, longer only while the socket still takes bytes) and tears the connection down, because a write abandoned partway leaves half a
+    (`Error::SendTimeout`, 20 s default, longer only while the socket still takes bytes or the server still answers) and tears the connection down, because a write abandoned partway leaves half a
     frame on the wire. Handing over whole frames also removes a second hazard: a caller cancelled between
     `TcpTransport::send`'s length-header write and its body write used to desynchronize the stream permanently, and
     consumers cancel routinely. The wait for the writer's ack ends when the writer does, not only when it answers: a queue

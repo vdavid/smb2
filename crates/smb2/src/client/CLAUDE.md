@@ -83,8 +83,8 @@ for the writer task's ack; `writer_loop` owns the transport's write half and is 
 The queue takes ownership of the packed frame. WRITE requests borrow their payload until it is packed into that frame.
 
 - **Bounded.** Each frame gets `set_send_timeout` (20 s default) to reach the socket, more only while the socket still
-  takes bytes, and six times that in all; then `Error::SendTimeout` and the connection is torn down (`send_in_time`;
-  what counts as "still takes bytes": `LIVENESS.md`). The counts come from `TransportSend::send_progress`, held per
+  takes bytes or the server still answers, and six times that in all; then `Error::SendTimeout` and the connection is torn down (`send_in_time`;
+  what counts, and why bytes alone don't do: `LIVENESS.md`). The counts come from `TransportSend::send_progress`, held per
   socket in `Outbound`, so an old writer can't mark a revived connection's. Nothing else in this crate bounds this: the response deadline and the credit deadline both
   start once the server has been asked, so a socket that stops accepting writes is invisible to them. That is exactly
   how a 2026-08-01 Cmdr wedge sat frozen for 40 minutes with ~700 requests "in flight" and zero bytes on the wire.

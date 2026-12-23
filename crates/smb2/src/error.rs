@@ -744,8 +744,8 @@ pub enum Error {
     /// zero bytes on the wire.
     ///
     /// A slow link isn't enough for it: past the send timeout, a frame gets
-    /// more time as long as the socket still takes bytes, up to six times the
-    /// timeout.
+    /// more time as long as the socket still takes bytes or the server still
+    /// answers, up to six times the timeout.
     ///
     /// The connection is torn down when this fires: a write abandoned partway
     /// leaves half a frame on the wire, so the stream can't be trusted again.

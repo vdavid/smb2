@@ -193,7 +193,9 @@ pub struct FrameProgress {
 /// server read, or even one that reached its machine: the operating system
 /// buffers up to a few megabytes. But once that buffer is full, it takes more
 /// only as the other end takes some off it, so a socket still accepting bytes
-/// under a backlog has someone on the other end.
+/// under a backlog has someone on the other end. It doesn't work the other way
+/// round: macOS can take 4 MiB at once and then nothing until most of it is
+/// delivered, so a pause isn't proof of a stuck socket.
 #[derive(Debug)]
 pub struct SendProgress {
     clock: ByteClock,
