@@ -25,6 +25,7 @@ The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/),
 - **An oplock break from before a reconnect is no longer acknowledged on the new connection**, where the same IDs can belong to another open file. It only concerned files opened with a durable handle.
 - **A panic in a background task no longer leaves a connection nothing can revive.** It takes a bug in your own `TransportSend` or `TransportReceive`, or in this crate. The connection now counts as disconnected and tells its waiting requests at once, so a reconnect works.
 - **A reconnect can no longer come back dead for good.** When one task declared the connection dead and another reconnected it in the same instant, the rest of the first task's teardown could hit the new session. Every request then failed with `Error::Disconnected`, while `is_disconnected()` said `false` and `reconnect_if_needed` did nothing.
+- **A reconnect during a tree connect can't skip the downgrade check.** Below SMB 3.1.1, the first tree connect checks that nobody tampered with the negotiation. If another task reconnected just as the answer came in, that answer counted for the new connection, which then never got its own check. A failed check could bring the new connection down as well.
 
 ## [0.45.0] - 2026-12-23
 

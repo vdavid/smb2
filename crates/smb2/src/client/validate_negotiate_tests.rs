@@ -370,3 +370,101 @@ async fn on_an_encrypting_share_the_validation_goes_out_encrypted() {
     assert_eq!(&validation[..4], b"\xFDSMB", "encrypted on the wire");
     assert!(!conn.is_disconnected());
 }
+
+/// Bring `conn` back the way a reconnect does, on a session that signs like
+/// the first one, and return its server.
+async fn revive(conn: &Connection) -> Arc<MockTransport> {
+    use crate::client::connection::SessionReviver;
+    use crate::transport::{TransportReceive, TransportSend};
+
+    struct Reviver {
+        params: NegotiatedParams,
+        mock: Arc<MockTransport>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionReviver for Reviver {
+        async fn dial(&self) -> crate::Result<(Box<dyn TransportSend>, Box<dyn TransportReceive>)> {
+            Ok((
+                Box::new(Arc::clone(&self.mock)),
+                Box::new(Arc::clone(&self.mock)),
+            ))
+        }
+
+        async fn reauthenticate(&self, conn: &mut Connection) -> crate::Result<()> {
+            conn.set_test_params(self.params.clone());
+            conn.set_session_id(SESSION);
+            conn.activate_signing(KEY.to_vec(), SigningAlgorithm::AesCmac);
+            conn.set_credits(512);
+            Ok(())
+        }
+    }
+
+    let mock = Arc::new(MockTransport::new());
+    mock.enable_auto_rewrite_msg_id();
+    conn.set_reviver(Some(Arc::new(Reviver {
+        params: conn.params().unwrap(),
+        mock: Arc::clone(&mock),
+    })));
+    conn.mark_dead();
+    conn.reconnect_if_needed().await.expect("the revival");
+    mock
+}
+
+/// What a validation learned is about the socket it ran on. When a reconnect
+/// gets there before the caller hears the answer, that answer must neither
+/// vouch for the new negotiation nor bring the new connection down.
+#[tokio::test]
+async fn an_answer_heard_after_a_reconnect_says_nothing_about_the_new_connection() {
+    let mut tampered = genuine();
+    tampered.dialect = 0x0210;
+    let answers = [
+        ("a match", Some(genuine())),
+        ("a mismatch", Some(tampered)),
+        ("a lost connection", None),
+    ];
+    for (what, answer) in answers {
+        let (mock, mut conn) = connection(Dialect::Smb3_0_2, true);
+        mock.queue_response(tree_connected(0));
+        let mut first = conn.clone();
+        let mut connecting = Box::pin(connect(&mut first));
+        while mock.sent_count() < 2 {
+            assert!(futures_util::poll!(connecting.as_mut()).is_pending());
+            tokio::task::yield_now().await;
+        }
+        // The answer lands, and the reconnect comes before the caller's turn.
+        if let Some(answer) = answer {
+            // The caller waits for the write to be acknowledged first.
+            tokio::task::yield_now().await;
+            assert!(futures_util::poll!(connecting.as_mut()).is_pending());
+            mock.queue_response(signed(ioctl_answer(NtStatus::SUCCESS, Some(answer)), 1));
+            while !conn.outstanding_requests().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        }
+        let revived = revive(&conn).await;
+        let result = connecting.await;
+
+        assert!(
+            !conn.is_disconnected(),
+            "{what}: the new connection is fine"
+        );
+        match (what, result) {
+            ("a mismatch", Err(Error::NegotiateValidationFailed { .. })) => {}
+            // Whoever reconnected closed that socket, not a server that found
+            // a mismatch: worth another try, and no alarm.
+            ("a lost connection", Err(e)) => assert!(e.is_retryable(), "{what}: got {e:?}"),
+            ("a match", _) => {}
+            (_, result) => panic!("{what}: got {result:?}"),
+        }
+
+        // The new connection still has its own negotiation to prove.
+        revived.queue_response(tree_connected(0));
+        revived.queue_response(signed(ioctl_answer(NtStatus::SUCCESS, Some(genuine())), 1));
+        tokio::time::timeout(std::time::Duration::from_secs(5), connect(&mut conn))
+            .await
+            .unwrap_or_else(|_| panic!("{what}: the new session never answered"))
+            .expect("the new session connects");
+        assert_eq!(revived.sent_count(), 2, "{what}: it has to ask again");
+    }
+}

@@ -3721,7 +3721,22 @@ impl Connection {
     /// be had: a guest or anonymous session doesn't sign, so validation waits
     /// for a session that does. Every failure tears the connection down and
     /// returns [`Error::NegotiateValidationFailed`].
+    ///
+    /// The verdict is about the socket it was reached on, and a reconnect can
+    /// come before the caller hears it. ❌ So nothing here touches the
+    /// connection without checking that socket's life: the new negotiation
+    /// has its own proof to give, and marking it validated on the old one's
+    /// answer would let a downgraded one through.
     pub(crate) async fn validate_negotiate(&self, tree_id: TreeId) -> Result<()> {
+        // Before anything else is read, so all of it is this socket's.
+        let life = self.inner.socket_life.lock().unwrap().clone();
+        let validated = || {
+            if let Some(_waiters) = self.inner.waiters_of(&life) {
+                self.inner
+                    .negotiate_validated
+                    .store(true, Ordering::Release);
+            }
+        };
         if self.inner.negotiate_validated.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -3729,9 +3744,7 @@ impl Connection {
             return Ok(());
         };
         if params.dialect == Dialect::Smb3_1_1 {
-            self.inner
-                .negotiate_validated
-                .store(true, Ordering::Release);
+            validated();
             return Ok(());
         }
         if !self.inner.crypto.lock().unwrap().should_sign {
@@ -3761,6 +3774,11 @@ impl Connection {
             // An answer that fails its signature check is exactly what a
             // forged one looks like (§ 3.2.5.14.12: terminate).
             Err(e @ Error::SignatureInvalid { .. }) => Err(format!("the response {e}")),
+            // Whoever reconnected closed that socket, so this says nothing
+            // about the server. The new connection has to validate anyway.
+            Err(Error::Disconnected) if !self.pinned_session_is_current() => {
+                return Err(Error::Disconnected)
+            }
             // A server that finds a mismatch terminates the connection
             // (§ 3.3.5.15.12), which is how Samba answers a rewritten NEGOTIATE.
             Err(Error::Disconnected) => {
@@ -3770,9 +3788,7 @@ impl Connection {
         };
         match verdict {
             Ok(()) => {
-                self.inner
-                    .negotiate_validated
-                    .store(true, Ordering::Release);
+                validated();
                 Ok(())
             }
             Err(reason) => {
@@ -3780,7 +3796,7 @@ impl Connection {
                     "negotiate: validation failed, dropping the connection: {reason} server={:?}",
                     self.inner.server_name
                 );
-                self.mark_dead();
+                fail_socket(&self.inner, &life, &Error::Disconnected);
                 Err(Error::NegotiateValidationFailed { reason })
             }
         }
