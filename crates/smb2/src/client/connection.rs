@@ -29,6 +29,9 @@ use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 /// hit: three requests appear to have gone unanswered while small operations on
 /// the same connection kept flowing, and nothing recorded enough to confirm it.
 struct Waiter {
+    /// Which registration this is, never repeated on a connection. A
+    /// `MessageId` is: it restarts with every revival.
+    serial: u64,
     tx: oneshot::Sender<Routed>,
     command: Command,
     /// When the waiter was inserted, which is BEFORE the bytes reach the
@@ -95,6 +98,9 @@ pub(crate) struct WaiterGuard {
     /// counter has moved on, and a `MessageId` means nothing outside the
     /// session that issued it.
     generation: u64,
+    /// The [`Waiter`]'s own `serial`, so this guard can only ever deregister
+    /// the waiter it registered.
+    serial: u64,
     /// Taken when the response is claimed; `None` afterwards so `Drop` knows
     /// there is nothing left to clean up.
     rx: Option<oneshot::Receiver<Routed>>,
@@ -199,8 +205,26 @@ impl WaiterGuard {
             Some(_) => self.orphan = None,
             None => {}
         }
-        self.inner.waiters.lock().unwrap().remove(&self.msg_id);
-        trace!("remove_waiter: msg_id={}", self.msg_id.0);
+        self.deregister();
+    }
+
+    /// Take this request out of the waiters map, if it's still there. `true`
+    /// when it was.
+    ///
+    /// ❌ Never remove by `MessageId` alone: a revival restarts them, so a
+    /// guard that outlived its session (a download holding its read-ahead)
+    /// would throw out the new session's request with the same id, and that
+    /// one's caller would hear `Disconnected` on a healthy connection.
+    fn deregister(&self) -> bool {
+        let mut waiters = self.inner.waiters.lock().unwrap();
+        let ours = waiters
+            .get(&self.msg_id)
+            .is_some_and(|w| w.serial == self.serial);
+        if ours {
+            waiters.remove(&self.msg_id);
+            trace!("deregister: msg_id={}", self.msg_id.0);
+        }
+        ours
     }
 
     /// The id this guard is holding a slot for.
@@ -258,24 +282,19 @@ impl WaiterGuard {
 
 impl Drop for WaiterGuard {
     fn drop(&mut self) {
+        // Not once a revival has passed: the open went with its session, and
+        // the notes are filed by MessageId, so touching one now could take or
+        // replace the note of a live request with the same id.
+        let current = self.generation == self.inner.revivals.load(Ordering::Acquire);
         // Recorded BEFORE the map entry goes, so a response routed in
         // between finds it; see `Inner::take_orphaned_open`.
-        let orphan = self.orphan.take();
+        let orphan = self.orphan.take().filter(|_| current);
         if let Some(open) = orphan.filter(|_| !self.orphan_noted) {
             self.inner.remember_orphaned_open(self.msg_id, open);
         }
         // Routing removes the entry when the response lands, and the response
         // deadline removes it when it gives up, so this is usually a no-op.
-        // It is idempotent by design: MessageIds are never reused, so a late
-        // removal can't evict somebody else's waiter.
-        if self
-            .inner
-            .waiters
-            .lock()
-            .unwrap()
-            .remove(&self.msg_id)
-            .is_some()
-        {
+        if self.deregister() {
             let mut abandoned = self.inner.abandoned.lock().unwrap();
             if abandoned.len() >= ABANDONED_ID_MEMORY {
                 abandoned.pop_front();
@@ -2080,6 +2099,9 @@ struct Inner {
     credits: CreditPool,
     /// Next message id to allocate. Incremented by caller on send.
     next_message_id: AtomicU64,
+    /// Next [`Waiter::serial`]. Unlike the message ids, a revival doesn't
+    /// restart it.
+    next_waiter_serial: AtomicU64,
     /// Crypto state for signing / encryption.
     crypto: StdMutex<CryptoState>,
     /// Set to true when the receiver task exits (transport error / EOF).
@@ -2424,6 +2446,7 @@ impl Inner {
             long_poll_refresh: StdMutex::new(Some(LONG_POLL_REFRESH)),
             credits: CreditPool::new(),
             next_message_id: AtomicU64::new(0),
+            next_waiter_serial: AtomicU64::new(0),
             crypto: StdMutex::new(CryptoState::new()),
             disconnected: AtomicBool::new(false),
             write_tx: StdMutex::new(write_tx),
@@ -4460,7 +4483,7 @@ impl Connection {
                             return self.await_response(guard, command).await;
                         }
                         Err(e) => {
-                            self.remove_waiter(msg_id);
+                            guard.deregister();
                             return Err(e);
                         }
                     }
@@ -4471,7 +4494,7 @@ impl Connection {
 
         let wire_len = wire_bytes.len();
         if let Err(e) = self.inner.send_and_count(wire_bytes, command).await {
-            self.remove_waiter(msg_id);
+            guard.deregister();
             return Err(e);
         }
         reservation.commit();
@@ -5376,9 +5399,14 @@ impl Connection {
         }
         let (tx, rx) = oneshot::channel();
         let now = std::time::Instant::now();
+        let serial = self
+            .inner
+            .next_waiter_serial
+            .fetch_add(1, Ordering::Relaxed);
         waiters.insert(
             msg_id,
             Waiter {
+                serial,
                 tx,
                 command,
                 registered_at: now,
@@ -5392,6 +5420,7 @@ impl Connection {
             inner: Arc::clone(&self.inner),
             msg_id,
             generation: self.inner.revivals.load(Ordering::Acquire),
+            serial,
             rx: Some(rx),
             landed: None,
             arrived_at: None,
@@ -5761,7 +5790,7 @@ impl Connection {
             if let Some(quiet) =
                 budget.and_then(|b| self.inner.unresponsive_for().filter(|q| *q >= b))
             {
-                self.remove_waiter(msg_id);
+                guard.deregister();
                 self.inner
                     .metrics
                     .response_timeouts
@@ -6514,12 +6543,6 @@ impl Connection {
         if let Some(observer) = observer {
             observer(event);
         }
-    }
-
-    /// Remove a waiter from the map (used on send error).
-    fn remove_waiter(&self, msg_id: MessageId) {
-        self.inner.waiters.lock().unwrap().remove(&msg_id);
-        trace!("remove_waiter: msg_id={}", msg_id.0);
     }
 
     #[cfg(test)]
@@ -11187,6 +11210,105 @@ mod send_path_liveness_tests {
                 "got {other:?}"
             );
         }
+    }
+
+    /// A connection whose requests go out as a session's would.
+    fn connection_with_a_session(mock: &Arc<MockTransport>) -> Connection {
+        let conn = Connection::from_transport(
+            Box::new(Arc::clone(mock)),
+            Box::new(Arc::clone(mock)),
+            "test-server",
+        );
+        start_a_session(&conn);
+        conn
+    }
+
+    fn start_a_session(conn: &Connection) {
+        conn.set_credits(64);
+        conn.inner.crypto.lock().unwrap().session_id = SessionId(0xBEEF);
+    }
+
+    /// Bring `conn` back on `mock`, the way a whole revival leaves it.
+    fn revive_on(conn: &Connection, mock: &Arc<MockTransport>) {
+        conn.install_transport(Box::new(Arc::clone(mock)), Box::new(Arc::clone(mock)));
+        start_a_session(conn);
+        conn.inner.revivals.fetch_add(1, Ordering::Release);
+    }
+
+    fn response_header(command: Command, msg_id: MessageId) -> Header {
+        let mut h = Header::new_request(command);
+        h.flags.set_response();
+        h.message_id = msg_id;
+        h.credits = 1;
+        h
+    }
+
+    fn echo_response(msg_id: MessageId) -> Vec<u8> {
+        pack_message(
+            &response_header(Command::Echo, msg_id),
+            &crate::msg::echo::EchoResponse,
+        )
+    }
+
+    /// MessageIds restart with every revival, so a request the dead session
+    /// left behind shares its id with a live one. Letting go of the old one
+    /// (a consumer dropping a download it had read ahead on) deregistered the
+    /// new one, which then failed with `Disconnected` on a healthy connection.
+    #[tokio::test]
+    async fn dropping_a_dead_sessions_request_leaves_the_new_sessions_alone() {
+        let conn = connection_with_a_session(&Arc::new(MockTransport::new()));
+        let old = conn
+            .dispatch(Command::Echo, &EchoRequest, None)
+            .await
+            .unwrap();
+
+        let mock = Arc::new(MockTransport::new());
+        revive_on(&conn, &mock);
+        let mut new = conn
+            .dispatch(Command::Echo, &EchoRequest, None)
+            .await
+            .unwrap();
+        assert_eq!(old.msg_id(), new.msg_id(), "or this proves nothing");
+
+        drop(old);
+
+        assert_eq!(conn.outstanding_requests().len(), 1);
+        mock.queue_response(echo_response(new.msg_id()));
+        tokio::time::timeout(Duration::from_secs(5), new.recv())
+            .await
+            .expect("the answer is on the wire")
+            .expect("the new session's request is untouched");
+    }
+
+    /// The same clash for an abandoned CREATE: the note that gets its handle
+    /// closed is filed under the MessageId too, so a dead session's guard took
+    /// a live one's note, and that handle stayed open until the session ended.
+    #[tokio::test]
+    async fn dropping_a_dead_sessions_create_still_closes_the_new_sessions_abandoned_one() {
+        let conn = connection_with_a_session(&Arc::new(MockTransport::new()));
+        let create = || conn.dispatch(Command::Create, &EchoRequest, Some(TreeId(1)));
+        let old = create().await.unwrap();
+
+        let mock = Arc::new(MockTransport::new());
+        revive_on(&conn, &mock);
+        let new = create().await.unwrap();
+        let msg_id = new.msg_id();
+        assert_eq!(old.msg_id(), msg_id, "or this proves nothing");
+
+        drop(new);
+        drop(old);
+        mock.queue_response(crate::client::test_helpers::build_create_response(
+            FileId {
+                persistent: 1,
+                volatile: 2,
+            },
+            0,
+        ));
+
+        wait_for(|| (mock.sent_count() == 2).then_some(())).await;
+        let close = mock.sent_message(1).unwrap();
+        let header = Header::unpack(&mut ReadCursor::new(&close)).unwrap();
+        assert_eq!(header.command, Command::Close);
     }
 
     /// A request queued from `Drop` that finds the writer's queue full sends
