@@ -6498,9 +6498,9 @@ impl Connection {
         warn!(
             "the server has put nothing on the wire for {:?} while work was outstanding; declaring \
              the session dead (waiting on cmd={:?}, msg_id={}) and failing {} other waiter(s). \
-             Evidence: {evidence}. Reconnecting is the recovery and it is automatic; if this \
-             repeats against one server, it is wedging sessions or too busy to answer, so check \
-             its load, its SMB service, and the path to it",
+             Evidence: {evidence}. Reconnecting is the recovery, and `ClientConfig::auto_reconnect` \
+             does it for you; if this repeats against one server, it is wedging sessions or too \
+             busy to answer, so check its load, its SMB service, and the path to it",
             silent_for,
             command,
             msg_id.0,

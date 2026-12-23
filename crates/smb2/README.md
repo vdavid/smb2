@@ -340,7 +340,7 @@ own reactor and executor threads, so this also works under any other executor (`
 
 ```toml
 [dependencies]
-smb2 = { version = "0.42", default-features = false, features = ["smol"] }
+smb2 = { version = "0.45", default-features = false, features = ["smol"] }
 smol = "2"
 ```
 

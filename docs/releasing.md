@@ -39,9 +39,9 @@ that shouldn't ship, or an `include_str!`/`include_bytes!` that reaches outside 
      is breaking. When unsure, search for the symbol in `apps/desktop/src-tauri/` of the cmdr repo (the only known
      consumer today) — if a `_ =>` fallback handles it, bump minor; if not, bump minor regardless and call it out
      in the changelog.
-   - When the **minor** changes, also bump the `smb2 = "X.Y"` install snippet in `crates/smb2/README.md` (it pins
-     major.minor, so patch releases don't touch it). Stale here is what shipped `smb2 = "0.2"` long after the crate
-     reached 0.11.
+   - When the **minor** changes, also bump both `smb2 = "X.Y"` install snippets in `crates/smb2/README.md`, the plain
+     one and the smol one (they pin major.minor, so patch releases don't touch them). Stale here is what shipped
+     `smb2 = "0.2"` long after the crate reached 0.11.
    - Bump the CLI's `smb2 = { version = "X.Y.Z", path = "../smb2" }` to match. A stale number there fails
      `cargo publish` (crates.io has no such version yet) rather than shipping a CLI built against a library nobody
      can install.
