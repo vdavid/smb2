@@ -288,13 +288,14 @@ pub enum Liveness {
 /// probe that never got out, with megabytes still unsent, may be a server too
 /// busy to read, which a fresh connection could still reach.
 ///
-/// Taken once, at the moment of the verdict. Every request that fails with it
-/// shares this one, and its `silent_for` is the error's.
+/// Taken at the moment of the verdict, and every request that fails with it
+/// shares this one. When two requests reach the verdict at the same instant,
+/// the later reading stays.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct UnresponsiveEvidence {
-    /// How long the server had been silent, the same as the error's.
+    /// How long the server had been silent, as in the error.
     pub silent_for: Duration,
     /// Whether the server was asked for a sign of life, and when.
     pub probe: ProbeEvidence,

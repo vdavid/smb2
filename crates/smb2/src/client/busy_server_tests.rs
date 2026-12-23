@@ -38,6 +38,8 @@ struct Socket {
     /// A transport that can't see inside a frame doesn't publish this.
     progress: Option<Arc<SendProgress>>,
     answers_echo: AtomicBool,
+    /// Get stuck once the frame going out is taken.
+    stick_next: AtomicBool,
     inbox: Mutex<Vec<Vec<u8>>>,
     arrived: Notify,
     /// Frames taken whole: command, id, and when.
@@ -54,6 +56,7 @@ impl Socket {
             rate: Mutex::new(None),
             progress,
             answers_echo: AtomicBool::new(false),
+            stick_next: AtomicBool::new(false),
             inbox: Mutex::default(),
             arrived: Notify::new(),
             taken: Mutex::default(),
@@ -73,6 +76,12 @@ impl Socket {
     /// From now on, take `rate` bytes a second.
     fn slow_to(&self, rate: usize) {
         *self.rate.lock().unwrap() = Some(rate);
+    }
+
+    /// Finish the frame going out, and take nothing after it.
+    fn stick_after_this_frame(&self) {
+        self.stick_next.store(true, Ordering::Relaxed);
+        self.slow_to(100 * KIB);
     }
 
     fn stick(&self) {
@@ -128,6 +137,9 @@ impl TransportSend for Socket {
                     progress.record(n);
                 }
             }
+        }
+        if self.stick_next.swap(false, Ordering::Relaxed) {
+            self.stick();
         }
         let header = Header::unpack(&mut ReadCursor::new(data)).unwrap();
         let entry = (header.command, header.message_id, Instant::now());
@@ -523,4 +535,76 @@ async fn a_socket_that_died_during_a_sleep_is_noticed_after_it() {
 
     assert!(result.is_err());
     assert_took(woke.elapsed(), 14, 21);
+}
+
+/// The time asleep comes off what aged during it, never off what started
+/// after it. The writer may well be the first task to run after a wake-up,
+/// and a frame stamped into the future would never time out.
+#[tokio::test(start_paused = true)]
+async fn a_frame_started_right_after_a_sleep_gets_the_plain_send_timeout() {
+    let socket = Socket::new();
+    let conn = socket.connect();
+    socket.slow_to(100 * KIB);
+    // Out in 2.5 s, which is during the sleep: the writer goes straight on to
+    // the second frame, before anything has corrected the clocks.
+    let _first = write_of(&conn, 250 * KIB);
+    let second = write_of(&conn, 1000 * KIB);
+    sleep(Duration::from_millis(2400)).await;
+    socket.stick_after_this_frame();
+
+    advance(Duration::from_secs(600)).await;
+    let woke = Instant::now();
+    let (result, _) = end_of(second).await;
+
+    assert!(
+        matches!(result, Err(Error::SendTimeout { .. })),
+        "{result:?}"
+    );
+    assert_took(woke.elapsed(), 19, 22);
+}
+
+// ── Waiting isn't sleeping ─────────────────────────────────────────────
+
+/// The keepalive's probe can sit behind a stuck frame for as long as that
+/// takes. The connection keeps ticking meanwhile, or it would mistake its own
+/// waits for sleep and put the send timeout off again and again.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_probe_does_not_put_off_the_send_timeout() {
+    for (keepalive, response_timeout) in [
+        (Duration::from_secs(5), None),
+        (Duration::from_millis(500), Some(Duration::from_secs(300))),
+        (Duration::from_millis(100), Some(Duration::from_secs(300))),
+    ] {
+        let socket = Socket::new();
+        let conn = socket.connect();
+        conn.set_keepalive(Some(keepalive));
+        conn.set_response_timeout(response_timeout);
+        let _waiting = write_of(&conn, KIB);
+        sleep(Duration::from_secs(2)).await;
+        socket.stick();
+        let stalls = conn.diagnostics().metrics.scheduling_stalls;
+
+        let (result, took) = end_of(write_of(&conn, 1000 * KIB)).await;
+
+        assert!(
+            matches!(result, Err(Error::SendTimeout { .. })),
+            "{result:?}"
+        );
+        assert_took(took, 20, 21);
+        assert_eq!(conn.diagnostics().metrics.scheduling_stalls, stalls);
+    }
+}
+
+/// However short the timeout, a frame the socket takes at once goes out.
+#[tokio::test(start_paused = true)]
+async fn a_zero_send_timeout_still_tries() {
+    let socket = Socket::new();
+    let conn = socket.connect();
+    conn.set_send_timeout(Some(Duration::ZERO));
+
+    let _request = write_of(&conn, KIB);
+    sleep(Duration::from_millis(10)).await;
+
+    assert_eq!(socket.taken(Command::Write).len(), 1);
+    assert!(!conn.is_disconnected());
 }

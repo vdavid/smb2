@@ -1108,27 +1108,27 @@ async fn send_in_time(
     mut sending: Pin<&mut (impl Future<Output = Result<()>> + Send)>,
 ) -> Option<Result<()>> {
     let patience = limit.min(inner.drain_window());
+    let mut left = limit;
     loop {
-        let left = {
-            let clocks = outbound.clocks();
-            let frame = clocks.writing?;
-            let age = rt::since(frame.started_at);
-            let by_frame = limit.saturating_sub(age);
-            let by_bytes = clocks
-                .last_byte_at
-                .map_or(Duration::ZERO, |at| patience.saturating_sub(rt::since(at)));
-            let ceiling = limit.saturating_mul(ALIVE_DEADLINE_FACTOR);
-            by_frame.max(by_bytes).min(ceiling.saturating_sub(age))
-        };
+        // Tries the write before it looks at the time, so a frame the socket
+        // takes at once goes out however short the limit is.
+        if let Ok(result) = rt::timeout(left, sending.as_mut()).await {
+            return Some(result);
+        }
+        // Before the clocks are read: time this process spent asleep isn't
+        // the socket's.
+        inner.forgive_scheduling_stall();
+        let clocks = outbound.clocks();
+        let age = rt::since(clocks.writing?.started_at);
+        let by_frame = limit.saturating_sub(age);
+        let by_bytes = clocks
+            .last_byte_at
+            .map_or(Duration::ZERO, |at| patience.saturating_sub(rt::since(at)));
+        let ceiling = limit.saturating_mul(ALIVE_DEADLINE_FACTOR);
+        left = by_frame.max(by_bytes).min(ceiling.saturating_sub(age));
         if left.is_zero() {
             return None;
         }
-        match rt::timeout(left, sending.as_mut()).await {
-            Ok(result) => return Some(result),
-            // Before the clocks are read again: time this process spent
-            // asleep isn't the socket's.
-            Err(_elapsed) => inner.forgive_scheduling_stall(),
-        };
     }
 }
 
@@ -1548,7 +1548,21 @@ async fn keepalive_loop(weak: Weak<Inner>) {
         // ❌ Never conclude anything harsher from here. The one outcome worth
         // acting on is a connection somebody else has already torn down, and
         // only because there is nothing left to probe.
-        if conn.echo_probe(after).await == ProbeOutcome::Broken {
+        //
+        // The heartbeat goes on while the probe waits, which behind a stuck
+        // frame can be long. ❌ Without it nothing may tick at all, and the
+        // next loop to wake takes its own wait for a stall and puts the
+        // deadlines off, over and over.
+        let mut probe = pin!(conn.echo_probe(after));
+        let outcome = loop {
+            match select(probe.as_mut(), rt::sleep(Inner::keepalive_tick(after))).await {
+                Either::Left((outcome, _)) => break outcome,
+                Either::Right(_) => {
+                    inner.forgive_scheduling_stall();
+                }
+            }
+        };
+        if outcome == ProbeOutcome::Broken {
             return;
         }
     }
@@ -3299,8 +3313,12 @@ impl Inner {
         }?;
         // Shifting forward, rather than resetting to now, keeps whatever the
         // clocks legitimately read BEFORE the stall: a request the server had
-        // already owed us for 10 s is still 10 s overdue afterwards.
-        let shift = |t: &mut std::time::Instant| *t = t.checked_add(stall).unwrap_or(now);
+        // already owed us for 10 s is still 10 s overdue afterwards. Never past
+        // now: whatever was stamped since we woke (the writer may run first)
+        // didn't age during the stall, and a clock in the future stops every
+        // deadline that reads it.
+        let shift =
+            |t: &mut std::time::Instant| *t = t.checked_add(stall).map_or(now, |t| t.min(now));
         // Folds in the latest partial-frame byte first, so the shift starts
         // from the last thing the server actually said.
         self.last_heard();
@@ -3385,7 +3403,7 @@ impl Inner {
             return false;
         };
         match self.server_silent_for() {
-            Some(silent) => silent < after * LIVENESS_WINDOW_PROBES,
+            Some(silent) => silent < after.saturating_mul(LIVENESS_WINDOW_PROBES),
             None => false,
         }
     }
@@ -3423,7 +3441,7 @@ impl Inner {
         let Some(quiet) = self.quiet_for() else {
             return Silence::NoEvidence;
         };
-        if quiet < after * LIVENESS_WINDOW_PROBES {
+        if quiet < after.saturating_mul(LIVENESS_WINDOW_PROBES) {
             return Silence::NoEvidence;
         }
         let evidence = self.unresponsive_evidence(quiet);
@@ -6478,7 +6496,7 @@ impl Connection {
     /// three [keepalive](Self::set_keepalive) intervals (15 s), or within
     /// this timeout if that's shorter. A custom transport has to publish its
     /// byte counts for that
-    /// ([`TransportSend::send_progress`](crate::transport::TransportSend::send_progress));
+    /// ([`TransportSend::send_progress`]);
     /// without them, this is the limit for each whole frame.
     ///
     /// This bounds getting ONTO the wire, which

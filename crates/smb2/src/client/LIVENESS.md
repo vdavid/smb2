@@ -25,9 +25,11 @@ Times are at the defaults: 30 s response timeout, 20 s send timeout, 5 s keepali
 - **A laptop back from sleep.** The time asleep is taken off every clock here, the frame going out and the probe included (`forgive_scheduling_stall`). If the connection didn't survive, it ends within what was left of the 30 s, or of the 20 s for a frame half sent (15 s if less was left).
 - **One frame on a very slow link.** It gets more than its 20 s as long as the socket takes bytes, and 2 minutes in all.
 
-Every wait has an end while the timeouts are on: a request 3 minutes after the last sign of life for it, a frame 2 minutes after it started. ❌ Don't drop either ceiling: a CHANGE_NOTIFY has no deadline of its own, and a socket can take a byte now and then forever.
+Every wait has an end while the timeouts and the keepalive are on: a request 3 minutes after the last sign of life for it, a frame 2 minutes after it started. ❌ Don't drop either ceiling: a CHANGE_NOTIFY has no deadline of its own, and a socket can take a byte now and then forever.
 
-With the keepalive off there's no probe and no verdict: a request ends with `Timeout`, and the connection stays.
+With the keepalive off there's no probe and no verdict: a request ends with `Timeout`, and the connection stays. A CHANGE_NOTIFY then waits for as long as it takes, which was always so.
+
+**Waiting isn't sleeping.** The sleep correction goes by whether the connection's loops still tick, so the keepalive loop ticks on while its probe is stuck. ❌ Without that, one stuck frame made the connection take its own waits for sleep and put the send timeout off again and again. And a correction never moves a clock past now.
 
 ## The evidence
 
