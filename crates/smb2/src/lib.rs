@@ -111,6 +111,12 @@ pub use client::stream::{
     ReadAhead, ReaderOptions, WriteBehind, WriteCheckpoint, DOWNLOAD_CHUNK_SIZE, UPLOAD_CHUNK_SIZE,
 };
 
+/// What [`FileDownload::next_chunk`] and [`Frame`] hand out, re-exported so you
+/// can name the type without a `bytes` dependency of your own. It's the
+/// [`bytes`](https://docs.rs/bytes) crate's type, so it works with anything
+/// else that takes one.
+pub use bytes::Bytes;
+
 // Server-side copy (FSCTL_SRV_COPYCHUNK): copy byte ranges between two files
 // on the server without the data crossing the wire.
 pub use client::copy::{
