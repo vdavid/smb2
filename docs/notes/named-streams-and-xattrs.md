@@ -28,13 +28,25 @@ Not checked by eye: the Finder window itself. David's tag-color dot in Finder is
 - **A resource fork on a QNAP leaves a `._name` file** (AppleDouble, `fruit:resource = file`), which stays behind when the file is deleted, so the folder can't be removed until it goes too. Tags and FinderInfo leave none. Why, seen over SSH on 2026-11-03: the share has QNAP's recycle bin on (`recycle bin = yes`), so a delete moves the file into `@Recycle/` (its `streams_depot` streams into `@Recycle/.streams/`) and `vfs_fruit` never unlinks the `._` file. macOS's own client leaves it the same way (`rm` through the mount). A rename takes the `._` file along, and deleting the `._` file itself works.
 - **A zero-length value reads as one NUL byte through the mount** on the QNAP, and as empty through `smb2`.
 - **The modification time differs by server.** Writing a stream bumps the file's `LastWriteTime` on `smb-fruit` (`streams_xattr`), and doesn't on the QNAP (`qnap_macea`).
-- **Size limit differs by server.** `smb-fruit` refuses a stream past 64 KiB with `STATUS_FILE_SYSTEM_LIMITATION`, after emptying it, so the old value is gone either way. `write_stream` then deletes the stream if the write had just made it, and leaves an empty one that was there before. The QNAP took 200 KiB.
+- **Size limit differs by server.** `smb-fruit` refuses a stream past 64 KiB with `STATUS_FILE_SYSTEM_LIMITATION`, after emptying it, so the old value is gone and `write_stream` deletes the empty stream. The QNAP took 200 KiB.
 - **`FileFsAttributeInformation`'s name says `NTFS` on every Samba tested**, ZFS included. Only the `supports_named_streams` bit means anything.
 - **A plain Samba** reports the bit off, lists no streams (so `get_xattr` is `Ok(None)`), and refuses a stream's name with `STATUS_OBJECT_NAME_INVALID`, which `smb2` reports as `Error::NamedStreamsUnsupported`.
 - **A missing stream and a missing file answer alike** (`STATUS_OBJECT_NAME_NOT_FOUND`), and a missing parent folder answers `STATUS_OBJECT_PATH_NOT_FOUND`.
 - **Streams on folders and the share root work** on both servers. A stream op on a file another client has open works, since every open shares everything.
 - **For a copy** (`smb-fruit` and `smb-guest`, 2026-11-03, `fruit_*` and `guest_a_share_without_streams_*` in `tests/docker_integration.rs`): a stream opens while a `FileWriter` holds the file with no sharing; a date set on the writer's handle after the stream writes is the one the file keeps, though each stream write bumps it on `streams_xattr`; a rename keeps every stream; and a plain Samba answers FileStreamInformation with the default stream alone, so a listing compounded onto a read reads "none" there. `smb-fruit`'s file system keeps all of a file's xattrs in one 4 KiB block: past that a write answers `STATUS_DISK_FULL`. On the QNAP (2026-11-03, `nas_a_copy_keeps_its_xattrs_and_a_deleted_temp_leaves_its_fork_file` in `tests/integration.rs`): the listing compounded onto a read or a download answers in full, and tags, a comment, FinderInfo, a 300 KiB resource fork, and a plain xattr all survive `get_xattrs` → `set_xattrs_on_new_file` → rename byte for byte. A plain file lists no streams there.
 - **A metadata watch** (`WatchOptions::metadata`) reports another client's tag as `Modified` under the plain file name on both servers. Neither sent the stream actions (6–8), which are typed anyway for servers that do.
+
+## After a failed write
+
+What a `FILE_OVERWRITE_IF` CREATE says and does to a stream, measured 2026-12-23 on Samba 4.20 with `streams_xattr` and `streams_depot`, each with and without `catia fruit` (default `fruit:metadata` and `fruit:resource`), and on Samba 4.15.13 with `streams_xattr`, with and without `fruit`. The streams: a plain one, `_kMDItemUserTags`, `AFP_AfpInfo`, `AFP_Resource`.
+
+- **`CreateAction` was right every time**: `FILE_CREATED` for a stream that wasn't there, `FILE_OVERWRITTEN` for one that was, an empty one included. MS-FSA § 2.1.5.1.2 requires the same of Windows. The QNAP, Windows, and macOS's server are untested, and nothing relies on it.
+- **The CREATE empties every stream but one**: with `fruit`, `AFP_AfpInfo` keeps its old 60 bytes until a WRITE the server accepts, so a refused WRITE costs nothing.
+- **The CREATE's `EndOfFile` doesn't say whether it emptied the stream**: `streams_xattr` answers the old size for a stream it has just emptied.
+- **A refused WRITE can land in part**: 3 MiB into a stream on a full 1 MiB disk (`streams_depot`) answered `STATUS_DISK_FULL` and left 1,044,480 bytes, which also keep the disk full.
+- **`fruit` hides an empty `AFP_Resource`** from the listing, and doesn't keep an `AFP_AfpInfo` that was created and never written.
+
+So only the content tells a leftover from an old value the server kept, and `write_stream` reads it back.
 
 ## How fast
 

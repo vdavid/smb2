@@ -8552,12 +8552,12 @@ async fn fruit_a_refused_write_leaves_no_stream() {
         .is_empty());
 }
 
-/// A stream that was there before the refused write stays: `write_stream`
-/// deletes only what its own CREATE made, which it reads off `CreateAction`.
-/// The old value is gone either way, since the CREATE emptied the stream.
+/// Over a stream that was there before, the CREATE has emptied it by the time
+/// the server refuses the data: the rest would read as a real value, so it goes
+/// too, and the next write starts clean.
 #[tokio::test]
 #[ignore]
-async fn fruit_a_refused_write_keeps_a_stream_that_was_there_before() {
+async fn fruit_a_refused_write_leaves_no_empty_stream_where_an_old_one_was() {
     let (mut conn, tree) = connect_fruit().await;
     let dir = fruit_scratch(&mut conn, &tree, "too_big_over_old").await;
     let file = format!("{dir}/f.txt");
@@ -8573,10 +8573,46 @@ async fn fruit_a_refused_write_keeps_a_stream_that_was_there_before() {
         err.status(),
         Some(smb2::types::status::NtStatus::FILE_SYSTEM_LIMITATION)
     );
-    let streams = tree.list_streams(&mut conn, &file).await.unwrap();
-    assert_eq!(streams.len(), 1);
-    assert_eq!(streams[0].name, "user.big");
-    assert_eq!(streams[0].size, 0);
+    assert!(tree
+        .list_streams(&mut conn, &file)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+/// `vfs_fruit` ignores the truncation of `AFP_AfpInfo`, so a refused write
+/// leaves the old FinderInfo whole, and the cleanup must not delete it.
+#[tokio::test]
+#[ignore]
+async fn fruit_a_refused_write_keeps_the_finder_info_the_server_kept() {
+    let (mut conn, tree) = connect_fruit().await;
+    let dir = fruit_scratch(&mut conn, &tree, "refused_finder_info").await;
+    let file = format!("{dir}/f.txt");
+    let old = [0x22u8; 32];
+    tree.set_xattr(&mut conn, &file, smb2::XATTR_FINDER_INFO, &old)
+        .await
+        .unwrap();
+
+    // No `AFP` signature, which `vfs_fruit` refuses on the WRITE.
+    let err = tree
+        .write_stream(&mut conn, &file, "AFP_AfpInfo", &[9u8; 60])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            smb2::Error::Protocol {
+                command: smb2::types::Command::Write,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    let kept = tree
+        .get_xattr(&mut conn, &file, smb2::XATTR_FINDER_INFO)
+        .await
+        .unwrap();
+    assert_eq!(kept.as_deref(), Some(old.as_slice()));
 }
 
 #[tokio::test]

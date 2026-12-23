@@ -11,13 +11,11 @@ The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **`smb2::Bytes`**: the `bytes::Bytes` that `FileDownload::next_chunk`, `Frame::body`, and `Frame::raw` return, so you can name the type without adding `bytes` to your own dependencies.
 
-### Changed
-
-- **A failed `write_stream` or `set_xattr` keeps a stream that was there before the call.** A refused write used to delete the stream even if it already existed. The old value is lost either way, since the server empties the stream before the data arrives, so after an error on an existing stream it's empty or partial: write it again, or delete it.
-
 ### Fixed
 
-- **A named stream the server only partly wrote no longer stays behind.** `write_stream`, `set_xattr`, and `set_xattrs_on_new_file` returned an error for a WRITE the server cut short, but left the new stream there, holding the start of the value and reading as a real one. They now delete it, as they already did when the server refused the write.
+- **A named stream the server only partly wrote no longer stays behind.** `write_stream`, `set_xattr`, and `set_xattrs_on_new_file` returned an error for a WRITE the server cut short, but left the stream there, holding the start of the value and reading as a real one. They now delete it, as they already did when the server refused the write.
+- **A refused FinderInfo write no longer deletes the old FinderInfo.** Samba's `vfs_fruit` keeps the old value when it refuses the new one, and the cleanup after the failed write deleted it. The cleanup now reads back what the stream holds, and deletes it only if it's empty or the start of the value you were writing.
+- **`set_xattr` can write FinderInfo over an empty `AFP_AfpInfo` stream**, which a write interrupted by a lost connection can leave. It answered `InvalidData` every time until the stream was removed.
 
 ## [0.45.0] - 2026-12-23
 

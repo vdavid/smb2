@@ -217,6 +217,8 @@ impl Tree {
                 .await;
         }
         let existing = match self.read_stream(conn, path, STREAM_AFP_INFO).await {
+            // Emptied by a write that never finished: nothing in it to keep.
+            Ok(existing) if existing.is_empty() => None,
             Ok(existing) => Some(existing),
             Err(Error::Protocol {
                 status,
@@ -448,7 +450,7 @@ impl Tree {
     /// The results are in input order, each independent of the others. A share
     /// with no named streams answers each with
     /// [`Error::NamedStreamsUnsupported`]; a value the server won't take whole
-    /// (past `streams_xattr`'s 64 KiB, say) leaves no new stream behind.
+    /// (past `streams_xattr`'s 64 KiB, say) leaves no stream behind.
     pub async fn set_xattrs_on_new_file(
         &self,
         conn: &mut Connection,
@@ -848,6 +850,7 @@ mod tests {
             build_write_response(1),
             build_close_response(),
         ]));
+        mock.queue_response(stream_read(b"a".to_vec()));
         mock.queue_response(build_compound_response_frame(&[
             build_create_response(FILE, 0),
             build_set_info_response(),
@@ -861,7 +864,31 @@ mod tests {
             results[0].as_ref().unwrap_err().kind(),
             ErrorKind::InvalidData
         );
-        // TreeConnect, the write, the delete, and the delete's check.
+        // TreeConnect, the write, the read-back, the delete, and its check.
+        assert_eq!(mock.sent_count(), 5);
+    }
+
+    /// A write whose connection died after its CREATE leaves the stream empty.
+    /// Refusing that would refuse every later FinderInfo write too.
+    #[tokio::test]
+    async fn finder_info_can_be_written_over_an_empty_afp_info() {
+        use crate::client::test_helpers::{build_read_error_response, build_write_response};
+
+        let (mock, mut conn, tree) = connected().await;
+        mock.queue_response(build_compound_response_frame(&[
+            build_create_response(FILE, 0),
+            build_read_error_response(NtStatus::END_OF_FILE),
+            build_close_response(),
+        ]));
+        mock.queue_response(probe(NtStatus::SUCCESS));
+        mock.queue_response(build_compound_response_frame(&[
+            build_create_response(FILE, 0),
+            build_write_response(60),
+            build_close_response(),
+        ]));
+        tree.set_xattr(&mut conn, "f", XATTR_FINDER_INFO, &[3u8; 32])
+            .await
+            .unwrap();
         assert_eq!(mock.sent_count(), 4);
     }
 
