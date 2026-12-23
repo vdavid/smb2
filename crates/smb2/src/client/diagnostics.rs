@@ -317,12 +317,14 @@ pub struct UnresponsiveEvidence {
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum ProbeEvidence {
     /// The socket took a probe, and no answer came.
+    #[non_exhaustive]
     Unanswered {
         /// How long ago the first such probe went out.
         sent_ago: Duration,
     },
     /// A probe was waiting behind other requests, so the server never got the
     /// question.
+    #[non_exhaustive]
     Queued {
         /// How long it had been waiting.
         queued_for: Duration,
@@ -410,7 +412,8 @@ pub struct CreditInfo {
     /// Frames handed to the writer task and not yet written.
     ///
     /// Steadily non-zero while `wire_bytes_sent` stands still means the
-    /// send side is stuck, not the server.
+    /// send side is stuck, not the server. Give it time: that counter moves
+    /// once per whole frame, and a big one can take two minutes on a slow link.
     pub send_queue_depth: usize,
 }
 
