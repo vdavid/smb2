@@ -2575,18 +2575,28 @@ impl Inner {
     /// session it's stamped with (see [`Connection::enter_session`]). ❌ Never
     /// look it up here: a revival may have swapped it since, and a frame of
     /// the dead session must not reach the new socket.
+    ///
+    /// `credits` are spent the moment the frame is in the queue, ❌ not once
+    /// this returns: a caller cancelled while it waits here doesn't take the
+    /// frame back. They come back only if the writer says it didn't send it.
     async fn send_and_count(
         self: &Arc<Self>,
         queue: &WriteQueue,
         bytes: Vec<u8>,
         command: Command,
+        credits: CreditReservation,
     ) -> Result<()> {
         let (job, frame) = self.write_job(queue, bytes, command);
         if queue.send(job).await.is_err() {
             // The writer task is gone, so the connection is dead.
             return Err(Error::Disconnected);
         }
-        frame.settle().await
+        let spent = credits.spend();
+        let sent = frame.settle().await;
+        if sent.is_err() {
+            spent.refund();
+        }
+        sent
     }
 
     /// A frame ready for `queue`, and the handle that waits for its outcome.
@@ -2816,8 +2826,8 @@ impl Inner {
     /// Reserve `charge` credits for a request that is about to be sent.
     ///
     /// The reservation is refunded on drop, so a request that fails to sign,
-    /// encrypt, or reach the transport gives its credits back; `commit` it
-    /// once the bytes are out.
+    /// encrypt, or reach the transport gives its credits back; `spend` it
+    /// once the frame is queued.
     ///
     /// Waiting is bounded four ways, because an unbounded wait would trade
     /// the over-spend hang for a starvation hang:
@@ -3577,9 +3587,8 @@ impl Connection {
 
         let rtt_start = std::time::Instant::now();
         self.inner
-            .send_and_count(&queue, req_bytes, Command::Negotiate)
+            .send_and_count(&queue, req_bytes, Command::Negotiate, reservation)
             .await?;
-        reservation.commit();
         self.inner.mark_sent([&guard]);
 
         // Through the response deadline like every other request: a server
@@ -4489,9 +4498,8 @@ impl Connection {
         };
 
         self.inner
-            .send_and_count(&queue, wire_bytes, command)
+            .send_and_count(&queue, wire_bytes, command, reservation)
             .await?;
-        reservation.commit();
         self.inner.mark_sent([&guard]);
         // TRACE, not DEBUG: per-request frame plumbing. Fires for every request, so at
         // DEBUG it floods a consumer during high-throughput ops (e.g. a recursive
@@ -4603,9 +4611,12 @@ impl Connection {
                 if let Some(compressed) = compress_message(&msg_bytes, Header::SIZE) {
                     let framed = build_compressed_frame(&compressed);
                     let framed_len = framed.len();
-                    match self.inner.send_and_count(&queue, framed, command).await {
+                    match self
+                        .inner
+                        .send_and_count(&queue, framed, command, reservation)
+                        .await
+                    {
                         Ok(()) => {
-                            reservation.commit();
                             self.inner.mark_sent([&guard]);
                             // TRACE: per-request frame plumbing (see execute_cap above).
                             trace!(
@@ -4626,11 +4637,14 @@ impl Connection {
         };
 
         let wire_len = wire_bytes.len();
-        if let Err(e) = self.inner.send_and_count(&queue, wire_bytes, command).await {
+        if let Err(e) = self
+            .inner
+            .send_and_count(&queue, wire_bytes, command, reservation)
+            .await
+        {
             guard.deregister();
             return Err(e);
         }
-        reservation.commit();
         self.inner.mark_sent([&guard]);
         // TRACE: per-request frame plumbing (see execute_cap above).
         trace!(
@@ -4710,9 +4724,8 @@ impl Connection {
         let request =
             self.prepare_request(None, command, body, tree_id, charge, &mut reservation)?;
         self.inner
-            .send_and_count(&request.queue, request.wire, command)
+            .send_and_count(&request.queue, request.wire, command, reservation)
             .await?;
-        reservation.commit();
         self.inner.mark_sent([&request.guard]);
         trace!(
             "dispatch: cmd={:?}, msg_id={}, credit_charge={}, tree_id={:?}, {}",
@@ -4789,7 +4802,7 @@ impl Connection {
         // Spent from here on: the frame goes out, or the connection dies
         // with the session that funded it. Refunding it now would let the
         // next request spend a credit this one is about to use.
-        reservation.commit();
+        let _ = reservation.spend();
         trace!(
             "dispatch: cmd={:?}, msg_id={}, queued without waiting, tree_id={:?}, {}",
             command,
@@ -5258,16 +5271,19 @@ impl Connection {
         let total_len = compound_buf.len() - headroom;
         let send_result = if should_encrypt {
             match self.encrypt_frame(compound_buf) {
-                Ok(enc) => self.inner.send_and_count(&queue, enc, ops[0].command).await,
+                Ok(enc) => {
+                    self.inner
+                        .send_and_count(&queue, enc, ops[0].command, reservation)
+                        .await
+                }
                 Err(e) => return Err(e),
             }
         } else {
             self.inner
-                .send_and_count(&queue, compound_buf, ops[0].command)
+                .send_and_count(&queue, compound_buf, ops[0].command, reservation)
                 .await
         };
         send_result?;
-        reservation.commit();
         self.inner.mark_sent(&guards);
 
         // TRACE: per-request frame plumbing (see execute_cap above).
@@ -5411,6 +5427,8 @@ impl Connection {
             header.flags.set_signed();
         }
 
+        // A CANCEL charges nothing.
+        let credits = CreditReservation::exempt();
         let body = CancelRequest;
         let mut msg_bytes =
             pack_message_with_headroom(&header, &body, encryption_headroom(should_encrypt));
@@ -5418,7 +5436,7 @@ impl Connection {
         if should_encrypt {
             let encrypted = self.encrypt_frame(msg_bytes)?;
             self.inner
-                .send_and_count(&queue, encrypted, Command::Cancel)
+                .send_and_count(&queue, encrypted, Command::Cancel, credits)
                 .await?;
             trace!(
                 "send_cancel: msg_id={}, async_id={:?}, encrypted",
@@ -5438,7 +5456,7 @@ impl Connection {
                 }
             }
             self.inner
-                .send_and_count(&queue, msg_bytes, Command::Cancel)
+                .send_and_count(&queue, msg_bytes, Command::Cancel, credits)
                 .await?;
             trace!(
                 "send_cancel: msg_id={}, async_id={:?}, signed={}",
@@ -11125,7 +11143,12 @@ mod tests {
         let queue = cloned.inner.write_tx.lock().unwrap().clone();
         cloned
             .inner
-            .send_and_count(&queue, b"\x00\x00\x00\x10ignore-me".to_vec(), Command::Echo)
+            .send_and_count(
+                &queue,
+                b"\x00\x00\x00\x10ignore-me".to_vec(),
+                Command::Echo,
+                CreditReservation::exempt(),
+            )
             .await
             .unwrap();
         assert_eq!(mock.sent_count(), 1);
@@ -11657,6 +11680,73 @@ mod send_path_liveness_tests {
             assert!(conn.outstanding_requests().is_empty(), "way {way}");
             assert_eq!(conn.next_message_id(), 0, "way {way}");
             assert_eq!(conn.credits(), 64, "way {way}");
+        }
+    }
+
+    /// A send half that writes nothing until it's let go.
+    struct HeldSend {
+        inner: Arc<MockTransport>,
+        go: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[async_trait::async_trait]
+    impl TransportSend for HeldSend {
+        async fn send(&self, data: &[u8]) -> Result<()> {
+            self.go.acquire().await.unwrap().forget();
+            self.inner.send(data).await
+        }
+    }
+
+    /// A caller that goes away doesn't take its queued frame back: it still
+    /// goes out, and the server still charges for it. Its credits used to be
+    /// refunded all the same, so with every cancelled request the client
+    /// could spend more than the server had granted, for good.
+    #[tokio::test]
+    async fn a_request_cancelled_in_the_queue_keeps_its_credits_spent() {
+        for way in 0..4 {
+            let mock = Arc::new(MockTransport::new());
+            let go = Arc::new(tokio::sync::Semaphore::new(0));
+            let conn = Connection::from_transport(
+                Box::new(HeldSend {
+                    inner: Arc::clone(&mock),
+                    go: Arc::clone(&go),
+                }),
+                Box::new(Arc::clone(&mock)),
+                "test-server",
+            );
+            start_a_session(&conn);
+            let echo = || CompoundOp::new(Command::Echo, &EchoRequest, None);
+            let ops = [echo(), echo()];
+            let sent = if way == 3 { 2 } else { 1 };
+            {
+                let mut sending: std::pin::Pin<Box<dyn Future<Output = ()>>> = match way {
+                    0 => Box::pin(async {
+                        let _ = conn.execute(Command::Echo, &EchoRequest, None).await;
+                    }),
+                    1 => Box::pin(async {
+                        let _ = conn
+                            .execute_capturing_request(Command::Echo, &EchoRequest, None)
+                            .await;
+                    }),
+                    2 => Box::pin(async {
+                        let _ = conn.dispatch(Command::Echo, &EchoRequest, None).await;
+                    }),
+                    _ => Box::pin(async {
+                        let _ = conn.execute_compound(&ops).await;
+                    }),
+                };
+                assert!(futures_util::poll!(sending.as_mut()).is_pending());
+                assert_eq!(conn.send_queue_depth(), 1, "way {way}: it's in the queue");
+            }
+            assert_eq!(conn.credits(), 64 - sent, "way {way}: it's still going out");
+
+            go.add_permits(1);
+            wait_for(|| (mock.sent_count() == 1).then_some(())).await;
+            for id in 0..u64::from(sent) {
+                mock.queue_response(echo_response(MessageId(id)));
+            }
+            wait_for(|| (!conn.inner.credits.anything_in_flight()).then_some(())).await;
+            assert_eq!(conn.credits(), 64, "way {way}: and the answers pay it back");
         }
     }
 

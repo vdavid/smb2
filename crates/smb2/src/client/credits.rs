@@ -471,7 +471,7 @@ impl CreditPool {
 
 /// Credits taken from the pool for one request that has not been sent yet.
 ///
-/// Dropping without [`commit`](Self::commit) refunds them — that is the path
+/// Dropping without [`spend`](Self::spend) refunds them — that is the path
 /// for a request that failed to sign, encrypt, or reach the transport, and for
 /// a caller whose future is dropped before the send. Only
 /// [`CreditPool::try_reserve`] and [`CreditPool::reserve`] make one, so it
@@ -537,9 +537,33 @@ impl CreditReservation {
         self.stamped.push(header.message_id);
     }
 
-    /// The bytes are on the wire: the credits belong to the server now.
-    pub(crate) fn commit(mut self) {
-        self.budget = None;
+    /// The frame is on its way out: the credits belong to the server now, and
+    /// dropping what this returns leaves them there.
+    pub(crate) fn spend(mut self) -> SpentCredits {
+        SpentCredits {
+            budget: self.budget.take(),
+            charge: self.charge,
+            stamped: std::mem::take(&mut self.stamped),
+        }
+    }
+}
+
+/// Credits of a request handed to the writer task.
+///
+/// The opposite default of a [`CreditReservation`]: dropped, they stay spent,
+/// because a caller that goes away doesn't stop its frame from going out.
+pub(crate) struct SpentCredits {
+    budget: Option<Arc<Budget>>,
+    charge: u16,
+    stamped: Vec<MessageId>,
+}
+
+impl SpentCredits {
+    /// The frame never went out after all, so take the credits back.
+    pub(crate) fn refund(self) {
+        if let Some(budget) = &self.budget {
+            budget.refund(self.charge, &self.stamped);
+        }
     }
 }
 
@@ -576,7 +600,7 @@ mod tests {
         let pool = CreditPool::new();
         pool.set_available(10);
 
-        pool.try_reserve(4).unwrap().commit();
+        pool.try_reserve(4).unwrap().spend();
 
         assert_eq!(
             pool.available(),
@@ -630,7 +654,7 @@ mod tests {
         waiting
             .await
             .expect("the grant satisfies the waiter")
-            .commit();
+            .spend();
         assert_eq!(pool.available(), 0);
     }
 
@@ -728,7 +752,7 @@ mod tests {
         let mut header = Header::new_request(crate::types::Command::Echo);
         header.message_id = MessageId(msg_id);
         reservation.stamp(&mut header, charge);
-        reservation.commit();
+        reservation.spend();
     }
 
     #[test]
