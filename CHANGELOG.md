@@ -13,6 +13,7 @@ The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **A request no longer waits forever when the connection drops while it's being queued** ([#76](https://github.com/vdavid/smb2/issues/76)). Hit at the wrong moment, the request got neither an error nor a timeout, and the dead connection stayed in memory with it. It now fails with `Error::Disconnected`. A dropped handle's CLOSE could get stuck the same way.
 - **A named stream the server only partly wrote no longer stays behind.** `write_stream`, `set_xattr`, and `set_xattrs_on_new_file` returned an error for a WRITE the server cut short, but left the stream there, holding the start of the value and reading as a real one. They now delete it, as they already did when the server refused the write.
 - **A refused FinderInfo write no longer deletes the old FinderInfo.** Samba's `vfs_fruit` keeps the old value when it refuses the new one, and the cleanup after the failed write deleted it. The cleanup now reads back what the stream holds, and deletes it only if it's empty or the start of the value you were writing.
 - **`set_xattr` can write FinderInfo over an empty `AFP_AfpInfo` stream**, which a write interrupted by a lost connection can leave. It answered `InvalidData` every time until the stream was removed.

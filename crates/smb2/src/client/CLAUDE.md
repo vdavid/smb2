@@ -103,6 +103,15 @@ The queue takes ownership of the packed frame. WRITE requests borrow their paylo
   `prepare_request` allocates the message id: an id allocated and then never sent leaves a hole that Samba's sequence
   window can't move past, which stalls a live connection. `QueuedFrame` holds the frame's count in `send_queue_depth`
   until its ack (or its drop), so a cancelled caller can't leave the gauge counting it.
+- **A queued frame's wait ends with the writer, not only with its answer** (issue #76). A reserved slot still works after
+  the writer is gone, so a frame built while the connection died went into a queue nobody reads, and its caller waited
+  forever: the queue lives in `Inner`, which the waiting `QueuedFrame` itself held alive. `QueuedFrame::settle` now
+  also watches its own queue close (`Sender::closed`), which happens however the writer ends, aborts included, and then
+  looks at the answer once more, so a written frame still counts as sent. `writer_loop` drains the closed queue on its way
+  out, to free late frames; it lets go of the socket first, because the drain waits for whoever holds a slot.
+  ❌ Don't watch `SocketLife` there: it ends before the writer answers a failed write, so `SendFailed` would be lost.
+  ❌ Don't add a time limit: slow isn't dead. ❌ Don't take the queue from `inner.write_tx` when settling: a revival
+  swaps it.
 - **Whole frames only.** `TcpTransport::send` writes a 4-byte length header and then the body. A caller cancelled
   between the two used to leave a header with no body on the wire and every later frame landed inside it — and
   consumers cancel constantly (a user aborting a copy). Queuing the frame as one message makes that unreachable.

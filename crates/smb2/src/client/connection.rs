@@ -806,10 +806,30 @@ impl Drop for EndsSocketLife {
 ///
 /// Exits once the socket's [`SocketLife`] ends, so a connection declared dead
 /// lets go of the socket straight away. A frame already being written finishes
-/// (or times out) first; the ones still queued answer `Error::Disconnected`.
+/// (or times out) first; the ones still queued answer `Error::Disconnected`,
+/// and so does one still on its way into a slot reserved earlier.
 async fn writer_loop(
     sender: Arc<dyn TransportSend>,
     mut rx: mpsc::Receiver<WriteJob>,
+    inner: Weak<Inner>,
+    life: SocketLife,
+) {
+    // Takes the socket and the life with it: ❌ neither may wait for the
+    // drain below, which waits for callers.
+    write_frames(sender, &mut rx, inner, life).await;
+    // Closing takes no new reservations and tells every `QueuedFrame` that
+    // nothing more will be written. Slots already reserved stay usable, and
+    // `recv` waits for each of them, so a frame that comes in late is freed
+    // here and not kept until the connection goes. An abort skips this, which
+    // costs only that memory: `QueuedFrame::settle` doesn't depend on it.
+    rx.close();
+    while rx.recv().await.is_some() {}
+}
+
+/// [`writer_loop`] while the socket is good for writing.
+async fn write_frames(
+    sender: Arc<dyn TransportSend>,
+    rx: &mut mpsc::Receiver<WriteJob>,
     inner: Weak<Inner>,
     life: SocketLife,
 ) {
@@ -2160,6 +2180,11 @@ struct Inner {
     /// Handle for the writer task, aborted with the receiver task when the
     /// last `Connection` clone drops.
     writer_task: StdMutex<Option<rt::TaskHandle>>,
+    /// Runs once, in the gap between a frame being built and it going into the
+    /// queue slot its caller reserved. Nothing awaits there, so a test has no
+    /// other way to end the connection inside it.
+    #[cfg(test)]
+    before_queueing: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Handle for the ECHO keepalive task. Aborted with the others when the
     /// last `Connection` clone drops.
     keepalive_task: StdMutex<Option<rt::TaskHandle>>,
@@ -2462,6 +2487,8 @@ impl Inner {
             }),
             send_timeout: StdMutex::new(Some(SEND_TIMEOUT)),
             writer_task: StdMutex::new(None),
+            #[cfg(test)]
+            before_queueing: StdMutex::new(None),
             keepalive_task: StdMutex::new(None),
             receiver_task: StdMutex::new(None),
             sweeper_task: StdMutex::new(None),
@@ -2503,12 +2530,12 @@ impl Inner {
     /// frame — keeps `wire_bytes_sent` from drifting as new send sites
     /// are added.
     async fn send_and_count(self: &Arc<Self>, bytes: Vec<u8>, command: Command) -> Result<()> {
-        let (job, frame) = self.write_job(bytes, command);
         // Snapshot the queue rather than holding the lock across the await: a
         // revival may swap it underneath us, and enqueuing into the retired
         // queue is exactly right — that frame belongs to the dead session and
         // must not reach the new socket.
         let write_tx = self.write_tx.lock().unwrap().clone();
+        let (job, frame) = self.write_job(&write_tx, bytes, command);
         if write_tx.send(job).await.is_err() {
             // The writer task is gone, so the connection is dead.
             return Err(Error::Disconnected);
@@ -2516,14 +2543,20 @@ impl Inner {
         frame.settle().await
     }
 
-    /// A frame ready for the writer task, and the handle that waits for its
-    /// outcome. The frame counts in `send_queue_depth` from here until that
-    /// handle is settled or dropped.
-    fn write_job(self: &Arc<Self>, bytes: Vec<u8>, command: Command) -> (WriteJob, QueuedFrame) {
+    /// A frame ready for `queue`, and the handle that waits for its outcome.
+    /// The frame counts in `send_queue_depth` from here until that handle is
+    /// settled or dropped.
+    fn write_job(
+        self: &Arc<Self>,
+        queue: &mpsc::Sender<WriteJob>,
+        bytes: Vec<u8>,
+        command: Command,
+    ) -> (WriteJob, QueuedFrame) {
         let (done_tx, done_rx) = oneshot::channel();
         let queued_at = std::time::Instant::now();
         let frame = QueuedFrame {
             inner: Arc::clone(self),
+            queue: queue.clone(),
             done: done_rx,
             len: bytes.len(),
             command,
@@ -2547,6 +2580,10 @@ impl Inner {
 /// counting a frame forever.
 struct QueuedFrame {
     inner: Arc<Inner>,
+    /// The queue the frame went into, so [`settle`](Self::settle) hears when
+    /// the writer reading it stops. ❌ Never read it off `inner` instead: a
+    /// revival swaps that one for the new socket's.
+    queue: mpsc::Sender<WriteJob>,
     done: oneshot::Receiver<Result<()>>,
     len: usize,
     command: Command,
@@ -2555,15 +2592,33 @@ struct QueuedFrame {
 
 impl QueuedFrame {
     /// Wait for the writer task, and count the bytes once they're out.
+    ///
+    /// Two things end the wait: the writer's answer, or the writer stopping,
+    /// which closes the queue however it happens (a return, a panic, an
+    /// abort). The answer alone isn't enough. A reserved slot can still be
+    /// used after the writer is gone, and that frame's `done` sender then sits
+    /// in a queue nobody reads, which this very wait keeps alive through
+    /// `inner`: a request hung for good that way (issue #76).
+    ///
+    /// ❌ Not [`SocketLife`], and not a time limit. The life ends BEFORE the
+    /// writer answers a frame whose write failed, so watching it would turn
+    /// that caller's `SendFailed` into a bare `Disconnected`. And a slow link
+    /// may need long for a big frame; only [`Error::SendTimeout`] judges that.
     async fn settle(mut self) -> Result<()> {
-        let outcome = (&mut self.done).await;
+        let outcome = match select(&mut self.done, pin!(self.queue.closed())).await {
+            Either::Left((outcome, _)) => outcome.ok(),
+            // The writer answers before it stops, so what it said about this
+            // frame is here by now, even if it landed since the last look. A
+            // frame that was written counts as sent.
+            Either::Right(_) => self.done.try_recv().ok(),
+        };
         let (len, command) = (self.len, self.command);
         let waited = self.queued_at.elapsed();
         match outcome {
             // The writer task counts the bytes it actually wrote, so a frame
             // that never made it doesn't inflate `wire_bytes_sent` — the one
             // counter that says whether we are talking to the server at all.
-            Ok(Ok(())) => {
+            Some(Ok(())) => {
                 self.inner
                     .metrics
                     .wire_bytes_sent
@@ -2575,9 +2630,9 @@ impl QueuedFrame {
                 }
                 Ok(())
             }
-            Ok(Err(e)) => Err(e),
-            // Writer task died between accepting the job and answering.
-            Err(_) => Err(Error::Disconnected),
+            Some(Err(e)) => Err(e),
+            // The writer stopped without getting to this frame.
+            None => Err(Error::Disconnected),
         }
     }
 }
@@ -4622,25 +4677,32 @@ impl Connection {
         let Ok(slot) = write_tx.try_reserve() else {
             return Ok(None);
         };
-        self.queue_reserved(command, body, tree_id, slot, reservation)
+        self.queue_reserved(command, body, tree_id, &write_tx, slot, reservation)
             .map(Some)
     }
 
     /// Build a request whose credit and queue slot are in hand, and queue it
-    /// for the writer task without awaiting anything.
+    /// for the writer task without awaiting anything. `slot` is one of
+    /// `write_tx`'s.
     fn queue_reserved(
         &self,
         command: Command,
         body: &dyn Pack,
         tree_id: Option<TreeId>,
+        write_tx: &mpsc::Sender<WriteJob>,
         slot: mpsc::Permit<'_, WriteJob>,
         mut reservation: CreditReservation,
     ) -> Result<QueuedRequest> {
         let request = self.prepare_request(command, body, tree_id, 1, &mut reservation)?;
-        let (job, frame) = self.inner.write_job(request.wire, command);
+        #[cfg(test)]
+        if let Some(hook) = self.inner.before_queueing.lock().unwrap().take() {
+            hook();
+        }
+        let (job, frame) = self.inner.write_job(write_tx, request.wire, command);
         // Lands behind every frame already handed over and ahead of every
-        // one handed over after. A writer gone meanwhile drops it, and the
-        // frame's ack reports `Disconnected`.
+        // one handed over after. The slot works even if the writer has gone
+        // since it was reserved; nobody may read the frame then, and
+        // `QueuedFrame::settle` reports `Disconnected`.
         slot.send(job);
         // Spent from here on: the frame goes out, or the connection dies
         // with the session that funded it. Refunding it now would let the
@@ -4744,6 +4806,7 @@ impl Connection {
             Command::Close,
             &body,
             Some(close.tree_id),
+            &write_tx,
             slot,
             reservation,
         )
@@ -11350,6 +11413,253 @@ mod send_path_liveness_tests {
         for task in tasks {
             task.abort();
         }
+    }
+
+    // ── A frame queued as the writer goes away ─────────────────────────────
+    //
+    // A reserved queue slot outlives the writer that was going to read it, so
+    // each of these ends the connection between the reserve and the send. They
+    // run on several threads because that gap has no await in it: the writer
+    // can only go while the sender is held up, on another thread.
+
+    /// How long a request may take to hear that its connection died. Only a
+    /// hang reaches it.
+    const TOLD_WITHIN: Duration = Duration::from_secs(5);
+
+    /// Run `end` on `conn` the next time a frame is about to go into its
+    /// reserved slot, and hold that frame until the writer it was reserved
+    /// with has stopped taking frames.
+    fn end_before_queueing(conn: &Connection, end: impl FnOnce(&Connection) + Send + 'static) {
+        let weak = Arc::downgrade(&conn.inner);
+        let queue = conn.inner.write_tx.lock().unwrap().downgrade();
+        let runtime = tokio::runtime::Handle::current();
+        let hook = move || {
+            let _in_runtime = runtime.enter();
+            let conn = Connection {
+                inner: weak.upgrade().expect("its own caller holds it"),
+                pin: None,
+            };
+            end(&conn);
+            let queue = queue.upgrade().expect("the caller's slot holds it");
+            let deadline = std::time::Instant::now() + TOLD_WITHIN;
+            while !queue.is_closed() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the writer never stopped"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        *conn.inner.before_queueing.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// Queue an ECHO the way `Drop` does, off the runtime's own threads so the
+    /// hook may block.
+    async fn queue_echo(conn: &Connection) -> QueuedRequest {
+        let conn = conn.clone();
+        tokio::task::spawn_blocking(move || {
+            conn.dispatch_without_waiting(Command::Echo, &EchoRequest, None)
+        })
+        .await
+        .expect("task panicked")
+        .expect("the request was registered while the connection was up")
+        .expect("a credit and a slot are free")
+    }
+
+    async fn assert_told_disconnected(queued: QueuedRequest) {
+        let answer = tokio::time::timeout(TOLD_WITHIN, queued.response())
+            .await
+            .expect("a frame no writer will ever read must fail, not wait forever");
+        assert!(matches!(answer, Err(Error::Disconnected)), "got {answer:?}");
+    }
+
+    /// Drop the last handle and check the connection really goes. A frame
+    /// still waiting held it alive, so this is the leak half of the hang.
+    async fn assert_let_go(conn: Connection) {
+        assert_eq!(conn.send_queue_depth(), 0, "no frame is still waiting");
+        let weak = Arc::downgrade(&conn.inner);
+        drop(conn);
+        wait_for(|| weak.upgrade().is_none().then_some(())).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_frame_queued_as_the_connection_dies_fails_instead_of_hanging() {
+        let mock = Arc::new(MockTransport::new());
+        let conn = connection_with_a_session(&mock);
+        end_before_queueing(&conn, Connection::mark_dead);
+
+        let queued = queue_echo(&conn).await;
+
+        assert_told_disconnected(queued).await;
+        assert_eq!(mock.sent_count(), 0, "and it never reached the wire");
+        // The frame itself is freed too, though the connection is still held:
+        // its slot is back.
+        let queue = conn.inner.write_tx.lock().unwrap().clone();
+        wait_for(|| (queue.capacity() == WRITE_QUEUE_DEPTH).then_some(())).await;
+        drop(queue);
+        assert_let_go(conn).await;
+    }
+
+    /// The same, for a writer a revival stops from outside.
+    ///
+    /// The revived connection keeps working: the dead queue's end is not the
+    /// new one's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_frame_queued_as_a_revival_replaces_the_writer_fails_and_the_next_one_works() {
+        let mock = Arc::new(MockTransport::new());
+        let conn = connection_with_a_session(&mock);
+        let revived = Arc::new(MockTransport::new());
+        let next = Arc::clone(&revived);
+        end_before_queueing(&conn, move |conn| revive_on(conn, &next));
+
+        let queued = queue_echo(&conn).await;
+        // On the new queue before the old frame is told, so the two overlap.
+        let on_the_new_socket = queue_echo(&conn).await;
+
+        assert_told_disconnected(queued).await;
+        assert_eq!(mock.sent_count(), 0, "the dead socket got nothing");
+        wait_for(|| (revived.sent_count() == 1).then_some(())).await;
+        revived.queue_response(echo_response(on_the_new_socket.msg_id));
+        tokio::time::timeout(TOLD_WITHIN, on_the_new_socket.response())
+            .await
+            .expect("the new connection answers")
+            .expect("a request on the new connection must not fail with the old one");
+        assert_let_go(conn).await;
+    }
+
+    /// A deferred CLOSE has no caller at all: a task waits for its answer, and
+    /// that task used to keep the whole connection alive for good.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deferred_close_queued_as_the_connection_dies_lets_the_connection_go() {
+        let mock = Arc::new(MockTransport::new());
+        let conn = connection_with_a_session(&mock);
+        conn.defer_close(
+            TreeId(1),
+            FileId {
+                persistent: 1,
+                volatile: 2,
+            },
+            "test handle",
+        );
+        end_before_queueing(&conn, Connection::mark_dead);
+
+        let sender = conn.clone();
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            runtime.block_on(sender.send_deferred_closes());
+        })
+        .await
+        .expect("task panicked");
+
+        assert!(
+            conn.inner.before_queueing.lock().unwrap().is_none(),
+            "the CLOSE got as far as its slot"
+        );
+        assert!(conn.inner.deferred_closes.lock().unwrap().is_empty());
+        wait_for(|| (conn.send_queue_depth() == 0).then_some(())).await;
+        assert_eq!(mock.sent_count(), 0);
+        assert_let_go(conn).await;
+    }
+
+    /// A writer stopped from outside gets no chance to drain its queue, so the
+    /// frame's own wait has to notice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_frame_queued_as_the_writer_is_aborted_fails_instead_of_hanging() {
+        let conn = connection_with_a_session(&Arc::new(MockTransport::new()));
+        end_before_queueing(&conn, |conn| {
+            let writer = conn.inner.writer_task.lock().unwrap().take();
+            writer.expect("a live connection has a writer").abort();
+        });
+
+        assert_told_disconnected(queue_echo(&conn).await).await;
+        assert_let_go(conn).await;
+    }
+
+    /// What the writer said about a frame stands, however close behind it the
+    /// writer stops: a frame that was written counts as sent, and a failed
+    /// write keeps its own error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_just_before_the_writer_stops_is_never_lost() {
+        let conn = connection_with_a_session(&Arc::new(MockTransport::new()));
+        for round in 0..20_000u64 {
+            let (queue, mut rx) = mpsc::channel(1);
+            let (job, frame) = conn.inner.write_job(&queue, vec![0; 10], Command::Echo);
+            queue.try_send(job).expect("there is room");
+            let settling = tokio::spawn(frame.settle());
+            // Vary where in its wait the frame is when the answer comes.
+            for _ in 0..round % 64 {
+                std::hint::spin_loop();
+            }
+            let job = rx.try_recv().expect("it was just queued");
+            let written = round % 2 == 0;
+            let _ = job
+                .done
+                .send(if written { Ok(()) } else { Err(Error::Timeout) });
+            drop(rx);
+
+            let outcome = settling.await.expect("task panicked");
+            if written {
+                assert!(outcome.is_ok(), "round {round}: got {outcome:?}");
+            } else {
+                assert!(
+                    matches!(outcome, Err(Error::Timeout)),
+                    "round {round}: got {outcome:?}"
+                );
+            }
+        }
+        assert_eq!(conn.metrics().wire_bytes_sent, 10 * 10_000);
+        assert_eq!(conn.send_queue_depth(), 0);
+    }
+
+    /// The opposite bug: a frame that is only slow to get out must be waited
+    /// for, however long, and so must the ones queued behind it.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_frame_and_the_ones_behind_it_are_never_ended_early() {
+        let mock = Arc::new(MockTransport::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let conn = Connection::from_transport(
+            Box::new(GatedSend {
+                inner: Arc::clone(&mock),
+                gate: Arc::clone(&gate),
+                stall_first: AtomicUsize::new(1),
+            }),
+            Box::new(Arc::clone(&mock)),
+            "test-server",
+        );
+        start_a_session(&conn);
+        conn.set_send_timeout(None);
+        let queue = |conn: &Connection| {
+            conn.dispatch_without_waiting(Command::Echo, &EchoRequest, None)
+                .unwrap()
+                .expect("a credit and a slot are free")
+        };
+        let slow = queue(&conn);
+        let behind = queue(&conn);
+        let answers = [slow.msg_id, behind.msg_id].map(echo_response);
+        let mut both =
+            tokio::spawn(async move { tokio::join!(slow.response(), behind.response()) });
+
+        tokio::time::timeout(Duration::from_secs(3600), &mut both)
+            .await
+            .expect_err("nothing went wrong, so nothing may end the wait");
+
+        gate.notify_waiters();
+        mock.queue_responses(answers.into());
+        let (slow, behind) = both.await.expect("task panicked");
+        slow.expect("the slow frame went out in the end");
+        behind.expect("and so did the one behind it");
+    }
+
+    /// A caller that goes away before asking leaves nothing behind either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_caller_of_a_frame_queued_too_late_leaves_nothing_behind() {
+        let conn = connection_with_a_session(&Arc::new(MockTransport::new()));
+        end_before_queueing(&conn, Connection::mark_dead);
+
+        drop(queue_echo(&conn).await);
+
+        assert!(conn.outstanding_requests().is_empty());
+        assert_let_go(conn).await;
     }
 
     /// A send half that parks the first `stall_first` frames until released.

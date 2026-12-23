@@ -307,7 +307,9 @@ discover a new pitfall that involves 2+ modules, add it to this list.
     (`Error::SendTimeout`, 20 s default) and tears the connection down, because a write abandoned partway leaves half a
     frame on the wire. Handing over whole frames also removes a second hazard: a caller cancelled between
     `TcpTransport::send`'s length-header write and its body write used to desynchronize the stream permanently, and
-    consumers cancel routinely. A write that fails outright tears the connection down the same way, so the caller whose
+    consumers cancel routinely. The wait for the writer's ack ends when the writer does, not only when it answers: a queue
+    slot reserved before the connection died still takes a frame afterwards, and that request used to wait forever
+    (issue #76). A write that fails outright tears the connection down the same way, so the caller whose
     frame it was gets `Error::SendFailed` (`ErrorKind::ConnectionLost`, the OS error as its source), never the raw
     `Error::Io`, which reads as "the connection may be fine". Spans `client/connection.rs` + `transport/tcp.rs`.
 17. **Waiters deregister on drop** ✅ -- `register_waiter` returns a `WaiterGuard` whose `Drop` removes the map entry, so
