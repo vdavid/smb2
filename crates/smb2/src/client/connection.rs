@@ -7313,16 +7313,23 @@ fn inspect_sub_frame(
 /// Also closes the socket, by ending its [`SocketLife`]: a dead connection
 /// holds no socket, however long a consumer keeps it around. A revival
 /// dials a new one.
+///
+/// ❌ The socket's life and the credits end under that lock too, never after
+/// it. Whoever sees `disconnected` may revive the connection at once, and a
+/// revival starts by taking this lock, so it waits for the teardown to be
+/// through. Without that, what was left of the teardown ended the REVIVED
+/// socket or its credits, on a connection that then said it was alive: every
+/// request failed, and nothing was ever going to revive it.
 fn fan_error_to_waiters(inner: &Inner, e: &Error) {
     let drained: Vec<(MessageId, Waiter)> = {
         let mut waiters = inner.waiters.lock().unwrap();
         inner.disconnected.store(true, Ordering::Release);
+        inner.socket_life.lock().unwrap().end();
+        // Sends parked on credits are waiting for a grant that can no longer
+        // arrive. Wake them now instead of letting each burn its full deadline.
+        inner.credits.close();
         waiters.drain().collect()
     };
-    inner.socket_life.lock().unwrap().end();
-    // Sends parked on credits are waiting for a grant that can no longer
-    // arrive. Wake them now instead of letting each burn its full deadline.
-    inner.credits.close();
     for (_id, waiter) in drained {
         let _ = waiter.tx.send(Routed {
             result: Err(clone_err_for_waiters(e)),
@@ -10978,6 +10985,7 @@ mod send_path_liveness_tests {
     use super::*;
     use crate::msg::echo::EchoRequest;
     use crate::transport::mock::MockTransport;
+    use std::future::Future;
     use std::sync::atomic::AtomicUsize;
 
     /// A send half that accepts the first `stall_after` frames and then parks
@@ -11384,6 +11392,50 @@ mod send_path_liveness_tests {
         let close = mock.sent_message(1).unwrap();
         let header = Header::unpack(&mut ReadCursor::new(&close)).unwrap();
         assert_eq!(header.command, Command::Close);
+    }
+
+    /// Notes, whenever a teardown wakes it, whether a revival could start at
+    /// that moment. One starts by taking the waiters lock.
+    struct CouldRevive {
+        inner: Weak<Inner>,
+        seen: StdMutex<Vec<bool>>,
+    }
+
+    impl std::task::Wake for CouldRevive {
+        fn wake(self: Arc<Self>) {
+            let inner = self.inner.upgrade().expect("the test holds it");
+            let could = inner.waiters.try_lock().is_ok();
+            self.seen.lock().unwrap().push(could);
+        }
+    }
+
+    /// Whoever finds the connection dead may revive it at once, while the
+    /// thread that declared it dead is still at it. What was left of that
+    /// teardown used to land on the revived connection, ending its socket or
+    /// closing its credits: every request failed with `Disconnected`, while
+    /// the connection said it was alive, so `reconnect_if_needed` did nothing
+    /// and it never came back.
+    ///
+    /// The window is a few instructions wide, so this doesn't try to hit it.
+    /// It looks at the two steps that did the damage, from inside each.
+    #[tokio::test]
+    async fn no_revival_can_start_until_a_teardown_is_through() {
+        let conn = connection_with_a_session(&Arc::new(MockTransport::new()));
+        let spy = Arc::new(CouldRevive {
+            inner: Arc::downgrade(&conn.inner),
+            seen: StdMutex::new(Vec::new()),
+        });
+        let waker = Arc::clone(&spy).into();
+        let mut cx = std::task::Context::from_waker(&waker);
+        let life = conn.inner.socket_life.lock().unwrap().clone();
+        let mut socket_ends = pin!(life.ended());
+        let mut credits_close = pin!(conn.inner.credits.reserve(65));
+        assert!(socket_ends.as_mut().poll(&mut cx).is_pending());
+        assert!(credits_close.as_mut().poll(&mut cx).is_pending());
+
+        conn.mark_dead();
+
+        assert_eq!(*spy.seen.lock().unwrap(), [false, false]);
     }
 
     /// A request queued from `Drop` that finds the writer's queue full sends
