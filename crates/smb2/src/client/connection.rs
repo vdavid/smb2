@@ -2703,6 +2703,15 @@ impl Inner {
         (!life.is_over()).then_some(waiters)
     }
 
+    /// The session this connection has right now.
+    fn current_pin(&self) -> SessionPin {
+        SessionPin {
+            connection: self.client_guid,
+            generation: self.revivals.load(Ordering::Acquire),
+            session_id: self.crypto.lock().unwrap().session_id,
+        }
+    }
+
     /// How the send side looks as of `now`, and advance the sweeper's memory.
     ///
     /// ❌ Only the connection sweeper may call this: it consumes the previous
@@ -3444,11 +3453,7 @@ impl Connection {
 
     /// The session this connection has right now.
     fn current_pin(&self) -> SessionPin {
-        SessionPin {
-            connection: self.inner.client_guid,
-            generation: self.generation(),
-            session_id: self.session_id(),
-        }
+        self.inner.current_pin()
     }
 
     pub(crate) fn pin_is_current(&self, pin: SessionPin) -> bool {
@@ -7057,8 +7062,8 @@ async fn receiver_loop(
             match inspect_sub_frame(&mut decoded[sub.clone()], was_encrypted, &inner, &life) {
                 Ok(SubFrameVerdict::Route(msg_id, result)) => verdicts.push((msg_id, result, sub)),
                 Ok(SubFrameVerdict::Skip) => { /* notification / STATUS_PENDING */ }
-                Ok(SubFrameVerdict::AckOplockBreak(brk, tree_id)) => {
-                    acknowledge_oplock_break(&inner, brk, tree_id);
+                Ok(SubFrameVerdict::AckOplockBreak(ack)) => {
+                    acknowledge_oplock_break(&inner, ack);
                 }
                 Err(e) => {
                     inner
@@ -7241,7 +7246,15 @@ pub(crate) enum SubFrameAction {
 enum SubFrameVerdict {
     Route(MessageId, std::result::Result<Header, Error>),
     Skip,
-    AckOplockBreak(crate::msg::oplock_break::OplockBreak, TreeId),
+    AckOplockBreak(OplockAck),
+}
+
+/// An oplock break to acknowledge, on the session it arrived on.
+#[derive(Debug)]
+struct OplockAck {
+    brk: crate::msg::oplock_break::OplockBreak,
+    tree_id: TreeId,
+    pin: SessionPin,
 }
 
 /// [`inspect_sub_frame`] for a sub-frame held on its own, building the frame
@@ -7335,14 +7348,20 @@ fn inspect_sub_frame(
                 &sub[Header::SIZE..],
             ));
             if let Ok(brk) = parsed {
-                let tree = inner
-                    .oplock_trees
-                    .lock()
-                    .unwrap()
-                    .get(&brk.file_id)
-                    .copied();
-                if let Some(tree_id) = tree {
-                    return Ok(SubFrameVerdict::AckOplockBreak(brk, tree_id));
+                // The registration goes now: the handle keeps working, it just
+                // stops being resumable. Under the same check as everything
+                // else a frame changes, since the new session may have
+                // registered an open of its own with this file id.
+                let ours = inner.waiters_of(life).and_then(|_waiters| {
+                    let tree_id = inner.oplock_trees.lock().unwrap().remove(&brk.file_id)?;
+                    Some((tree_id, inner.current_pin()))
+                });
+                if let Some((tree_id, pin)) = ours {
+                    return Ok(SubFrameVerdict::AckOplockBreak(OplockAck {
+                        brk,
+                        tree_id,
+                        pin,
+                    }));
                 }
                 debug!(
                     "recv: oplock break for a handle we hold no oplock on, file_id={:?}",
@@ -11695,6 +11714,60 @@ mod send_path_liveness_tests {
         }
     }
 
+    /// An oplock break is about a handle of the session it arrived on. Its
+    /// acknowledgment goes out from a task of its own, so a revival can come
+    /// first, and the new session may have given the same ids to another file.
+    #[tokio::test]
+    async fn an_oplock_break_from_before_a_revival_is_not_acknowledged_on_the_new_session() {
+        let first = Arc::new(MockTransport::new());
+        let conn = connection_with_a_session(&first);
+        let file_id = FileId {
+            persistent: 1,
+            volatile: 2,
+        };
+        conn.inner
+            .oplock_trees
+            .lock()
+            .unwrap()
+            .insert(file_id, TreeId(1));
+        let brk = pack_message(
+            &response_header(Command::OplockBreak, MessageId::UNSOLICITED),
+            &crate::msg::oplock_break::OplockBreak {
+                oplock_level: OplockLevel::None,
+                file_id,
+            },
+        );
+        let life = conn.inner.socket_life.lock().unwrap().clone();
+        let verdict = inspect_sub_frame(&mut brk.clone(), false, &conn.inner, &life).unwrap();
+        let SubFrameVerdict::AckOplockBreak(ack) = verdict else {
+            panic!("got {verdict:?}");
+        };
+
+        let revived = Arc::new(MockTransport::new());
+        revive_on(&conn, &revived);
+        // The new session's own open, which happens to get the same id.
+        conn.inner
+            .oplock_trees
+            .lock()
+            .unwrap()
+            .insert(file_id, TreeId(1));
+        acknowledge_oplock_break(&conn.inner, ack);
+
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(revived.sent_count(), 0);
+        assert_eq!(conn.next_message_id(), 0);
+        assert!(
+            conn.inner
+                .oplock_trees
+                .lock()
+                .unwrap()
+                .contains_key(&file_id),
+            "a break for the new session's open must still be answered"
+        );
+    }
+
     /// A socket whose very last word comes just as a revival replaces it: the
     /// first call on this half brings the connection back on `revived`, puts
     /// a request on the new session, and only then returns `last_word`. The
@@ -12313,24 +12386,21 @@ mod send_path_liveness_tests {
 ///
 /// Sent on its own task and never awaited: the receiver loop must get back to
 /// reading, and nothing downstream depends on the acknowledgment's response.
-fn acknowledge_oplock_break(
-    inner: &Arc<Inner>,
-    brk: crate::msg::oplock_break::OplockBreak,
-    tree_id: TreeId,
-) {
+fn acknowledge_oplock_break(inner: &Arc<Inner>, ack: OplockAck) {
     use crate::msg::oplock_break::OplockBreak;
+
+    let OplockAck { brk, tree_id, pin } = ack;
 
     debug!(
         "recv: oplock break to {:?} on file_id={:?}; acknowledging so the other \
          client isn't left waiting out the server's break timeout",
         brk.oplock_level, brk.file_id
     );
-    // The handle keeps working; it just stops being resumable.
-    inner.oplock_trees.lock().unwrap().remove(&brk.file_id);
-
+    // Pinned: the task below can run after a revival, and these ids would
+    // then name something else.
     let conn = Connection {
         inner: Arc::clone(inner),
-        pin: None,
+        pin: Some(pin),
     };
     rt::spawn(async move {
         let ack = OplockBreak {
