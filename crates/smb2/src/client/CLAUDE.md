@@ -122,7 +122,9 @@ The queue takes ownership of the packed frame. WRITE requests borrow their paylo
 - **A dead connection doesn't finish its write.** Once `SocketLife` ends, the writer drops the frame it's writing, so
   its caller and everyone queued behind it hear `Disconnected` at once and the socket closes. It used to finish the frame
   first, which on a stuck socket took the whole send deadline, or forever with `set_send_timeout(None)`. The write is
-  polled first, so one that finished still counts as sent and one that failed still says why.
+  polled first, so one that finished still counts as sent and one that failed still says why. The server never has the
+  whole of a frame cut off this way, so the request can't have run; pinned over a real socket by
+  `a_write_cut_off_by_a_dead_connection_never_reaches_the_server_whole`.
 - **Whole frames only.** `TcpTransport::send` writes a 4-byte length header and then the body. A caller cancelled
   between the two used to leave a header with no body on the wire and every later frame landed inside it — and
   consumers cancel constantly (a user aborting a copy). Queuing the frame as one message makes that unreachable.

@@ -120,3 +120,53 @@ async fn marking_a_connection_dead_closes_the_socket() {
         "a connection marked dead must close its socket while the consumer still holds it"
     );
 }
+
+/// Declaring a connection dead ends a write the socket has no room for, and
+/// closes the socket. The server must not have the whole frame then: the
+/// caller hears `Disconnected`, and may send the request again.
+///
+/// The writer used to finish the frame first, which here takes forever.
+#[tokio::test]
+async fn a_write_cut_off_by_a_dead_connection_never_reaches_the_server_whole() {
+    /// More than a loopback socket buffers when nobody reads.
+    const PAYLOAD: usize = 15 * 1024 * 1024;
+    struct Big;
+    impl crate::pack::Pack for Big {
+        fn pack(&self, cursor: &mut crate::pack::WriteCursor) {
+            cursor.write_bytes(&vec![0xAB; PAYLOAD]);
+        }
+    }
+
+    let (conn, mut server) = loopback().await;
+    conn.set_credits(64);
+    conn.set_send_timeout(None);
+    let sender = conn.clone();
+    let write = tokio::spawn(async move {
+        sender
+            .execute(crate::types::Command::Write, &Big, None)
+            .await
+    });
+    // The writer is in the middle of the frame once its first bytes arrive.
+    let mut first = [0u8; 4];
+    server.read_exact(&mut first).await.unwrap();
+
+    conn.mark_dead();
+
+    let outcome = tokio::time::timeout(CLOSE_BUDGET, write)
+        .await
+        .expect("a dead connection must not hold its caller")
+        .unwrap();
+    assert!(
+        matches!(outcome, Err(crate::Error::Disconnected)),
+        "got {outcome:?}"
+    );
+    let mut rest = Vec::new();
+    // A reset instead of an EOF is a closed socket too.
+    let _ = tokio::time::timeout(CLOSE_BUDGET, server.read_to_end(&mut rest))
+        .await
+        .expect("the socket closes at once");
+    assert!(
+        rest.len() < PAYLOAD,
+        "the server got the whole frame, so the request may have run"
+    );
+}
