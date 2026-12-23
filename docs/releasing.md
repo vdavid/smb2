@@ -110,7 +110,7 @@ that shouldn't ship, or an `include_str!`/`include_bytes!` that reaches outside 
    `.cargo/config.toml` refuses crates younger than three days, our own library included. The recipes set
    `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow` for that one command each; ❌ don't export it in your shell. It lifts
    the window for every crate, so the dry run fails if the packaged `Cargo.lock` holds a version the committed one
-   doesn't. Don't publish past that.
+   doesn't. `just release-publish-cli` runs the dry run again first, so it stops there too.
 
    This is **irreversible** — crates.io versions are immutable. If something is wrong, the recourse is `cargo yank`
    plus a follow-up patch release, not a re-upload. See *Yanking a bad release* below.

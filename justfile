@@ -15,7 +15,7 @@
 #     udeps       - Find unused dependencies (requires nightly + cargo-udeps)
 #
 #   Release helpers:
-#     release-dry     - cargo publish --dry-run for both published crates
+#     release-dry     - cargo publish --dry-run for the library, plus the CLI's file list
 #     release-dry-cli - full CLI dry run, once the library version is on crates.io
 #     release-publish-cli - publish the CLI to crates.io (irreversible)
 #
@@ -282,8 +282,14 @@ release-dry-cli:
     echo "[*] Dry-running the smb2-cli publish..."
     CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo publish --dry-run -p smb2-cli
     version=$(cargo pkgid -p smb2-cli | sed 's/.*[#@]//')
+    packaged="${CARGO_TARGET_DIR:-target}/package/smb2-cli-$version/Cargo.lock"
+    # Without this, a lockfile that isn't there would compare as nothing new.
+    if [ ! -s "$packaged" ]; then
+        echo "[!] No packaged Cargo.lock at $packaged, so its versions can't be checked"
+        exit 1
+    fi
     versions() { awk '/^name = /{name=$3} /^version = "/{print name, $3}' "$1" | sort -u; }
-    unvetted=$(comm -13 <(versions Cargo.lock) <(versions "target/package/smb2-cli-$version/Cargo.lock"))
+    unvetted=$(comm -13 <(versions Cargo.lock) <(versions "$packaged"))
     if [ -n "$unvetted" ]; then
         echo "[!] The packaged Cargo.lock has versions the committed one doesn't:"
         echo "$unvetted"
@@ -291,10 +297,11 @@ release-dry-cli:
     fi
     echo "[+] CLI release dry run complete"
 
-# Irreversible. Run `just release-dry-cli` first and read what it prints.
+# Irreversible. Run `just release-dry-cli` first and read what it prints. This
+# runs it again, so a lockfile check that fails stops the publish.
 #
 # Publish the CLI to crates.io
-release-publish-cli:
+release-publish-cli: release-dry-cli
     @echo "[*] Publishing smb2-cli..."
     @CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo publish -p smb2-cli
     @echo "[+] smb2-cli published"
