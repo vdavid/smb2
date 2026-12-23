@@ -7,6 +7,14 @@ The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **A named stream the server only partly wrote no longer stays behind.** `write_stream`, `set_xattr`, and `set_xattrs_on_new_file` returned an error for a WRITE the server cut short, but left the new stream there, holding the start of the value and reading as a real one. They now delete it, as they already did when the server refused the write.
+
+### Changed
+
+- **A failed `write_stream` or `set_xattr` keeps a stream that was there before the call.** A refused write used to delete the stream even if it already existed. The old value is lost either way, since the server empties the stream before the data arrives, so after an error on an existing stream it's empty or partial: write it again, or delete it.
+
 ## [0.45.0] - 2026-12-23
 
 ### Breaking

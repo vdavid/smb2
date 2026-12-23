@@ -18,7 +18,7 @@ use log::trace;
 
 use crate::client::batch::{self, BatchOptions, BatchResults};
 use crate::client::connection::Connection;
-use crate::client::streams::{is_missing_name, no_streams_if_refused, StreamInfo};
+use crate::client::streams::{is_missing_name, StreamInfo};
 use crate::error::Result;
 use crate::types::Command;
 use crate::{Error, Tree};
@@ -197,7 +197,8 @@ impl Tree {
 
     /// Write an xattr, creating or replacing it. A missing file is
     /// [`ErrorKind::NotFound`](crate::ErrorKind::NotFound) and is never created
-    /// (see [`write_stream`](Self::write_stream)).
+    /// (see [`write_stream`](Self::write_stream), which also says what a failed
+    /// write leaves behind).
     ///
     /// `com.apple.FinderInfo` must be exactly 32 bytes; it reads the stream
     /// around it and writes the whole stream back, so it takes one more round
@@ -446,8 +447,8 @@ impl Tree {
     ///
     /// The results are in input order, each independent of the others. A share
     /// with no named streams answers each with
-    /// [`Error::NamedStreamsUnsupported`]; a value the server won't take (past
-    /// `streams_xattr`'s 64 KiB, say) leaves no stream behind.
+    /// [`Error::NamedStreamsUnsupported`]; a value the server won't take whole
+    /// (past `streams_xattr`'s 64 KiB, say) leaves no new stream behind.
     pub async fn set_xattrs_on_new_file(
         &self,
         conn: &mut Connection,
@@ -491,18 +492,7 @@ impl Tree {
             XATTR_FINDER_INFO => afp_info_with_finder_info(None, value)?,
             _ => value.to_vec(),
         };
-        let wire_name = self.stream_wire_name(path, stream)?;
-        let written = self.write_stream_named(conn, wire_name, &data).await;
-        if let Err(Error::Protocol {
-            command: Command::Write,
-            ..
-        }) = &written
-        {
-            // As in `write_stream`: the CREATE made the stream, and an empty
-            // or partial one reads as real.
-            let _ = self.delete_stream(conn, path, stream).await;
-        }
-        no_streams_if_refused(written, path)
+        self.write_stream_unprobed(conn, path, stream, &data).await
     }
 }
 
@@ -842,6 +832,37 @@ mod tests {
                 "com.apple.metadata:_kMDItemUserTags",
             ]
         );
+    }
+
+    /// The copy's write path cleans up like `write_stream` does.
+    #[tokio::test]
+    async fn a_short_write_on_a_new_file_leaves_no_attribute() {
+        use crate::client::test_helpers::{
+            build_create_response_with_action, build_set_info_response, build_write_response,
+        };
+        use crate::msg::create::CreateAction;
+
+        let (mock, mut conn, tree) = connected().await;
+        mock.queue_response(build_compound_response_frame(&[
+            build_create_response_with_action(FILE, 0, CreateAction::FileCreated),
+            build_write_response(1),
+            build_close_response(),
+        ]));
+        mock.queue_response(build_compound_response_frame(&[
+            build_create_response(FILE, 0),
+            build_set_info_response(),
+            build_close_response(),
+        ]));
+        mock.queue_response(listing(&[]));
+        let results = tree
+            .set_xattrs_on_new_file(&mut conn, "f.txt", &[("user.a", b"abc")])
+            .await;
+        assert_eq!(
+            results[0].as_ref().unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        // TreeConnect, the write, the delete, and the delete's check.
+        assert_eq!(mock.sent_count(), 4);
     }
 
     #[tokio::test]

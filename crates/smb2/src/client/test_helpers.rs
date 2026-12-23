@@ -87,6 +87,16 @@ pub(crate) fn setup_connection_with_max_read(
 
 /// Build a CREATE response with the given file ID and end-of-file size.
 pub(crate) fn build_create_response(file_id: FileId, end_of_file: u64) -> Vec<u8> {
+    build_create_response_with_action(file_id, end_of_file, CreateAction::FileOpened)
+}
+
+/// [`build_create_response`] saying whether the CREATE made the file or found
+/// it there.
+pub(crate) fn build_create_response_with_action(
+    file_id: FileId,
+    end_of_file: u64,
+    create_action: CreateAction,
+) -> Vec<u8> {
     let mut h = Header::new_request(Command::Create);
     h.flags.set_response();
     h.credits = 32;
@@ -94,7 +104,7 @@ pub(crate) fn build_create_response(file_id: FileId, end_of_file: u64) -> Vec<u8
     let body = CreateResponse {
         oplock_level: OplockLevel::None,
         flags: 0,
-        create_action: CreateAction::FileOpened,
+        create_action,
         creation_time: FileTime::ZERO,
         last_access_time: FileTime::ZERO,
         last_write_time: FileTime::ZERO,

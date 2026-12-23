@@ -8552,6 +8552,33 @@ async fn fruit_a_refused_write_leaves_no_stream() {
         .is_empty());
 }
 
+/// A stream that was there before the refused write stays: `write_stream`
+/// deletes only what its own CREATE made, which it reads off `CreateAction`.
+/// The old value is gone either way, since the CREATE emptied the stream.
+#[tokio::test]
+#[ignore]
+async fn fruit_a_refused_write_keeps_a_stream_that_was_there_before() {
+    let (mut conn, tree) = connect_fruit().await;
+    let dir = fruit_scratch(&mut conn, &tree, "too_big_over_old").await;
+    let file = format!("{dir}/f.txt");
+    tree.write_stream(&mut conn, &file, "user.big", b"old")
+        .await
+        .unwrap();
+
+    let err = tree
+        .write_stream(&mut conn, &file, "user.big", &vec![1u8; 200 * 1024])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.status(),
+        Some(smb2::types::status::NtStatus::FILE_SYSTEM_LIMITATION)
+    );
+    let streams = tree.list_streams(&mut conn, &file).await.unwrap();
+    assert_eq!(streams.len(), 1);
+    assert_eq!(streams[0].name, "user.big");
+    assert_eq!(streams[0].size, 0);
+}
+
 #[tokio::test]
 #[ignore]
 async fn fruit_finder_info_lives_in_afp_info_and_keeps_the_rest_of_it() {

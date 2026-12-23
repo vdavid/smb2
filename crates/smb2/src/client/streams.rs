@@ -24,7 +24,9 @@ use crate::client::tree::{all_or_first_err, OpenHandle, SHARE_ALL};
 use crate::client::watcher::decode_utf16le;
 use crate::error::Result;
 use crate::msg::close::CloseRequest;
-use crate::msg::create::{CreateDisposition, CreateRequest, CreateResponse, ImpersonationLevel};
+use crate::msg::create::{
+    CreateAction, CreateDisposition, CreateRequest, CreateResponse, ImpersonationLevel,
+};
 use crate::msg::query_info::{InfoType, QueryInfoRequest, QueryInfoResponse};
 use crate::msg::read::{ReadRequest, ReadResponse, SMB2_CHANNEL_NONE};
 use crate::msg::set_info::{InfoType as SetInfoType, SetInfoRequest};
@@ -248,7 +250,7 @@ fn protocol(status: NtStatus, command: Command) -> Error {
 /// What a refused stream CREATE means. Both the path and the stream name went
 /// out mapped to a legal form, so a server calling the name invalid has no named
 /// streams: that's what a Samba without a streams module answers.
-pub(super) fn no_streams_if_refused<T>(result: Result<T>, path: &str) -> Result<T> {
+fn no_streams_if_refused<T>(result: Result<T>, path: &str) -> Result<T> {
     match result {
         Err(Error::Protocol {
             status: NtStatus::OBJECT_NAME_INVALID,
@@ -560,9 +562,13 @@ impl Tree {
     /// limit still applies: `streams_xattr` stops at the file system's xattr
     /// size (64 KiB on Linux), with `STATUS_FILE_SYSTEM_LIMITATION`.
     ///
-    /// The server empties the stream before the data arrives, so a write that
-    /// fails loses the old value; this then deletes the stream, so nothing
-    /// partial reads as real.
+    /// The server empties the stream before the data arrives, so a write it
+    /// then refuses or cuts short has lost the old value. What's left depends
+    /// on whether the stream was there before the call. A stream this call made
+    /// is deleted again, so nothing partial reads as real. One that was already
+    /// there is kept, because it isn't this call's to delete: it's empty or
+    /// holds the start of `data`, so on an error write it again, or call
+    /// [`delete_stream`](Self::delete_stream).
     ///
     /// Whether this changes the file's modification time is up to the server,
     /// and they differ: `docs/notes/named-streams-and-xattrs.md`.
@@ -573,36 +579,53 @@ impl Tree {
         stream: &str,
         data: &[u8],
     ) -> Result<()> {
-        let wire_name = self.stream_wire_name(path, stream)?;
+        // A bad stream name is refused before anything is sent.
+        self.stream_wire_name(path, stream)?;
         self.probe_path(conn, path).await?;
         trace!(
             "streams: write path={path:?} stream={stream:?}, len={}",
             data.len()
         );
-        let written = self.write_stream_named(conn, wire_name, data).await;
-        if let Err(Error::Protocol {
-            command: Command::Write,
-            ..
-        }) = &written
-        {
-            // The CREATE already emptied the stream, or made it new. An empty
-            // or partial value left behind reads as a real one, and `streams_xattr`
-            // refuses anything past the file system's xattr limit this way, so
-            // the failed write leaves no stream at all.
-            let _ = self.delete_stream(conn, path, stream).await;
-        }
-        no_streams_if_refused(written, path)?;
+        self.write_stream_unprobed(conn, path, stream, data).await?;
         debug!("streams: wrote path={path:?} stream={stream:?}");
         Ok(())
     }
 
+    /// [`write_stream`](Self::write_stream) without the check that the file is
+    /// there: on a missing one, this creates it.
+    ///
+    /// A failed write that left a stream this call made deletes it again. An
+    /// empty or partial value reads as a real one, and `streams_xattr` refuses
+    /// anything past the file system's xattr limit after making the stream.
+    pub(super) async fn write_stream_unprobed(
+        &self,
+        conn: &mut Connection,
+        path: &str,
+        stream: &str,
+        data: &[u8],
+    ) -> Result<()> {
+        let wire_name = self.stream_wire_name(path, stream)?;
+        let Err(failed) = self.write_stream_named(conn, wire_name, data).await else {
+            return Ok(());
+        };
+        if failed.left_new_stream {
+            if let Err(e) = self.delete_stream(conn, path, stream).await {
+                debug!(
+                    "streams: a failed write's stream couldn't be deleted ({e}) path={path:?} \
+                     stream={stream:?}"
+                );
+            }
+        }
+        no_streams_if_refused(Err(failed.error), path)
+    }
+
     /// CREATE(`FILE_OVERWRITE_IF`) + WRITE + CLOSE, or the chunked form.
-    pub(super) async fn write_stream_named(
+    async fn write_stream_named(
         &self,
         conn: &mut Connection,
         wire_name: String,
         data: &[u8],
-    ) -> Result<()> {
+    ) -> std::result::Result<(), FailedWrite> {
         let conn = &mut self.pinned_conn(conn);
         let conn = &mut conn.pinned_to_session();
         let create = open_request(
@@ -632,27 +655,17 @@ impl Tree {
 
         let responses = all_or_first_err(conn.execute_compound(&ops).await?, ops.len())?;
         if responses[0].header.status != NtStatus::SUCCESS {
-            return Err(protocol(responses[0].header.status, Command::Create));
+            return Err(protocol(responses[0].header.status, Command::Create).into());
         }
-        let file_id = CreateResponse::unpack(&mut ReadCursor::new(&responses[0].body))?.file_id;
+        let created = CreateResponse::unpack(&mut ReadCursor::new(&responses[0].body))?;
+        let file_id = created.file_id;
         let close_frame = &responses[responses.len() - 1];
         if !data.is_empty() {
-            let write_frame = &responses[1];
-            if write_frame.header.status != NtStatus::SUCCESS {
+            if let Err(error) = whole_write(&responses[1], data.len()) {
                 if close_frame.header.status != NtStatus::SUCCESS {
                     let _ = self.close_handle(conn, file_id).await;
                 }
-                return Err(protocol(write_frame.header.status, Command::Write));
-            }
-            let written = WriteResponse::unpack(&mut ReadCursor::new(&write_frame.body))?.count;
-            if written as usize != data.len() {
-                if close_frame.header.status != NtStatus::SUCCESS {
-                    let _ = self.close_handle(conn, file_id).await;
-                }
-                return Err(Error::invalid_data(format!(
-                    "the server wrote {written} of a stream's {} bytes",
-                    data.len()
-                )));
+                return Err(FailedWrite::after(&created, error));
             }
         }
         if close_frame.header.status != NtStatus::SUCCESS {
@@ -672,23 +685,24 @@ impl Tree {
         conn: &mut Connection,
         create: &CreateRequest,
         data: &[u8],
-    ) -> Result<()> {
+    ) -> std::result::Result<(), FailedWrite> {
         let max_write = conn.params().map_or(65536, |p| p.max_write_size);
         let chunk = conn.fundable_chunk(max_write) as usize;
         let frame = conn
             .execute(Command::Create, create, Some(self.tree_id))
             .await?;
         if frame.header.status != NtStatus::SUCCESS {
-            return Err(protocol(frame.header.status, Command::Create));
+            return Err(protocol(frame.header.status, Command::Create).into());
         }
-        let file_id = CreateResponse::unpack(&mut ReadCursor::new(&frame.body))?.file_id;
+        let created = CreateResponse::unpack(&mut ReadCursor::new(&frame.body))?;
+        let file_id = created.file_id;
         let open = OpenHandle::new(self, conn, file_id, "write_stream");
 
         let mut outcome = Ok(());
         for (index, piece) in data.chunks(chunk).enumerate() {
             let write = sentinel_write(file_id, (index * chunk) as u64, piece);
             let charge = credits::charge_for_payload(piece.len() as u64);
-            let frame = conn
+            let answer = conn
                 .execute_with_credits(
                     Command::Write,
                     &write,
@@ -696,26 +710,17 @@ impl Tree {
                     CreditCharge(charge),
                 )
                 .await;
-            let step = frame.and_then(|frame| {
-                if frame.header.status != NtStatus::SUCCESS {
-                    return Err(protocol(frame.header.status, Command::Write));
-                }
-                let written = WriteResponse::unpack(&mut ReadCursor::new(&frame.body))?.count;
-                if written as usize != piece.len() {
-                    return Err(Error::invalid_data(format!(
-                        "the server wrote {written} of a {}-byte chunk",
-                        piece.len()
-                    )));
-                }
-                Ok(())
-            });
-            if step.is_err() {
-                outcome = step;
+            outcome = match answer {
+                Ok(frame) => whole_write(&frame, piece.len())
+                    .map_err(|error| FailedWrite::after(&created, error)),
+                Err(error) => Err(error.into()),
+            };
+            if outcome.is_err() {
                 break;
             }
         }
         let closed = open.close(self, conn).await;
-        outcome.and(closed)
+        outcome.and(closed.map_err(FailedWrite::from))
     }
 
     /// Delete a named stream, leaving the file and its other streams alone.
@@ -814,6 +819,52 @@ impl Tree {
     }
 }
 
+/// A stream write that failed, and whether it left behind a stream that only
+/// exists because of it.
+struct FailedWrite {
+    error: Error,
+    /// ❌ True only when the server said its CREATE made the stream. Deleting
+    /// one that was already there would remove something the caller had, on the
+    /// word of a write that failed.
+    left_new_stream: bool,
+}
+
+impl FailedWrite {
+    /// The server answered a WRITE on the stream `created` opened, with
+    /// anything but the whole value written.
+    fn after(created: &CreateResponse, error: Error) -> Self {
+        FailedWrite {
+            error,
+            left_new_stream: created.create_action == CreateAction::FileCreated,
+        }
+    }
+}
+
+/// Any other failure: nothing was opened, or the connection is what failed, so
+/// there's nothing to delete or no way to.
+impl From<Error> for FailedWrite {
+    fn from(error: Error) -> Self {
+        FailedWrite {
+            error,
+            left_new_stream: false,
+        }
+    }
+}
+
+/// Whether a WRITE's answer says all `sent` bytes landed.
+fn whole_write(frame: &Frame, sent: usize) -> Result<()> {
+    if frame.header.status != NtStatus::SUCCESS {
+        return Err(protocol(frame.header.status, Command::Write));
+    }
+    let written = WriteResponse::unpack(&mut ReadCursor::new(&frame.body))?.count;
+    if written as usize != sent {
+        return Err(Error::invalid_data(format!(
+            "the server wrote {written} of the {sent} bytes a stream WRITE sent"
+        )));
+    }
+    Ok(())
+}
+
 /// Create option: the target must be a directory.
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 
@@ -840,10 +891,11 @@ mod tests {
     use super::*;
     use crate::client::test_helpers::{
         build_close_error_response, build_close_response, build_compound_response_frame,
-        build_create_error_response, build_create_response, build_query_info_error_response,
-        build_query_info_response, build_query_info_response_with_status, build_read_response,
-        build_set_info_response, build_tree_connect_response, build_write_error_response,
-        build_write_response, setup_connection,
+        build_create_error_response, build_create_response, build_create_response_with_action,
+        build_query_info_error_response, build_query_info_response,
+        build_query_info_response_with_status, build_read_response, build_set_info_response,
+        build_tree_connect_response, build_write_error_response, build_write_response,
+        setup_connection,
     };
     use crate::msg::header::Header;
     use crate::msg::tree_connect::ShareType;
@@ -1174,32 +1226,27 @@ mod tests {
         assert_eq!(sent(&mock, 2).0, [Command::Create, Command::Close]);
     }
 
-    #[tokio::test]
-    async fn a_refused_write_closes_the_handle_and_leaves_no_stream() {
-        let (mock, mut conn, tree) = connected().await;
+    /// Queue `write_stream`'s probe of the file, answered with success.
+    fn queue_probe(mock: &MockTransport) {
         mock.queue_response(build_compound_response_frame(&[
             build_create_response(FILE, 0),
             build_close_response(),
         ]));
-        mock.queue_response(build_compound_response_frame(&[
-            build_create_response(FILE, 0),
-            build_write_error_response(NtStatus::FILE_SYSTEM_LIMITATION),
-            build_close_error_response(NtStatus::FILE_SYSTEM_LIMITATION),
-        ]));
-        mock.queue_response(build_close_response());
+    }
+
+    /// Queue what a stream's delete asks for, answered with success.
+    fn queue_delete(mock: &MockTransport) {
         mock.queue_response(build_compound_response_frame(&[
             build_create_response(FILE, 0),
             build_set_info_response(),
             build_close_response(),
         ]));
         mock.queue_response(empty_listing());
-        let err = tree
-            .write_stream(&mut conn, "f.txt", "s", b"too big")
-            .await
-            .unwrap_err();
-        assert_eq!(err.status(), Some(NtStatus::FILE_SYSTEM_LIMITATION));
-        assert_eq!(sent(&mock, 3).0, [Command::Close]);
-        let (commands, create) = sent(&mock, 4);
+    }
+
+    /// Assert that sent message `index` deletes the stream `f.txt:s`.
+    fn assert_deletes_the_stream(mock: &MockTransport, index: usize) {
+        let (commands, create) = sent(mock, index);
         assert_eq!(
             commands,
             [Command::Create, Command::SetInfo, Command::Close]
@@ -1208,21 +1255,95 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_short_write_is_an_error() {
+    async fn a_refused_write_closes_the_handle_and_leaves_no_stream() {
         let (mock, mut conn, tree) = connected().await;
+        queue_probe(&mock);
         mock.queue_response(build_compound_response_frame(&[
-            build_create_response(FILE, 0),
-            build_close_response(),
+            build_create_response_with_action(FILE, 0, CreateAction::FileCreated),
+            build_write_error_response(NtStatus::FILE_SYSTEM_LIMITATION),
+            build_close_error_response(NtStatus::FILE_SYSTEM_LIMITATION),
         ]));
+        mock.queue_response(build_close_response());
+        queue_delete(&mock);
+        let err = tree
+            .write_stream(&mut conn, "f.txt", "s", b"too big")
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), Some(NtStatus::FILE_SYSTEM_LIMITATION));
+        assert_eq!(sent(&mock, 3).0, [Command::Close]);
+        assert_deletes_the_stream(&mock, 4);
+    }
+
+    #[tokio::test]
+    async fn a_short_write_is_an_error_and_leaves_no_stream() {
+        let (mock, mut conn, tree) = connected().await;
+        queue_probe(&mock);
         mock.queue_response(build_compound_response_frame(&[
-            build_create_response(FILE, 0),
+            build_create_response_with_action(FILE, 0, CreateAction::FileCreated),
             build_write_response(1),
             build_close_response(),
         ]));
-        assert!(tree
+        queue_delete(&mock);
+        let err = tree
             .write_stream(&mut conn, "f.txt", "s", b"abc")
             .await
-            .is_err());
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert_deletes_the_stream(&mock, 3);
+    }
+
+    /// The chunked form: the first chunk landed whole, so what a short second
+    /// one leaves behind is a plausible-looking prefix.
+    #[tokio::test]
+    async fn a_short_chunk_closes_the_handle_and_leaves_no_stream() {
+        let (mock, mut conn, tree) = connected().await;
+        let chunk = conn.fundable_chunk(conn.params().unwrap().max_write_size);
+        let data = vec![7u8; chunk as usize + 100];
+        queue_probe(&mock);
+        mock.queue_response(build_create_response_with_action(
+            FILE,
+            0,
+            CreateAction::FileCreated,
+        ));
+        mock.queue_response(build_write_response(chunk));
+        mock.queue_response(build_write_response(99));
+        mock.queue_response(build_close_response());
+        queue_delete(&mock);
+        let err = tree
+            .write_stream(&mut conn, "f.txt", "s", &data)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert_eq!(sent(&mock, 5).0, [Command::Close]);
+        assert_deletes_the_stream(&mock, 6);
+    }
+
+    /// A stream that was there before the call isn't this call's to delete,
+    /// however the write failed.
+    #[tokio::test]
+    async fn a_failed_write_keeps_a_stream_that_was_there_before() {
+        let short = [build_write_response(1), build_close_response()];
+        let refused = [
+            build_write_error_response(NtStatus::DISK_FULL),
+            build_close_response(),
+        ];
+        for [write, close] in [short, refused] {
+            let (mock, mut conn, tree) = connected().await;
+            queue_probe(&mock);
+            mock.queue_response(build_compound_response_frame(&[
+                build_create_response_with_action(FILE, 0, CreateAction::FileOverwritten),
+                write,
+                close,
+            ]));
+            // Answered, so a wrong delete shows up as a sent request.
+            queue_delete(&mock);
+            assert!(tree
+                .write_stream(&mut conn, "f.txt", "s", b"abc")
+                .await
+                .is_err());
+            // TreeConnect, the probe, and the write.
+            assert_eq!(mock.sent_count(), 3);
+        }
     }
 
     #[tokio::test]
@@ -1636,7 +1757,7 @@ mod tests {
     async fn a_refused_new_file_xattr_leaves_no_stream_behind() {
         let (mock, mut conn, tree) = connected().await;
         mock.queue_response(build_compound_response_frame(&[
-            build_create_response(FILE, 0),
+            build_create_response_with_action(FILE, 0, CreateAction::FileCreated),
             build_write_error_response(NtStatus::FILE_SYSTEM_LIMITATION),
             build_close_response(),
         ]));
