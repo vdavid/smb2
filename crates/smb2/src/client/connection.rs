@@ -3558,7 +3558,7 @@ impl Connection {
         // seeding a permit in the pool, which anything racing the handshake
         // could spend — see `CreditReservation::exempt`.
         let reservation = CreditReservation::exempt();
-        let (guard, _, queue) = self.enter_session(None, |waiters, _| {
+        let (guard, _, queue) = self.enter_session(&reservation, None, |waiters, _| {
             let msg_id = self.allocate_msg_id(1);
             self.insert_waiter(waiters, msg_id, Command::Negotiate)
         })?;
@@ -4419,7 +4419,8 @@ impl Connection {
         self.session_for_request()?;
         let charge = credit_charge.0.max(1);
         let mut reservation = self.reserve_credits_in_turn(charge, command).await?;
-        let (guard, session_id, queue) = self.register_request(None, command, charge, tree_id)?;
+        let (guard, session_id, queue) =
+            self.register_request(&reservation, None, command, charge, tree_id)?;
         let msg_id = guard.msg_id();
 
         let mut header = Header::new_request(command);
@@ -4532,7 +4533,8 @@ impl Connection {
         // numbers per request), and a reservation that has to wait must not
         // leave a hole in the sequence window meanwhile.
         let mut reservation = self.reserve_credits_in_turn(charge, command).await?;
-        let (guard, session_id, queue) = self.register_request(None, command, charge, tree_id)?;
+        let (guard, session_id, queue) =
+            self.register_request(&reservation, None, command, charge, tree_id)?;
         let msg_id = guard.msg_id();
 
         let mut header = Header::new_request(command);
@@ -4902,7 +4904,7 @@ impl Connection {
             return Err(Error::Disconnected);
         }
         let (guard, session_id, queue) =
-            self.register_request(slot_in, command, charge, tree_id)?;
+            self.register_request(reservation, slot_in, command, charge, tree_id)?;
         let msg_id = guard.msg_id();
 
         let mut header = Header::new_request(command);
@@ -5143,24 +5145,25 @@ impl Connection {
         // not be closed again if the caller goes away (see `OrphanedOpen`).
         // A related CLOSE closes the most recent CREATE's handle, so that is
         // a CREATE whose next CREATE-or-CLOSE is a CLOSE.
-        let (mut guards, session_id, queue) = self.enter_session(None, |waiters, session_id| {
-            ops.iter()
-                .enumerate()
-                .map(|(idx, op)| {
-                    let charge = op.credit_charge.0.max(1);
-                    let mut guard =
-                        self.insert_request(waiters, op.command, charge, session_id, op.tree_id);
-                    let closed_later = ops[idx + 1..]
-                        .iter()
-                        .find(|op| matches!(op.command, Command::Create | Command::Close))
-                        .is_some_and(|op| op.command == Command::Close);
-                    if closed_later {
-                        guard.orphan = None;
-                    }
-                    guard
-                })
-                .collect::<VecDeque<_>>()
-        })?;
+        let (mut guards, session_id, queue) =
+            self.enter_session(&reservation, None, |waiters, session_id| {
+                ops.iter()
+                    .enumerate()
+                    .map(|(idx, op)| {
+                        let charge = op.credit_charge.0.max(1);
+                        let mut guard = self
+                            .insert_request(waiters, op.command, charge, session_id, op.tree_id);
+                        let closed_later = ops[idx + 1..]
+                            .iter()
+                            .find(|op| matches!(op.command, Command::Create | Command::Close))
+                            .is_some_and(|op| op.command == Command::Close);
+                        if closed_later {
+                            guard.orphan = None;
+                        }
+                        guard
+                    })
+                    .collect::<VecDeque<_>>()
+            })?;
         let (should_sign, should_encrypt) = {
             let c = self.inner.crypto.lock().unwrap();
             (c.should_sign, c.should_encrypt)
@@ -5428,18 +5431,22 @@ impl Connection {
 
     /// Turn a message packed behind [`encryption_headroom`] into the
     /// TRANSFORM_HEADER + ciphertext frame, in the buffer it was packed in.
+    ///
+    /// Keys come and go together with `should_encrypt`, so a caller that saw
+    /// it set and finds none here was overtaken by a revival: its session is
+    /// gone, which is `Disconnected` and nothing about the request itself.
     fn encrypt_frame(&self, mut frame: Vec<u8>) -> Result<Vec<u8>> {
         let mut c = self.inner.crypto.lock().unwrap();
         let (enc_key, cipher) = c
             .encryption
             .as_ref()
             .map(|k| (k.encryption_key.clone(), k.cipher))
-            .ok_or_else(|| Error::invalid_data("encryption active but no encryption key"))?;
+            .ok_or(Error::Disconnected)?;
         let session_id = c.session_id.0;
         let nonce = c
             .nonce_gen
             .as_mut()
-            .ok_or_else(|| Error::invalid_data("encryption active but no nonce generator"))?
+            .ok_or(Error::Disconnected)?
             .next(cipher);
         drop(c);
 
@@ -5526,14 +5533,18 @@ impl Connection {
     /// `disconnected` under it, so a request is either in the map before the
     /// fan-out, or refused here.
     ///
-    /// `slot_in` is a queue the caller already holds a slot in. If a revival
-    /// has replaced it since, the request is refused before it takes a
-    /// `MessageId`: one never sent leaves a hole in the new session's
-    /// sequence that Samba can't move past.
+    /// `credits` pay for the request, and `slot_in` is a queue the caller
+    /// already holds a slot in. If a revival has replaced either since, the
+    /// request is refused before it takes a `MessageId`: one never sent leaves
+    /// a hole in the new session's sequence that Samba can't move past, and
+    /// one paid for with the dead session's credits out-spends the new
+    /// server's window (during the handshake, when that window is empty, it
+    /// also takes the id the NEGOTIATE needs).
     ///
     /// ❌ `register` must not drop a [`WaiterGuard`]: that takes the lock.
     fn enter_session<T>(
         &self,
+        credits: &CreditReservation,
         slot_in: Option<&WriteQueue>,
         register: impl FnOnce(&mut Waiters, SessionId) -> T,
     ) -> Result<(T, SessionId, WriteQueue)> {
@@ -5543,7 +5554,9 @@ impl Connection {
             return Err(Error::Disconnected);
         }
         let queue = self.inner.write_tx.lock().unwrap().clone();
-        if slot_in.is_some_and(|slot| !slot.same_channel(&queue)) {
+        if slot_in.is_some_and(|slot| !slot.same_channel(&queue))
+            || !self.inner.credits.granted(credits)
+        {
             return Err(Error::Disconnected);
         }
         Ok((register(&mut waiters, session_id), session_id, queue))
@@ -5552,12 +5565,13 @@ impl Connection {
     /// [`enter_session`](Self::enter_session) for a single request.
     fn register_request(
         &self,
+        credits: &CreditReservation,
         slot_in: Option<&WriteQueue>,
         command: Command,
         charge: u16,
         tree_id: Option<TreeId>,
     ) -> Result<(WaiterGuard, SessionId, WriteQueue)> {
-        self.enter_session(slot_in, |waiters, session_id| {
+        self.enter_session(credits, slot_in, |waiters, session_id| {
             self.insert_request(waiters, command, charge, session_id, tree_id)
         })
     }
@@ -5634,7 +5648,7 @@ impl Connection {
     /// Register a waiter for a frame the test makes up itself.
     #[cfg(test)]
     fn register_waiter(&self, msg_id: MessageId, command: Command) -> Result<WaiterGuard> {
-        self.enter_session(None, |waiters, _| {
+        self.enter_session(&CreditReservation::exempt(), None, |waiters, _| {
             self.insert_waiter(waiters, msg_id, command)
         })
         .map(|(guard, ..)| guard)
@@ -11599,6 +11613,84 @@ mod send_path_liveness_tests {
             assert_eq!(body.revived.sent_count(), 0, "way {way}");
             assert!(conn.outstanding_requests().is_empty(), "way {way}");
             assert_eq!(conn.next_message_id(), 0, "way {way}");
+            assert_eq!(conn.credits(), 64, "way {way}");
+        }
+    }
+
+    /// Credits belong to the session that granted them. A request that took
+    /// its credits before a revival and its `MessageId` after it went out on
+    /// the new session with nothing paid for: during the handshake that's a
+    /// frame the server funded nothing for, and it took the `MessageId` the
+    /// NEGOTIATE needs. The keepalive's probe gets there by itself, since it
+    /// takes its credit first and belongs to no session.
+    #[tokio::test]
+    async fn credits_from_before_a_revival_pay_for_nothing_on_the_new_session() {
+        let conn = connection_with_a_session(&Arc::new(MockTransport::new()));
+        let reservation = conn.inner.credits.try_reserve(1).unwrap();
+        let revived = Arc::new(MockTransport::new());
+        revive_on(&conn, &revived);
+
+        let sent = tokio::time::timeout(
+            Duration::from_secs(5),
+            conn.dispatch_reserved(Command::Echo, &EchoRequest, None, 1, reservation),
+        )
+        .await
+        .expect("nothing to wait for");
+
+        assert!(matches!(sent.err(), Some(Error::Disconnected)));
+        assert_eq!(revived.sent_count(), 0);
+        assert!(conn.outstanding_requests().is_empty());
+        assert_eq!(conn.next_message_id(), 0);
+        assert_eq!(conn.credits(), 64);
+    }
+
+    /// The same on an encrypted session, where the revival takes the key away
+    /// between the request deciding to encrypt and encrypting. The connection
+    /// was lost, and that's what the caller has to hear: `InvalidData` isn't
+    /// retryable, and says something is wrong with the request.
+    #[tokio::test]
+    async fn an_encrypted_request_built_across_a_revival_hears_the_connection_was_lost() {
+        for way in 0..5 {
+            let mut conn = connection_with_a_session(&Arc::new(MockTransport::new()));
+            conn.install_encryption(
+                Some(EncryptionKeys {
+                    encryption_key: vec![7; 16],
+                    decryption_key: vec![8; 16],
+                    cipher: Cipher::Aes128Gcm,
+                }),
+                true,
+            );
+            let body = RevivesMidBuild {
+                conn: conn.clone(),
+                revived: Arc::new(MockTransport::new()),
+                done: AtomicBool::new(false),
+            };
+            let echo = CompoundOp::new(Command::Echo, &EchoRequest, None);
+            let revives = CompoundOp::new(Command::Echo, &body, None);
+            let sending = async {
+                match way {
+                    0 => conn.execute(Command::Echo, &body, None).await.err(),
+                    1 => conn
+                        .execute_capturing_request(Command::Echo, &body, None)
+                        .await
+                        .err(),
+                    2 => conn.dispatch(Command::Echo, &body, None).await.err(),
+                    3 => conn.execute_compound(&[echo, revives]).await.err(),
+                    _ => match conn.dispatch_without_waiting(Command::Echo, &body, None) {
+                        Ok(queued) => queued.expect("nothing to wait for").response().await.err(),
+                        Err(e) => Some(e),
+                    },
+                }
+            };
+            let err = tokio::time::timeout(Duration::from_secs(5), sending)
+                .await
+                .unwrap_or_else(|_| panic!("way {way}: it's waiting on the new session"));
+
+            assert!(
+                matches!(err, Some(Error::Disconnected)),
+                "way {way}: got {err:?}"
+            );
+            assert_eq!(body.revived.sent_count(), 0, "way {way}");
             assert_eq!(conn.credits(), 64, "way {way}");
         }
     }

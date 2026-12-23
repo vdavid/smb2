@@ -402,6 +402,17 @@ impl CreditPool {
         Ok(CreditReservation::new(budget, charge))
     }
 
+    /// Whether `reservation` can pay for a request on the session this pool is
+    /// on now. Not once a [`reset`](Self::reset) has passed: the credits were
+    /// the dead session's. Always for an exempt one, which pays nothing.
+    pub(crate) fn granted(&self, reservation: &CreditReservation) -> bool {
+        let live = self.budget.lock().unwrap();
+        reservation
+            .budget
+            .as_ref()
+            .is_none_or(|budget| Arc::ptr_eq(budget, &live))
+    }
+
     /// [`Budget::request_for`] on the live budget.
     #[cfg(test)]
     pub(crate) fn request_for(&self, charge: u16) -> u16 {

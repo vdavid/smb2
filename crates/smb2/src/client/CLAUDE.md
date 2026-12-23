@@ -118,7 +118,10 @@ The queue takes ownership of the packed frame. WRITE requests borrow their paylo
   signing, and encrypting in between, and a whole revival fits in there for a big WRITE. The dead session's frame then
   went out on the NEW socket: with stale tree and file ids, unsigned on a signed session (the revival had wiped the key),
   and its `MessageId` pushed a live request out of the map. Pinned by
-  `a_request_built_across_a_revival_never_reaches_the_new_socket`.
+  `a_request_built_across_a_revival_never_reaches_the_new_socket`. The credits paying for the request are checked in the
+  same step (`CreditPool::granted`): ones the dead session granted pay for nothing on the new one, whose window is empty
+  until its server grants (`credits_from_before_a_revival_pay_for_nothing_on_the_new_session`). And an encrypted request
+  that finds its key gone was overtaken too, so it's `Disconnected`, ❌ never `InvalidData`, which isn't retryable.
 - **A dead connection doesn't finish its write.** Once `SocketLife` ends, the writer drops the frame it's writing, so
   its caller and everyone queued behind it hear `Disconnected` at once and the socket closes. It used to finish the frame
   first, which on a stuck socket took the whole send deadline, or forever with `set_send_timeout(None)`. The write is
@@ -612,7 +615,7 @@ Pinned by the `stream.rs` close-on-drop tests (`file_writer_dropped_mid_upload_c
 
 ### A CREATE abandoned in flight (`OrphanedOpen`)
 
-The server opens the file whether or not anyone is left to hear the answer, so a caller that goes away before claiming a CREATE's answer (a lost `select!` arm, a timeout around the call, the response deadline) used to leave the handle open until the session ended. `register_request_waiter` marks every CREATE's `WaiterGuard` with an `OrphanedOpen` (its session pin and tree id); `claim` clears it. Whoever holds the answer once the caller is gone sends the CLOSE through `close_dropped_handle_on`, the free-function form of `Tree::close_dropped_handle`:
+The server opens the file whether or not anyone is left to hear the answer, so a caller that goes away before claiming a CREATE's answer (a lost `select!` arm, a timeout around the call, the response deadline) used to leave the handle open until the session ended. `insert_request` marks every CREATE's `WaiterGuard` with an `OrphanedOpen` (its session pin and tree id); `claim` clears it. Whoever holds the answer once the caller is gone sends the CLOSE through `close_dropped_handle_on`, the free-function form of `Tree::close_dropped_handle`:
 
 - **The guard as it drops**, for an answer that already landed (`landed`, or still in the oneshot).
 - **The receiver task**, for one that lands later: the guard notes the open in `Inner::orphaned_opens` by MessageId, and the receiver takes the note when the answer finds no waiter (or its `tx.send` fails).
