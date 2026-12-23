@@ -5,7 +5,9 @@ All notable changes to smb2 will be documented in this file.
 The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/), and we use
 [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.45.1] - 2026-12-23
+
+Mostly fixes for connections that drop or reconnect while requests are still in flight. We found nearly all of them with stress tests and by reading the code, and they take unlucky timing, but some could hang a request, or hand a read the wrong bytes. The ones about a reconnect only concern you if you reconnect (`ClientConfig::auto_reconnect`, or by hand) while requests or handles from before it are still around. The CLI gets all of them in 0.9.4.
 
 ### Added
 
@@ -13,7 +15,7 @@ The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- **A request no longer waits forever when the connection drops while it's being queued** ([#76](https://github.com/vdavid/smb2/issues/76)). Hit at the wrong moment, the request got neither an error nor a timeout, and the dead connection stayed in memory with it. It now fails with `Error::Disconnected`. A dropped handle's CLOSE could get stuck the same way.
+- **A request no longer waits forever when the connection drops while it's being queued** ([#76](https://github.com/vdavid/smb2/issues/76)). It was rare, but any request on a dropping connection could hit it: it got neither an error nor a timeout, and the dead connection stayed in memory with it. It now fails with `Error::Disconnected`. A dropped handle's CLOSE could get stuck the same way.
 - **A dead connection no longer holds requests behind a stuck write.** When a connection was declared dead while its socket took no more bytes (a reconnect, `Connection::mark_dead`), the request being written and the ones queued behind it waited out the send timeout, 20 seconds by default, or forever with `set_send_timeout(None)`. They now fail with `Error::Disconnected` at once. For the request being written that was `Error::SendTimeout` before, so its `kind()` changes from `TimedOut` to `ConnectionLost`; both are retryable. `SendTimeout` meant the server never got the whole request, and `Disconnected` doesn't promise that, so before you repeat a rename, a delete, or a create, check whether it went through. The docs of `Error::Disconnected` and `is_retryable()` now say so.
 - **A named stream the server only partly wrote no longer stays behind.** `write_stream`, `set_xattr`, and `set_xattrs_on_new_file` returned an error for a WRITE the server cut short, but left the stream there, holding the start of the value and reading as a real one. They now delete it, as they already did when the server refused the write.
 - **A refused FinderInfo write no longer deletes the old FinderInfo.** Samba's `vfs_fruit` keeps the old value when it refuses the new one, and the cleanup after the failed write deleted it. The cleanup now reads back what the stream holds, and deletes it only if it's empty or the start of the value you were writing.
@@ -27,6 +29,10 @@ The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/),
 - **A panic in a background task no longer leaves a connection nothing can revive.** It takes a bug in your own `TransportSend` or `TransportReceive`, or in this crate. The connection now counts as disconnected and tells its waiting requests at once, so a reconnect works.
 - **A reconnect can no longer come back dead for good.** When one task declared the connection dead while another was reconnecting it, the teardown could hit the new session. Every request then failed with `Error::Disconnected`, while `is_disconnected()` said `false` and `reconnect_if_needed` did nothing.
 - **A reconnect during a tree connect can't skip the downgrade check.** Below SMB 3.1.1, the first tree connect checks that nobody tampered with the negotiation. If another task reconnected just as the answer came in, that answer counted for the new connection, which then never got its own check. A failed check could bring the new connection down as well.
+
+### Notes
+
+- **Known issue, older than this release:** when a connection has no credits left, a request can fail with `Error::CreditStarvation` although a credit has just arrived ([#81](https://github.com/vdavid/smb2/issues/81)). It's rare, and the error is retryable. If it hits the CLOSE of a dropped handle, the file stays open on the server until the session ends.
 
 ## [0.45.0] - 2026-12-23
 
