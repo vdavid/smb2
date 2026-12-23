@@ -392,6 +392,12 @@ pub enum Error {
     },
 
     /// The connection was lost.
+    ///
+    /// ❗ **This doesn't say whether the server ran the request.** One that
+    /// never went out gets this, and so does one the server received in full
+    /// and never answered. Repeating a read is always fine. Before you repeat
+    /// a rename, a delete, a create, or an append, check whether the first try
+    /// went through.
     #[error("Disconnected from server")]
     Disconnected,
 
@@ -825,6 +831,14 @@ impl Error {
 
     /// Returns `true` if this error is potentially transient and
     /// the operation could succeed on retry.
+    ///
+    /// ❗ It doesn't say that repeating the request is safe. After a lost
+    /// connection or a timeout, the server may have run it already, and only
+    /// its answer got lost. Before you repeat a rename, a delete, a create, or
+    /// an append, check whether the first try went through. The exceptions are
+    /// [`Error::SendTimeout`] and [`Error::SendFailed`]: the server never got the
+    /// whole of that request, so it can't have run. A call that sends several
+    /// requests may have had earlier ones run, though.
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,

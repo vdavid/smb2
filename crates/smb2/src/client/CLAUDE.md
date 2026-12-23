@@ -26,7 +26,7 @@ Entry point for most users. `SmbClient` wraps `Connection` + `Session` and provi
 | `resume_tests.rs` | Checkpoints and resumes against the mock: the offset moves only after a FLUSH, a dropped checkpoint loses nothing, a short WRITE is an error, the writer open asks for the identity, each resume refusal, and the tail trim at `finish` |
 | `validate_negotiate_tests.rs` | The secure-negotiate answer matrix against a scripted signed 3.0.2 session: match, each mismatched field, `ACCESS_DENIED`, unsigned, a hang-up, the tolerated "not implemented" statuses, 2.1, 3.1.1, a session that doesn't sign, and an answer heard only after a reconnect (§ Secure negotiate) |
 | `stale_handle_tests.rs` | Every handle type opened before a reconnect, against a new session that would answer its stale ids: nothing reaches it, and close/abort send nothing |
-| `socket_lifecycle_tests.rs` | When the socket closes, over real loopback sockets: last clone dropped, server hang-up, `mark_dead` |
+| `socket_lifecycle_tests.rs` | When the socket closes, over real loopback sockets: last clone dropped, server hang-up, `mark_dead`. And which frames the server has whole by then |
 | `smol_runtime_tests.rs` | The same connection on smol with no tokio runtime (`--features smol`): a NEGOTIATE + ECHO round trip against a `std::net` fake server, the response deadline, and the socket-lifetime cases. Every spawn, timer, and socket here goes through `crate::rt`; see `src/rt/CLAUDE.md` |
 | `watcher.rs` | `Watcher` -- directory change notifications via CHANGE_NOTIFY long-poll |
 | `pipeline.rs` | `Pipeline` / `Op` / `OpResult` -- batched concurrent operations (the core feature) |
@@ -127,8 +127,14 @@ The queue takes ownership of the packed frame. WRITE requests borrow their paylo
   its caller and everyone queued behind it hear `Disconnected` at once and the socket closes. It used to finish the frame
   first, which on a stuck socket took the whole send deadline, or forever with `set_send_timeout(None)`. The write is
   polled first, so one that finished still counts as sent and one that failed still says why. The server never has the
-  whole of a frame cut off this way, so the request can't have run; pinned over a real socket by
+  whole of a frame cut off this way, so that request can't have run; pinned over a real socket by
   `a_write_cut_off_by_a_dead_connection_never_reaches_the_server_whole`.
+- ❌ **Never take `Disconnected` for "the server didn't run it"**, on any system. A frame cut off mid-write gets it, and so
+  does one that went out whole and wasn't answered, and the caller can't tell which. "Went out" means the system took
+  the bytes: it delivers them after we close the socket. On Windows that's a whole frame of any size at once, since a
+  non-blocking `send` takes all of it while the send buffer isn't full, so a big WRITE there is rarely cut off at all.
+  Pinned by `a_request_the_server_got_whole_can_still_end_in_disconnected`. Only `SendTimeout` and `SendFailed` prove the
+  server never had all of it.
 - **Whole frames only.** `TcpTransport::send` writes a 4-byte length header and then the body. A caller cancelled
   between the two used to leave a header with no body on the wire and every later frame landed inside it — and
   consumers cancel constantly (a user aborting a copy). Queuing the frame as one message makes that unreachable.

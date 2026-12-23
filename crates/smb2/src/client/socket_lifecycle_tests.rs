@@ -121,52 +121,143 @@ async fn marking_a_connection_dead_closes_the_socket() {
     );
 }
 
-/// Declaring a connection dead ends a write the socket has no room for, and
-/// closes the socket. The server must not have the whole frame then: the
-/// caller hears `Disconnected`, and may send the request again.
+/// A request body of this many bytes.
+struct Body(usize);
+
+impl crate::pack::Pack for Body {
+    fn pack(&self, cursor: &mut crate::pack::WriteCursor) {
+        cursor.write_bytes(&vec![0xAB; self.0]);
+    }
+}
+
+/// How many whole frames `wire` holds, reading each one's length off its
+/// 4-byte transport header. A server runs a request only once it has all of it.
+fn whole_frames(mut wire: &[u8]) -> usize {
+    let mut whole = 0;
+    while let Some((header, rest)) = wire.split_first_chunk::<4>() {
+        let len = u32::from_be_bytes(*header) as usize;
+        if rest.len() < len {
+            break;
+        }
+        wire = &rest[len..];
+        whole += 1;
+    }
+    whole
+}
+
+/// Everything else the client sent, up to the close.
+async fn read_until_closed(server: &mut TcpStream, wire: &mut Vec<u8>) {
+    // A reset instead of an EOF is a closed socket too.
+    let _ = tokio::time::timeout(CLOSE_BUDGET, server.read_to_end(wire))
+        .await
+        .expect("the socket closes at once");
+}
+
+/// Declaring a connection dead ends the write the socket has no room for, and
+/// closes the socket. The server gets the frames the writer had finished, and
+/// never the whole of the one it was in the middle of.
 ///
-/// The writer used to finish the frame first, which here takes forever.
+/// The writer used to finish that frame first, which here takes forever.
+///
+/// How many it had finished is up to the system. Linux and macOS take only
+/// what fits their buffers, so the first frame is already stuck. Windows takes
+/// a whole frame of any size while its send buffer isn't full, and delivers it
+/// after the close, so it takes a few frames to get one stuck there.
 #[tokio::test]
 async fn a_write_cut_off_by_a_dead_connection_never_reaches_the_server_whole() {
     /// More than a loopback socket buffers when nobody reads.
     const PAYLOAD: usize = 15 * 1024 * 1024;
-    struct Big;
-    impl crate::pack::Pack for Big {
-        fn pack(&self, cursor: &mut crate::pack::WriteCursor) {
-            cursor.write_bytes(&vec![0xAB; PAYLOAD]);
-        }
-    }
+    const REQUESTS: usize = 4;
 
     let (conn, mut server) = loopback().await;
     conn.set_credits(64);
     conn.set_send_timeout(None);
-    let sender = conn.clone();
-    let write = tokio::spawn(async move {
-        sender
-            .execute(crate::types::Command::Write, &Big, None)
-            .await
-    });
-    // The writer is in the middle of the frame once its first bytes arrive.
-    let mut first = [0u8; 4];
-    server.read_exact(&mut first).await.unwrap();
+    let writes: Vec<_> = (0..REQUESTS)
+        .map(|_| {
+            let sender = conn.clone();
+            tokio::spawn(async move {
+                sender
+                    .execute(crate::types::Command::Write, &Body(PAYLOAD), None)
+                    .await
+            })
+        })
+        .collect();
+    // The writer is in the middle of a frame once the first bytes arrive, and
+    // stuck there once it stops finishing them.
+    let mut wire = vec![0u8; 4];
+    server.read_exact(&mut wire).await.unwrap();
+    let mut finished = conn.metrics().wire_bytes_sent;
+    loop {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let now = conn.metrics().wire_bytes_sent;
+        if now == finished {
+            break;
+        }
+        finished = now;
+    }
 
     conn.mark_dead();
 
-    let outcome = tokio::time::timeout(CLOSE_BUDGET, write)
-        .await
-        .expect("a dead connection must not hold its caller")
-        .unwrap();
+    for write in writes {
+        let outcome = tokio::time::timeout(CLOSE_BUDGET, write)
+            .await
+            .expect("a dead connection must not hold its caller")
+            .unwrap();
+        assert!(
+            matches!(outcome, Err(crate::Error::Disconnected)),
+            "got {outcome:?}"
+        );
+    }
+    // Read only now: with every caller back, no more frames can count as sent.
+    let frame_len = u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
+    let sent = conn.metrics().wire_bytes_sent as usize / frame_len;
+    read_until_closed(&mut server, &mut wire).await;
+
+    assert_eq!(
+        whole_frames(&wire),
+        sent,
+        "the server has to get the frames the writer finished, and no other"
+    );
+    assert!(
+        sent < REQUESTS,
+        "no write was cut off, so this proved nothing"
+    );
+    #[cfg(not(windows))]
+    assert_eq!(
+        sent, 0,
+        "the first frame doesn't fit the socket, so the server can't have it whole"
+    );
+}
+
+/// `Disconnected` doesn't mean the server never ran the request: one that went
+/// out whole and wasn't answered gets it too, on every system. So nothing may
+/// repeat a rename, a delete, or a create because of it.
+#[tokio::test]
+async fn a_request_the_server_got_whole_can_still_end_in_disconnected() {
+    let (conn, mut server) = loopback().await;
+    conn.set_credits(1);
+    let sender = conn.clone();
+    let request = tokio::spawn(async move {
+        sender
+            .execute(crate::types::Command::SetInfo, &Body(100), None)
+            .await
+    });
+    tokio::time::timeout(CLOSE_BUDGET, async {
+        while !matches!(conn.outstanding_requests().as_slice(), [r] if r.sent_age.is_some()) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the request goes out");
+
+    conn.mark_dead();
+
+    let outcome = request.await.unwrap();
     assert!(
         matches!(outcome, Err(crate::Error::Disconnected)),
         "got {outcome:?}"
     );
-    let mut rest = Vec::new();
-    // A reset instead of an EOF is a closed socket too.
-    let _ = tokio::time::timeout(CLOSE_BUDGET, server.read_to_end(&mut rest))
-        .await
-        .expect("the socket closes at once");
-    assert!(
-        rest.len() < PAYLOAD,
-        "the server got the whole frame, so the request may have run"
-    );
+    let mut wire = Vec::new();
+    read_until_closed(&mut server, &mut wire).await;
+    assert_eq!(whole_frames(&wire), 1, "the server has all of it");
 }
