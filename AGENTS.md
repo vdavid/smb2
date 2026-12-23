@@ -22,7 +22,8 @@ Run these from the repo root.
 - `just check-all`: Include MSRV check, security audit, and license check
 - `just test-consumer`: Consumer integration tests (needs Docker, ~30s)
 - `just test-cli-e2e`: CLI end-to-end tests against a live Samba fixture (needs Docker, ~2s)
-- `just release-dry`: `cargo publish --dry-run` for both crates
+- `just release-dry`: `cargo publish --dry-run` for the library, plus the CLI's file list
+- `just release-dry-cli` / `just release-publish-cli`: The CLI's dry run and publish, once the library is on crates.io (see `docs/releasing.md`)
 - `cargo test`: Run unit tests across the workspace (mock transport, no server needed)
 - `cargo run -p smb2-cli -- --help`: Run the CLI
 - `just fuzz <target> [duration]`: Fuzz a single parse entry point (nightly, cargo-fuzz)

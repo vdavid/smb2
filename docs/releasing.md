@@ -86,26 +86,46 @@ that shouldn't ship, or an `include_str!`/`include_bytes!` that reaches outside 
 
    This fully dry-runs the library, then only prints the CLI's would-be file list. It can't fully dry-run the CLI
    yet: `cargo publish --dry-run -p smb2-cli` resolves `smb2 = "X.Y.Z"` against crates.io, and the new library
-   version is still local. The CLI gets its full dry run in step 7, once the library is up.
-7. **Publish in order** — library first, CLI second, since the CLI's dep resolves against the published library:
+   version is still local. The CLI gets its full dry run in step 8, once the library is up.
+7. **Wait for green CI on the release commit**, on every platform. Publishing can't be undone, and the local gates only
+   cover this Mac. CI runs on pull requests and on `main`, so push the commit as a branch (no tags yet) and open a PR:
+   ```bash
+   git push origin HEAD:refs/heads/release-X.Y.Z
+   gh pr create --base main --head release-X.Y.Z --title "Release X.Y.Z" --body "CI for the release commit"
+   gh pr checks release-X.Y.Z --watch
+   ```
+   - Check that the green run is for the commit you're about to publish (`git rev-parse HEAD`). An amend or a rebase
+     makes a new commit, which needs its own run (and the tags recreated).
+   - The branch has to sit on top of the current `main`, since a PR run tests the merge of the two.
+   - A job that was cancelled without starting (GitHub runs short of macOS arm64 runners) isn't green: rerun it with
+     `gh run rerun <run-id> --failed`.
+8. **Publish in order** — library first, CLI second, since the CLI's dep resolves against the published library:
    ```bash
    cargo publish -p smb2
    # Wait ~30 seconds for the crates.io index to update, then:
    just release-dry-cli
-   cargo publish -p smb2-cli
+   just release-publish-cli
    ```
+   Use the two recipes for the CLI: a plain `cargo publish -p smb2-cli` fails with "version X.Y.Z is too new", because
+   `.cargo/config.toml` refuses crates younger than three days, our own library included. The recipes set
+   `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow` for that one command each; ❌ don't export it in your shell. It lifts
+   the window for every crate, so the dry run fails if the packaged `Cargo.lock` holds a version the committed one
+   doesn't. Don't publish past that.
+
    This is **irreversible** — crates.io versions are immutable. If something is wrong, the recourse is `cargo yank`
    plus a follow-up patch release, not a re-upload. See *Yanking a bad release* below.
-8. **Push** the commit and tag:
+9. **Push** the commit to `main`, then the tags (`smb2-cli-vA.B.C` starts the binary builds), and delete the release
+   branch:
    ```bash
-   git push && git push --tags
+   git push origin HEAD:main && git push --tags
+   git push origin --delete release-X.Y.Z
    ```
-9. **Verify** the published artifacts:
-   - https://crates.io/crates/smb2 and https://crates.io/crates/smb2-cli — confirm the version, description, and
-     links render correctly
-   - https://docs.rs/smb2/X.Y.Z — confirm the build succeeded and the doc example for `ErrorKind` renders
-   - Install it in a throwaway project: `cargo new /tmp/smb2-verify && cd /tmp/smb2-verify && cargo add smb2@X.Y.Z &&
-     cargo build`. A green build here is the strongest signal that the published package is intact.
+10. **Verify** the published artifacts:
+    - https://crates.io/crates/smb2 and https://crates.io/crates/smb2-cli — confirm the version, description, and
+      links render correctly
+    - https://docs.rs/smb2/X.Y.Z — confirm the build succeeded and the doc example for `ErrorKind` renders
+    - Install it in a throwaway project: `cargo new /tmp/smb2-verify && cd /tmp/smb2-verify && cargo add smb2@X.Y.Z &&
+      cargo build`. A green build here is the strongest signal that the published package is intact.
 
 ## Troubleshooting
 
@@ -179,9 +199,9 @@ If only the CLI changes:
 1. Bump `crates/smb2-cli/Cargo.toml`'s own `version` only.
 2. `just check-all` (this refreshes `Cargo.lock`).
 3. Commit and tag as `smb2-cli-vA.B.C`. Commit before the dry run, which refuses a dirty tree.
-4. `cargo publish --dry-run -p smb2-cli`. The library version it depends on is already published, so the full dry run
-   works here.
-5. `cargo publish -p smb2-cli`.
+4. `just release-dry-cli`. The library version it depends on is already published, so the full dry run works here.
+5. Wait for green CI on the release commit (step 7 above).
+6. `just release-publish-cli`, then push the commit and the tag.
 
 ## Prebuilt CLI binaries (dist)
 

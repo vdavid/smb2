@@ -64,6 +64,8 @@ repo (the fuzz harness, the benchmarks, and CI included). Resolution skips a you
   which is fine there: the MSRV job's fresh resolution is a throwaway check, never committed.
 - **Override once**, for an advisory fix that can't wait, with nothing to undo:
   `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update -p <crate> --precise <version>`.
+- **Publishing the CLI** right after the library needs the same override, since the new `smb2` is minutes old:
+  `just release-dry-cli` and `just release-publish-cli` set it for those two commands (`docs/releasing.md`).
 - ❗ A full re-resolve (bare `cargo update`, Renovate's lock maintenance) fails outright while a manifest requires a
   version younger than three days, or when upstream yanks every older release. It clears by itself once the release
   turns three days old.

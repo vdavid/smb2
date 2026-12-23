@@ -17,6 +17,7 @@
 #   Release helpers:
 #     release-dry     - cargo publish --dry-run for both published crates
 #     release-dry-cli - full CLI dry run, once the library version is on crates.io
+#     release-publish-cli - publish the CLI to crates.io (irreversible)
 #
 #   Composite commands:
 #     check       - Run fast checks: fmt-check, clippy, test, doc (default)
@@ -267,11 +268,36 @@ release-dry:
 
 # Only works once the library version the CLI depends on is on crates.io.
 #
+# Both CLI recipes set `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow`, because
+# packaging resolves `smb2 = "X.Y.Z"` against crates.io, and
+# `.cargo/config.toml` refuses anything younger than three days, our own library
+# from a minute ago included. ❌ Don't export it more widely: it lifts the
+# window for every crate. That's also why the dry run then fails if the packaged
+# lockfile holds a version the committed one doesn't.
+#
 # Full `cargo publish --dry-run` for the CLI
 release-dry-cli:
-    @echo "[*] Dry-running the smb2-cli publish..."
-    @cargo publish --dry-run -p smb2-cli
-    @echo "[+] CLI release dry run complete"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo "[*] Dry-running the smb2-cli publish..."
+    CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo publish --dry-run -p smb2-cli
+    version=$(cargo pkgid -p smb2-cli | sed 's/.*[#@]//')
+    versions() { awk '/^name = /{name=$3} /^version = "/{print name, $3}' "$1" | sort -u; }
+    unvetted=$(comm -13 <(versions Cargo.lock) <(versions "target/package/smb2-cli-$version/Cargo.lock"))
+    if [ -n "$unvetted" ]; then
+        echo "[!] The packaged Cargo.lock has versions the committed one doesn't:"
+        echo "$unvetted"
+        exit 1
+    fi
+    echo "[+] CLI release dry run complete"
+
+# Irreversible. Run `just release-dry-cli` first and read what it prints.
+#
+# Publish the CLI to crates.io
+release-publish-cli:
+    @echo "[*] Publishing smb2-cli..."
+    @CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo publish -p smb2-cli
+    @echo "[+] smb2-cli published"
 
 # ==============================================================================
 # Utility Commands (continued)
