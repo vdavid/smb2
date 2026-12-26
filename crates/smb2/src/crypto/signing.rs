@@ -10,7 +10,10 @@
 //!
 //! Reference: MS-SMB2 sections 3.1.4.1 (signing) and 3.1.5.1 (verification).
 
+use aes_gcm::aead::{inout::InOutBuf, AeadInOut, KeyInit};
+use aes_gcm::Aes128Gcm;
 use ctutils::CtEq;
+use hmac::Mac;
 use log::{error, trace};
 
 use crate::error::SignatureFailure;
@@ -87,6 +90,17 @@ pub fn sign_message(
     message_id: u64,
     is_cancel: bool,
 ) -> Result<(), Error> {
+    sign_with(message, algorithm, message_id, |message| {
+        PreparedSigningKey::new(key, algorithm)?.compute(message, message_id, is_cancel, false)
+    })
+}
+
+fn sign_with(
+    message: &mut [u8],
+    algorithm: SigningAlgorithm,
+    message_id: u64,
+    compute: impl FnOnce(&[u8]) -> Result<[u8; SIGNATURE_LEN], Error>,
+) -> Result<(), Error> {
     if message.len() < MIN_MESSAGE_LEN {
         return Err(Error::invalid_data(format!(
             "message too short for signing: {} bytes, need at least {}",
@@ -100,7 +114,7 @@ pub fn sign_message(
 
     // Step 2: compute signature over the entire message.
     // is_response = false: we're the client, signing an outgoing request.
-    let signature = compute_signature(message, key, algorithm, message_id, is_cancel, false)?;
+    let signature = compute(message)?;
 
     // Step 3: write the signature back.
     message[SIGNATURE_OFFSET..SIGNATURE_OFFSET + SIGNATURE_LEN].copy_from_slice(&signature);
@@ -136,7 +150,8 @@ pub(crate) fn sign_message_as_server(
     is_cancel: bool,
 ) -> Result<(), Error> {
     message[SIGNATURE_OFFSET..SIGNATURE_OFFSET + SIGNATURE_LEN].fill(0);
-    let signature = compute_signature(message, key, algorithm, message_id, is_cancel, true)?;
+    let signature =
+        PreparedSigningKey::new(key, algorithm)?.compute(message, message_id, is_cancel, true)?;
     message[SIGNATURE_OFFSET..SIGNATURE_OFFSET + SIGNATURE_LEN].copy_from_slice(&signature);
     Ok(())
 }
@@ -166,20 +181,16 @@ pub fn verify_signature(
     message_id: u64,
     is_cancel: bool,
 ) -> Result<(), Error> {
-    let mut buf = message.to_vec();
-    verify_signature_in_place(&mut buf, key, algorithm, message_id, is_cancel)
+    verify_with(&mut message.to_vec(), algorithm, message_id, |message| {
+        PreparedSigningKey::new(key, algorithm)?.compute(message, message_id, is_cancel, true)
+    })
 }
 
-/// [`verify_signature`] for a caller that owns the message, so it can be
-/// verified without copying it. The signature field is zeroed while the
-/// signature is computed and put back before this returns, whatever the
-/// verdict: `message` comes back byte for byte as it went in.
-pub(crate) fn verify_signature_in_place(
+fn verify_with(
     message: &mut [u8],
-    key: &[u8],
     algorithm: SigningAlgorithm,
     message_id: u64,
-    is_cancel: bool,
+    compute: impl FnOnce(&[u8]) -> Result<[u8; SIGNATURE_LEN], Error>,
 ) -> Result<(), Error> {
     if message.len() < MIN_MESSAGE_LEN {
         return Err(Error::invalid_data(format!(
@@ -199,7 +210,7 @@ pub(crate) fn verify_signature_in_place(
     // Step 3: compute the expected signature.
     // is_response = true: the server signed this message, so the GMAC
     // nonce must have role bit = 1 (server).
-    let computed = compute_signature(message, key, algorithm, message_id, is_cancel, true);
+    let computed = compute(message);
     message[SIGNATURE_OFFSET..SIGNATURE_OFFSET + SIGNATURE_LEN].copy_from_slice(&received_sig);
     let expected_sig = computed?;
 
@@ -245,128 +256,124 @@ pub(crate) fn verify_signature_in_place(
     Ok(())
 }
 
-/// Compute a 16-byte signature over `message` using the given algorithm.
-fn compute_signature(
-    message: &[u8],
-    key: &[u8],
-    algorithm: SigningAlgorithm,
-    message_id: u64,
-    is_cancel: bool,
-    is_response: bool,
-) -> Result<[u8; 16], Error> {
-    match algorithm {
-        SigningAlgorithm::HmacSha256 => compute_hmac_sha256(message, key),
-        SigningAlgorithm::AesCmac => compute_aes_cmac(message, key),
-        SigningAlgorithm::AesGmac => {
-            compute_aes_gmac(message, key, message_id, is_cancel, is_response)
+type HmacSha256 = hmac::Hmac<sha2::Sha256>;
+type AesCmac = cmac::Cmac<aes::Aes128>;
+
+/// The immutable initial signing state for an authenticated SMB session.
+/// MACs that consume their state clone this initial state for each message.
+pub(crate) struct PreparedSigningKey {
+    state: SigningState,
+    #[cfg(test)]
+    key_len: usize,
+}
+
+// Keep the expanded key material out of Debug output.
+enum SigningState {
+    Hmac(HmacSha256),
+    Cmac(AesCmac),
+    Gmac(Aes128Gcm),
+}
+
+impl PreparedSigningKey {
+    pub(crate) fn new(key: &[u8], algorithm: SigningAlgorithm) -> Result<Self, Error> {
+        let state = match algorithm {
+            SigningAlgorithm::HmacSha256 => SigningState::Hmac(
+                HmacSha256::new_from_slice(key)
+                    .map_err(|e| Error::invalid_data(format!("HMAC-SHA256 key error: {e}")))?,
+            ),
+            SigningAlgorithm::AesCmac => SigningState::Cmac(
+                AesCmac::new_from_slice(key)
+                    .map_err(|e| Error::invalid_data(format!("AES-CMAC key error: {e}")))?,
+            ),
+            SigningAlgorithm::AesGmac => {
+                SigningState::Gmac(Aes128Gcm::new(key.try_into().map_err(|_| {
+                    Error::invalid_data(format!(
+                        "AES-128-GMAC requires a 16-byte key, got {} bytes",
+                        key.len()
+                    ))
+                })?))
+            }
+        };
+        Ok(Self {
+            state,
+            #[cfg(test)]
+            key_len: key.len(),
+        })
+    }
+
+    pub(crate) fn algorithm(&self) -> SigningAlgorithm {
+        match self.state {
+            SigningState::Hmac(_) => SigningAlgorithm::HmacSha256,
+            SigningState::Cmac(_) => SigningAlgorithm::AesCmac,
+            SigningState::Gmac(_) => SigningAlgorithm::AesGmac,
         }
     }
-}
 
-/// HMAC-SHA256, truncated to 16 bytes. Key must be 16 bytes.
-fn compute_hmac_sha256(message: &[u8], key: &[u8]) -> Result<[u8; 16], Error> {
-    use digest::KeyInit;
-    use hmac::{Hmac, Mac};
-    use sha2::Sha256;
-
-    type HmacSha256 = Hmac<Sha256>;
-
-    let mut mac = HmacSha256::new_from_slice(key)
-        .map_err(|e| Error::invalid_data(format!("HMAC-SHA256 key error: {e}")))?;
-    mac.update(message);
-    let result = mac.finalize().into_bytes();
-
-    // Truncate 32-byte hash to first 16 bytes.
-    let mut sig = [0u8; 16];
-    sig.copy_from_slice(&result[..16]);
-    Ok(sig)
-}
-
-/// AES-128-CMAC. Key must be 16 bytes.
-fn compute_aes_cmac(message: &[u8], key: &[u8]) -> Result<[u8; 16], Error> {
-    use aes::Aes128;
-    use cmac::{Cmac, Mac};
-    use digest::KeyInit;
-
-    type AesCmac = Cmac<Aes128>;
-
-    let mut mac = AesCmac::new_from_slice(key)
-        .map_err(|e| Error::invalid_data(format!("AES-CMAC key error: {e}")))?;
-    mac.update(message);
-    let result = mac.finalize().into_bytes();
-
-    let mut sig = [0u8; 16];
-    sig.copy_from_slice(&result);
-    Ok(sig)
-}
-
-/// AES-128-GMAC (AES-128-GCM with empty plaintext). Key must be 16 bytes.
-///
-/// The 12-byte nonce is constructed as (MS-SMB2 section 3.1.4.1):
-/// - Bytes 0-7: `message_id` (little-endian u64)
-/// - Byte 8: bit 0 = role (0=client, 1=server), bit 1 = `is_cancel`
-/// - Bytes 9-11: zero
-fn compute_aes_gmac(
-    message: &[u8],
-    key: &[u8],
-    message_id: u64,
-    is_cancel: bool,
-    is_response: bool,
-) -> Result<[u8; 16], Error> {
-    use aes_gcm::aead::Aead;
-    use aes_gcm::{Aes128Gcm, KeyInit, Nonce};
-
-    if key.len() != 16 {
-        return Err(Error::invalid_data(format!(
-            "AES-128-GMAC requires a 16-byte key, got {} bytes",
-            key.len()
-        )));
+    #[cfg(test)]
+    pub(crate) fn key_len(&self) -> usize {
+        self.key_len
     }
 
-    // Build 12-byte nonce.
-    let mut nonce_bytes = [0u8; 12];
-    nonce_bytes[0..8].copy_from_slice(&message_id.to_le_bytes());
-    // Byte 8: bit 0 = role (0 = client, 1 = server), bit 1 = CANCEL flag.
-    let mut flags_byte: u8 = 0;
-    if is_response {
-        flags_byte |= 0x01; // server role
-    }
-    if is_cancel {
-        flags_byte |= 0x02;
-    }
-    nonce_bytes[8] = flags_byte;
-
-    let cipher = Aes128Gcm::new(key.try_into().map_err(|_| {
-        Error::invalid_data(format!(
-            "AES-128-GMAC requires a 16-byte key, got {} bytes",
-            key.len()
-        ))
-    })?);
-    let nonce: &Nonce<_> = (&nonce_bytes).into();
-
-    // GMAC mode: encrypt empty plaintext with the message as AAD.
-    // The "ciphertext" is empty; the auth tag IS the signature.
-    use aes_gcm::aead::Payload;
-    let payload = Payload {
-        msg: &[],
-        aad: message,
-    };
-
-    let ciphertext = cipher
-        .encrypt(nonce, payload)
-        .map_err(|e| Error::invalid_data(format!("AES-256-GMAC encryption error: {e}")))?;
-
-    // The output is the 16-byte auth tag (no ciphertext bytes since plaintext was empty).
-    if ciphertext.len() != 16 {
-        return Err(Error::invalid_data(format!(
-            "unexpected GMAC output length: expected 16, got {}",
-            ciphertext.len()
-        )));
+    pub(crate) fn sign(
+        &self,
+        message: &mut [u8],
+        message_id: u64,
+        is_cancel: bool,
+    ) -> Result<(), Error> {
+        sign_with(message, self.algorithm(), message_id, |message| {
+            self.compute(message, message_id, is_cancel, false)
+        })
     }
 
-    let mut sig = [0u8; 16];
-    sig.copy_from_slice(&ciphertext);
-    Ok(sig)
+    /// Verify a server signature and restore the received bytes on every verdict.
+    pub(crate) fn verify_in_place(
+        &self,
+        message: &mut [u8],
+        message_id: u64,
+        is_cancel: bool,
+    ) -> Result<(), Error> {
+        verify_with(message, self.algorithm(), message_id, |message| {
+            self.compute(message, message_id, is_cancel, true)
+        })
+    }
+
+    fn compute(
+        &self,
+        message: &[u8],
+        message_id: u64,
+        is_cancel: bool,
+        is_response: bool,
+    ) -> Result<[u8; SIGNATURE_LEN], Error> {
+        match &self.state {
+            SigningState::Hmac(initial) => {
+                let mut mac = initial.clone();
+                mac.update(message);
+                let result = mac.finalize().into_bytes();
+                let mut signature = [0; SIGNATURE_LEN];
+                signature.copy_from_slice(&result[..SIGNATURE_LEN]);
+                Ok(signature)
+            }
+            SigningState::Cmac(initial) => {
+                let mut mac = initial.clone();
+                mac.update(message);
+                Ok(mac.finalize().into_bytes().into())
+            }
+            SigningState::Gmac(cipher) => {
+                // MS-SMB2 § 3.1.4.1 places the MessageId, sender role, and
+                // CANCEL bit in the per-message nonce. GMAC authenticates the
+                // message as AAD with empty plaintext.
+                let mut nonce = [0; 12];
+                nonce[..8].copy_from_slice(&message_id.to_le_bytes());
+                nonce[8] = u8::from(is_response) | (u8::from(is_cancel) << 1);
+                let tag = cipher
+                    .encrypt_inout_detached((&nonce).into(), message, InOutBuf::from(&mut [][..]))
+                    .map_err(|e| {
+                        Error::invalid_data(format!("AES-256-GMAC encryption error: {e}"))
+                    })?;
+                Ok(tag.into())
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -623,17 +630,25 @@ mod tests {
             SigningAlgorithm::AesGmac,
         ] {
             let key = [0x55; 16];
-            let mut msg = make_test_message(b"verified where it sits");
-            sign_message_as_server(&mut msg, &key, algo, 42, false).unwrap();
+            let signer = PreparedSigningKey::new(&key, algo).unwrap();
+            for message_id in [42u64, 43] {
+                let mut msg = make_test_message(b"verified where it sits");
+                msg[24..32].copy_from_slice(&message_id.to_le_bytes());
+                let mut expected = msg.clone();
+                sign_message(&mut expected, &key, algo, message_id, false).unwrap();
+                signer.sign(&mut msg, message_id, false).unwrap();
+                assert_eq!(msg, expected, "{algo:?} signed");
 
-            let received = msg.clone();
-            verify_signature_in_place(&mut msg, &key, algo, 42, false).unwrap();
-            assert_eq!(msg, received, "{algo:?} accepted");
+                sign_message_as_server(&mut msg, &key, algo, message_id, false).unwrap();
+                let received = msg.clone();
+                signer.verify_in_place(&mut msg, message_id, false).unwrap();
+                assert_eq!(msg, received, "{algo:?} accepted");
 
-            msg[70] ^= 0x01;
-            let tampered = msg.clone();
-            assert!(verify_signature_in_place(&mut msg, &key, algo, 42, false).is_err());
-            assert_eq!(msg, tampered, "{algo:?} refused");
+                msg[70] ^= 0x01;
+                let tampered = msg.clone();
+                assert!(signer.verify_in_place(&mut msg, message_id, false).is_err());
+                assert_eq!(msg, tampered, "{algo:?} refused");
+            }
         }
     }
 
@@ -727,26 +742,13 @@ mod tests {
 
     #[test]
     fn aes_gmac_sign_then_verify_roundtrip() {
-        // sign_message uses client role (is_response=false internally),
-        // verify_signature uses server role (is_response=true internally).
-        // For a self-roundtrip test, we need to test sign+verify on the
-        // same role. Use the internal compute_signature directly, or
-        // just verify that a real server flow works (sign as client,
-        // verify as server would compute -- but that's an integration test).
-        //
-        // For this unit test, verify that sign→verify works when the
-        // message has the SERVER_TO_REDIR flag set (simulating a
-        // response that we signed ourselves for testing).
+        // Build a reply signed with the server nonce role.
         let mut msg = make_test_message(b"gmac roundtrip payload");
-        // Set SERVER_TO_REDIR flag so verify_signature uses server role bit
         let flags = u32::from_le_bytes(msg[16..20].try_into().unwrap());
         let new_flags = flags | 0x0000_0001; // SERVER_TO_REDIR
         msg[16..20].copy_from_slice(&new_flags.to_le_bytes());
 
         let key = [0xDD; 16];
-        // Sign with is_response=false (client), but verify_signature
-        // always uses is_response=true (server). So we need to compute
-        // the signature manually with is_response=true to make roundtrip work.
         // Actually, let's just test that sign and verify produce consistent
         // results by testing each direction independently.
 

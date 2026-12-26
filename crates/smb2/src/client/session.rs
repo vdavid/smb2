@@ -9,7 +9,7 @@ use crate::auth::ntlm::{NtlmAuthenticator, NtlmCredentials};
 use crate::client::connection::{Connection, EncryptionKeys, NegotiatedParams};
 use crate::crypto::encryption::Cipher;
 use crate::crypto::kdf::{self, derive_session_keys};
-use crate::crypto::signing::{self, SigningAlgorithm};
+use crate::crypto::signing::{PreparedSigningKey, SigningAlgorithm};
 use crate::error::{Result, SignatureFailure};
 use crate::msg::header::Header;
 use crate::msg::session_setup::{SessionFlags, SessionSetupRequest, SessionSetupResponse};
@@ -214,6 +214,7 @@ impl Session {
             session_key.len()
         );
         let (signing_key, encryption) = session_keys(&session_key, &params, session_hasher.value());
+        let signer = PreparedSigningKey::new(&signing_key, signing_algorithm)?;
 
         // Nothing below may read `session_flags` before this: they decide
         // whether signing and encryption turn on at all.
@@ -223,8 +224,7 @@ impl Session {
             &resp2_header,
             setup_resp2.session_flags,
             params.dialect,
-            &signing_key,
-            signing_algorithm,
+            &signer,
             account,
         )?;
 
@@ -234,7 +234,7 @@ impl Session {
             session_id,
             setup_resp2.session_flags,
             auth.is_anonymous(),
-            signing_key,
+            signer,
             encryption,
         )?;
         info!(
@@ -412,6 +412,7 @@ impl Session {
         );
 
         let (signing_key, encryption) = session_keys(&full_key, &params, session_hasher.value());
+        let signer = PreparedSigningKey::new(&signing_key, signing_algorithm)?;
 
         // A Kerberos login always names an account, so the final response
         // has to prove itself before its flags are believed.
@@ -420,8 +421,7 @@ impl Session {
             &resp_header,
             setup_resp.session_flags,
             params.dialect,
-            &signing_key,
-            signing_algorithm,
+            &signer,
             Some(account),
         )?;
 
@@ -431,7 +431,7 @@ impl Session {
             session_id,
             setup_resp.session_flags,
             false,
-            signing_key,
+            signer,
             encryption,
         )?;
         info!(
@@ -475,7 +475,7 @@ fn establish(
     session_id: SessionId,
     flags: SessionFlags,
     anonymous: bool,
-    signing_key: Vec<u8>,
+    signer: PreparedSigningKey,
     encryption: Option<EncryptionKeys>,
 ) -> Result<Session> {
     let anonymous = anonymous || flags.is_null();
@@ -483,13 +483,13 @@ fn establish(
     let should_sign = keyed;
     let should_encrypt = session_cipher(params, flags, keyed, conn.require_encryption())?.is_some();
 
-    conn.install_signing(should_sign.then_some((signing_key, params.signing_algorithm)));
     // `session_keys` derives encryption keys exactly when the connection has
     // a cipher, which is also the only case `session_cipher` encrypts in.
-    conn.install_encryption(
-        encryption.filter(|_| should_encrypt || keyed),
+    conn.install_session_crypto(
+        should_sign.then_some(signer),
+        encryption.filter(|_| keyed),
         should_encrypt,
-    );
+    )?;
 
     let session = Session {
         session_id,
@@ -643,8 +643,7 @@ fn authenticate_final_response(
     header: &Header,
     flags: SessionFlags,
     dialect: Dialect,
-    signing_key: &[u8],
-    algorithm: SigningAlgorithm,
+    signer: &PreparedSigningKey,
     account: Option<&str>,
 ) -> Result<()> {
     let Some(account) = account else {
@@ -685,7 +684,7 @@ fn authenticate_final_response(
             reason: SignatureFailure::Missing,
         });
     }
-    signing::verify_signature(raw, signing_key, algorithm, header.message_id.0, false)
+    signer.verify_in_place(&mut raw.to_vec(), header.message_id.0, false)
 }
 
 #[cfg(test)]
@@ -1904,7 +1903,7 @@ mod tests {
             SessionId(7),
             SessionFlags(0),
             true,
-            vec![0x11; 16],
+            PreparedSigningKey::new(&[0x11; 16], params.signing_algorithm).unwrap(),
             None,
         )
         .unwrap();
@@ -1922,7 +1921,7 @@ mod tests {
             SessionId(7),
             SessionFlags(SessionFlags::IS_GUEST),
             false,
-            vec![0x11; 16],
+            PreparedSigningKey::new(&[0x11; 16], params.signing_algorithm).unwrap(),
             None,
         )
         .unwrap();
@@ -1937,7 +1936,7 @@ mod tests {
             SessionId(7),
             SessionFlags(0),
             true,
-            vec![0x11; 16],
+            PreparedSigningKey::new(&[0x11; 16], params.signing_algorithm).unwrap(),
             None,
         ) {
             Err(Error::EncryptionRequired) => {}

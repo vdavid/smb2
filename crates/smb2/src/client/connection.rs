@@ -666,7 +666,7 @@ fn created_file_id(frame: &Frame) -> Option<FileId> {
 
 /// One frame waiting for the socket.
 struct WriteJob {
-    bytes: Vec<u8>,
+    wire: WireBytes,
     /// Counts `bytes` as unsent until the frame is out or discarded.
     unsent: UnsentBytes,
     /// For the log line and the [`Error::SendTimeout`]; the first sub-op's
@@ -676,6 +676,24 @@ struct WriteJob {
     /// The observed requests in the frame. See `observer.rs`.
     timings: Vec<Arc<RequestTiming>>,
     done: oneshot::Sender<Result<()>>,
+}
+
+/// Owns the frame even when its wire representation skips reserved headroom.
+struct WireBytes {
+    buffer: Vec<u8>,
+    start: usize,
+}
+
+impl WireBytes {
+    fn as_slice(&self) -> &[u8] {
+        &self.buffer[self.start..]
+    }
+}
+
+impl From<Vec<u8>> for WireBytes {
+    fn from(buffer: Vec<u8>) -> Self {
+        Self { buffer, start: 0 }
+    }
 }
 
 /// What a quiet server's silence says about it. See
@@ -829,9 +847,18 @@ struct PreparedRequest {
     msg_id: MessageId,
     guard: WaiterGuard,
     queue: WriteQueue,
-    wire: Vec<u8>,
+    wire: WireBytes,
     shape: WireShape,
     timings: Vec<Arc<RequestTiming>>,
+}
+
+enum RequestBody<'a> {
+    Pack(&'a dyn Pack),
+    Write {
+        payload: WritePayload,
+        file_id: FileId,
+        offset: u64,
+    },
 }
 
 /// What happened to a request's bytes on the way to the wire, for the
@@ -883,6 +910,10 @@ impl QueuedRequest {
     /// Wait for the request to reach the wire, then for its answer, under
     /// the connection's usual response deadline.
     pub(crate) async fn response(self) -> Result<Frame> {
+        self.response_with_arrival().await.0
+    }
+
+    pub(crate) async fn response_with_arrival(self) -> (Result<Frame>, Option<rt::Instant>) {
         let QueuedRequest {
             conn,
             command,
@@ -893,10 +924,11 @@ impl QueuedRequest {
             if let Some(timing) = &guard.timing {
                 timing.finish(rt::now(), 0, RequestOutcome::Failed);
             }
-            return Err(e);
+            return (Err(e), None);
         }
         conn.inner.mark_sent([&guard]);
-        conn.await_response_in_place(&mut guard, command).await
+        let response = conn.await_response_in_place(&mut guard, command).await;
+        (response, guard.arrived_at())
     }
 }
 
@@ -1089,12 +1121,13 @@ async fn write_frames(
             return; // last Connection clone dropped
         };
         let deadline = *strong.send_timeout.lock().unwrap();
-        let len = job.bytes.len();
+        let bytes = job.wire.as_slice();
+        let len = bytes.len();
         let started = rt::now();
         outbound.begin_frame();
 
         let sending = async {
-            let sending = pin!(sender.send(&job.bytes));
+            let sending = pin!(sender.send(bytes));
             match send_in_time(&strong, &outbound, deadline, sending).await {
                 Some(r) => r,
                 None => Err(Error::SendTimeout {
@@ -1135,7 +1168,7 @@ async fn write_frames(
         trace!(
             "send: cmd={:?}, msg_id={}, {} bytes, {:?} queued + {:?} writing",
             job.command,
-            first_message_id(&job.bytes).map_or_else(|| "?".to_string(), |id| id.to_string()),
+            first_message_id(bytes).map_or_else(|| "?".to_string(), |id| id.to_string()),
             len,
             queued_for,
             wrote_in
@@ -1926,10 +1959,12 @@ use crate::client::diagnostics::{ProbeEvidence, UnresponsiveEvidence};
 use crate::client::observer::{ObserverSlot, RequestObserver, RequestOutcome, RequestTiming};
 use crate::client::read_ahead;
 use crate::client::write_behind;
-use crate::crypto::compression::{compress_message, decompress_message, CompressedMessage};
-use crate::crypto::encryption::{self, Cipher, NonceGenerator};
+use crate::crypto::compression::decompress_message;
+#[cfg(test)]
+use crate::crypto::encryption;
+use crate::crypto::encryption::{Cipher, NonceGenerator, PreparedCipher};
 use crate::crypto::kdf::PreauthHasher;
-use crate::crypto::signing::{self, SigningAlgorithm};
+use crate::crypto::signing::{self, PreparedSigningKey, SigningAlgorithm};
 use crate::error::{Error, Result, SignatureFailure};
 use crate::msg::close::CloseRequest;
 use crate::msg::create::CreateResponse;
@@ -1948,6 +1983,7 @@ use crate::msg::transform::{
     CompressionTransformHeader, TransformHeader, COMPRESSION_ALGORITHM_LZ4,
     COMPRESSION_PROTOCOL_ID, SMB2_COMPRESSION_FLAG_NONE, TRANSFORM_PROTOCOL_ID,
 };
+use crate::msg::write::WritePayload;
 use crate::pack::{Guid, Pack, ReadCursor, Unpack, WriteCursor};
 use crate::rt;
 use crate::transport::{
@@ -2347,13 +2383,11 @@ impl<'a> CompoundOp<'a> {
 /// hands them over and keeps no copy. A revival replaces the whole state
 /// (`install_transport`), so no key outlives its session.
 struct CryptoState {
-    signing_key: Option<Vec<u8>>,
-    signing_algorithm: Option<SigningAlgorithm>,
-    should_sign: bool,
+    signing: Option<Arc<PreparedSigningKey>>,
     /// The session's encryption keys, from session setup on SMB 3.x with a
     /// negotiated cipher, whether or not anything is encrypted yet. Incoming
     /// TRANSFORM frames decrypt with them either way.
-    encryption: Option<EncryptionKeys>,
+    encryption: Option<Arc<PreparedEncryptionKeys>>,
     /// Whether outgoing requests are encrypted: the session asked
     /// (`ENCRYPT_DATA`, or `require_encryption`), or a share did
     /// (`SMB2_SHAREFLAG_ENCRYPT_DATA`, at its tree connect).
@@ -2365,13 +2399,69 @@ struct CryptoState {
 impl CryptoState {
     fn new() -> Self {
         Self {
-            signing_key: None,
-            signing_algorithm: None,
-            should_sign: false,
+            signing: None,
             encryption: None,
             should_encrypt: false,
             nonce_gen: None,
             session_id: SessionId::NONE,
+        }
+    }
+}
+
+struct PreparedEncryptionKeys {
+    encrypt: PreparedCipher,
+    decrypt: PreparedCipher,
+}
+
+impl PreparedEncryptionKeys {
+    fn new(keys: EncryptionKeys) -> Result<Self> {
+        Ok(Self {
+            encrypt: PreparedCipher::new(keys.cipher, &keys.encryption_key)?,
+            decrypt: PreparedCipher::new(keys.cipher, &keys.decryption_key)?,
+        })
+    }
+}
+
+/// Protection reserved for a frame when it binds to a session and writer.
+/// The immutable states can be used after releasing the connection locks.
+enum OutgoingProtection {
+    Plain,
+    Signed(Arc<PreparedSigningKey>),
+    Encrypted {
+        keys: Arc<PreparedEncryptionKeys>,
+        nonce: [u8; 16],
+    },
+}
+
+impl OutgoingProtection {
+    fn is_signed(&self) -> bool {
+        matches!(self, Self::Signed(_))
+    }
+
+    fn is_encrypted(&self) -> bool {
+        matches!(self, Self::Encrypted { .. })
+    }
+
+    fn protect(
+        self,
+        frame: &mut [u8],
+        session_id: SessionId,
+        message_id: MessageId,
+        is_cancel: bool,
+    ) -> Result<()> {
+        match self {
+            Self::Plain => Ok(()),
+            Self::Signed(signer) => signer.sign(frame, message_id.0, is_cancel),
+            Self::Encrypted { keys, nonce } => {
+                keys.encrypt.encrypt_in_place(frame, &nonce, session_id.0)?;
+                trace!(
+                    "encrypt: plaintext={} bytes, encrypted={} bytes, nonce={:02X?}",
+                    frame.len() - TransformHeader::SIZE,
+                    frame.len(),
+                    &nonce[..keys.encrypt.cipher().nonce_len()]
+                );
+                Ok(())
+            }
         }
     }
 }
@@ -2927,7 +3017,7 @@ impl Inner {
     async fn send_and_count(
         self: &Arc<Self>,
         queue: &WriteQueue,
-        bytes: Vec<u8>,
+        bytes: impl Into<WireBytes>,
         command: Command,
         credits: CreditReservation,
         timings: Vec<Arc<RequestTiming>>,
@@ -2941,7 +3031,7 @@ impl Inner {
     async fn send_and_count_then(
         self: &Arc<Self>,
         queue: &WriteQueue,
-        bytes: Vec<u8>,
+        bytes: impl Into<WireBytes>,
         command: Command,
         credits: CreditReservation,
         timings: Vec<Arc<RequestTiming>>,
@@ -2975,24 +3065,26 @@ impl Inner {
     fn write_job(
         self: &Arc<Self>,
         queue: &WriteQueue,
-        bytes: Vec<u8>,
+        bytes: impl Into<WireBytes>,
         command: Command,
         timings: Vec<Arc<RequestTiming>>,
     ) -> (WriteJob, QueuedFrame) {
+        let wire = bytes.into();
+        let len = wire.as_slice().len();
         let (done_tx, done_rx) = oneshot::channel();
         let queued_at = rt::now();
         let frame = QueuedFrame {
             inner: Arc::clone(self),
             queue: queue.clone(),
             done: done_rx,
-            len: bytes.len(),
+            len,
             command,
             queued_at,
         };
         self.send_queue_depth.fetch_add(1, Ordering::Relaxed);
         let job = WriteJob {
-            unsent: UnsentBytes::new(&self.unsent_bytes, bytes.len()),
-            bytes,
+            unsent: UnsentBytes::new(&self.unsent_bytes, len),
+            wire,
             command,
             queued_at,
             timings,
@@ -4423,7 +4515,7 @@ impl Connection {
             validated();
             return Ok(());
         }
-        if !self.inner.crypto.lock().unwrap().should_sign {
+        if self.inner.crypto.lock().unwrap().signing.is_none() {
             trace!("negotiate: not validated yet, this session doesn't sign");
             return Ok(());
         }
@@ -4744,56 +4836,50 @@ impl Connection {
     /// session setup that signs.
     #[cfg(test)]
     pub(crate) fn activate_signing(&mut self, key: Vec<u8>, algorithm: SigningAlgorithm) {
-        self.install_signing(Some((key, algorithm)));
+        let signer = PreparedSigningKey::new(&key, algorithm).unwrap();
+        self.inner.crypto.lock().unwrap().signing = Some(Arc::new(signer));
     }
 
-    /// Hand this connection the signing key the session just set up derived,
-    /// or `None` when it doesn't sign (a guest or anonymous session),
-    /// replacing whatever an earlier session left. Like
-    /// [`install_encryption`](Self::install_encryption), it never keeps an
-    /// earlier session's key: a guest setup after a signed one used to go on
-    /// signing with the old session's key, which the server no longer holds.
-    pub(crate) fn install_signing(&mut self, signing: Option<(Vec<u8>, SigningAlgorithm)>) {
-        if let Some((key, algorithm)) = &signing {
-            debug!(
-                "signing: activated, algo={:?}, key_len={}",
-                algorithm,
-                key.len()
-            );
-        }
-        let mut c = self.inner.crypto.lock().unwrap();
-        c.should_sign = signing.is_some();
-        (c.signing_key, c.signing_algorithm) = match signing {
-            Some((key, algorithm)) => (Some(key), Some(algorithm)),
-            None => (None, None),
-        };
-    }
-
-    /// Hand this connection the encryption keys the session just set up
-    /// derived (`None`: it has none), replacing any earlier session's, and
-    /// encrypt from here on only if `active`.
-    ///
-    /// Inactive keys are staged: incoming TRANSFORM frames decrypt with them,
-    /// and [`encrypt_for_share`](Self::encrypt_for_share) turns them on when a
-    /// tree connect finds a share that asks. A second session setup on the
-    /// same connection starts from its own keys and its own verdict, so a
-    /// share the previous session encrypted for doesn't leave this one
-    /// encrypting with keys the server has dropped.
+    #[cfg(test)]
     pub(crate) fn install_encryption(&mut self, keys: Option<EncryptionKeys>, active: bool) {
-        let active = active && keys.is_some();
-        if let Some(keys) = &keys {
+        let keys = keys.map(PreparedEncryptionKeys::new).transpose().unwrap();
+        let mut c = self.inner.crypto.lock().unwrap();
+        c.encryption = keys.map(Arc::new);
+        c.should_encrypt = active && c.encryption.is_some();
+        c.nonce_gen = c.should_encrypt.then(NonceGenerator::new);
+    }
+
+    /// Install protection only after session setup authenticates the server.
+    /// Staged encryption can decrypt incoming frames immediately. A share
+    /// that requires encryption can activate it for outgoing frames.
+    pub(crate) fn install_session_crypto(
+        &mut self,
+        signer: Option<PreparedSigningKey>,
+        keys: Option<EncryptionKeys>,
+        active: bool,
+    ) -> Result<()> {
+        let signing = signer.map(Arc::new);
+        let encryption = keys
+            .map(PreparedEncryptionKeys::new)
+            .transpose()?
+            .map(Arc::new);
+        let active = active && encryption.is_some();
+        if let Some(signer) = &signing {
+            debug!("signing: activated, algo={:?}", signer.algorithm());
+        }
+        if let Some(keys) = &encryption {
             debug!(
-                "encryption: keys staged, cipher={:?}, enc_key_len={}, dec_key_len={}, active={}",
-                keys.cipher,
-                keys.encryption_key.len(),
-                keys.decryption_key.len(),
+                "encryption: keys staged, cipher={:?}, active={}",
+                keys.encrypt.cipher(),
                 active
             );
         }
         let mut c = self.inner.crypto.lock().unwrap();
-        c.encryption = keys;
+        c.signing = signing;
+        c.encryption = encryption;
         c.should_encrypt = active;
         c.nonce_gen = active.then(NonceGenerator::new);
+        Ok(())
     }
 
     /// Encrypt from here on with the keys session setup staged, for a share
@@ -4808,7 +4894,7 @@ impl Connection {
         let generation = self.generation();
         let mut c = self.inner.crypto.lock().unwrap();
         // The pin check reads the session id, so it's done here under the
-        // lock that `install_encryption` and `set_session_id` take.
+        // lock that `install_session_crypto` and `set_session_id` take.
         if let Some(pin) = self.pin {
             let current = pin.connection == self.inner.client_guid
                 && pin.generation == generation
@@ -4824,7 +4910,7 @@ impl Connection {
         if c.should_encrypt {
             return Ok(true);
         }
-        let Some(cipher) = c.encryption.as_ref().map(|k| k.cipher) else {
+        let Some(cipher) = c.encryption.as_ref().map(|k| k.encrypt.cipher()) else {
             return Ok(false);
         };
         c.should_encrypt = true;
@@ -4840,10 +4926,10 @@ impl Connection {
     pub(crate) fn key_lengths(&self) -> (Option<usize>, Option<(usize, usize)>) {
         let c = self.inner.crypto.lock().unwrap();
         (
-            c.signing_key.as_ref().map(Vec::len),
+            c.signing.as_deref().map(PreparedSigningKey::key_len),
             c.encryption
                 .as_ref()
-                .map(|k| (k.encryption_key.len(), k.decryption_key.len())),
+                .map(|k| (k.encrypt.cipher().key_len(), k.decrypt.cipher().key_len())),
         )
     }
 
@@ -5139,7 +5225,7 @@ impl Connection {
         self.session_for_request()?;
         let charge = credit_charge.0.max(1);
         let mut reservation = self.reserve_credits_in_turn(charge, command).await?;
-        let (guard, session_id, queue) =
+        let ((guard, protection), session_id, queue) =
             self.register_request(&reservation, None, command, charge, tree_id)?;
         let msg_id = guard.msg_id();
 
@@ -5151,12 +5237,10 @@ impl Connection {
             header.tree_id = Some(tid);
         }
 
-        let (should_sign, should_encrypt) = {
-            let c = self.inner.crypto.lock().unwrap();
-            (c.should_sign, c.should_encrypt)
-        };
+        let should_sign = protection.is_signed();
+        let should_encrypt = protection.is_encrypted();
 
-        if should_sign && !should_encrypt {
+        if should_sign {
             header.flags.set_signed();
         }
         if self.should_set_dfs_flag(tree_id) {
@@ -5168,28 +5252,10 @@ impl Connection {
         let captured = msg_bytes[headroom..].to_vec();
         let timings = guard.timings(captured.len());
 
-        let wire_bytes = if should_encrypt {
-            match self.encrypt_frame(msg_bytes) {
-                Ok(enc) => enc,
-                Err(e) => return Err(e),
-            }
-        } else {
-            if should_sign {
-                let c = self.inner.crypto.lock().unwrap();
-                if let (Some(key), Some(algo)) = (&c.signing_key, &c.signing_algorithm) {
-                    if let Err(e) =
-                        signing::sign_message(&mut msg_bytes, key, *algo, msg_id.0, false)
-                    {
-                        drop(c);
-                        return Err(e);
-                    }
-                }
-            }
-            msg_bytes
-        };
+        protection.protect(&mut msg_bytes, session_id, msg_id, false)?;
 
         self.inner
-            .send_and_count(&queue, wire_bytes, command, reservation, timings)
+            .send_and_count(&queue, msg_bytes, command, reservation, timings)
             .await?;
         self.inner.mark_sent([&guard]);
         // TRACE, not DEBUG: per-request frame plumbing. Fires for every request, so at
@@ -5253,7 +5319,7 @@ impl Connection {
         // numbers per request), and a reservation that has to wait must not
         // leave a hole in the sequence window meanwhile.
         let mut reservation = self.reserve_credits_in_turn(charge, command).await?;
-        let (guard, session_id, queue) =
+        let ((guard, protection), session_id, queue) =
             self.register_request(&reservation, None, command, charge, tree_id)?;
         let msg_id = guard.msg_id();
 
@@ -5265,12 +5331,10 @@ impl Connection {
             header.tree_id = Some(tid);
         }
 
-        let (should_sign, should_encrypt) = {
-            let c = self.inner.crypto.lock().unwrap();
-            (c.should_sign, c.should_encrypt)
-        };
+        let should_sign = protection.is_signed();
+        let should_encrypt = protection.is_encrypted();
 
-        if should_sign && !should_encrypt {
+        if should_sign {
             header.flags.set_signed();
         }
         if self.should_set_dfs_flag(tree_id) {
@@ -5281,57 +5345,38 @@ impl Connection {
         let mut msg_bytes = pack_message_with_headroom(&header, body, headroom);
         let timings = guard.timings(msg_bytes.len() - headroom);
 
-        // Build the wire bytes with encryption / signing / compression.
-        let wire_bytes = if should_encrypt {
-            match self.encrypt_frame(msg_bytes) {
-                Ok(enc) => enc,
-                Err(e) => return Err(e),
-            }
-        } else {
-            if should_sign {
-                let c = self.inner.crypto.lock().unwrap();
-                if let (Some(key), Some(algo)) = (&c.signing_key, &c.signing_algorithm) {
-                    if let Err(e) =
-                        signing::sign_message(&mut msg_bytes, key, *algo, msg_id.0, false)
-                    {
-                        drop(c);
+        protection.protect(&mut msg_bytes, session_id, msg_id, false)?;
+
+        if !should_encrypt && self.compression_enabled() && msg_bytes.len() > Header::SIZE {
+            if let Some(framed) = compress_frame(&msg_bytes) {
+                let framed_len = framed.len();
+                match self
+                    .inner
+                    .send_and_count(&queue, framed, command, reservation, timings)
+                    .await
+                {
+                    Ok(()) => {
+                        self.inner.mark_sent([&guard]);
+                        // TRACE: per-request frame plumbing (see execute_cap above).
+                        trace!(
+                            "execute: cmd={:?}, msg_id={}, credit_charge={}, tree_id={:?}, signed={}, compressed {}->{} bytes",
+                            command, msg_id.0, charge, tree_id, should_sign,
+                            msg_bytes.len(), framed_len
+                        );
+                        return self.await_response(guard, command).await;
+                    }
+                    Err(e) => {
+                        guard.deregister();
                         return Err(e);
                     }
                 }
             }
-            if self.compression_enabled() && msg_bytes.len() > Header::SIZE {
-                if let Some(compressed) = compress_message(&msg_bytes, Header::SIZE) {
-                    let framed = build_compressed_frame(&compressed);
-                    let framed_len = framed.len();
-                    match self
-                        .inner
-                        .send_and_count(&queue, framed, command, reservation, timings)
-                        .await
-                    {
-                        Ok(()) => {
-                            self.inner.mark_sent([&guard]);
-                            // TRACE: per-request frame plumbing (see execute_cap above).
-                            trace!(
-                                "execute: cmd={:?}, msg_id={}, credit_charge={}, tree_id={:?}, signed={}, compressed {}->{} bytes",
-                                command, msg_id.0, charge, tree_id, should_sign,
-                                msg_bytes.len(), framed_len
-                            );
-                            return self.await_response(guard, command).await;
-                        }
-                        Err(e) => {
-                            guard.deregister();
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-            msg_bytes
-        };
+        }
 
-        let wire_len = wire_bytes.len();
+        let wire_len = msg_bytes.len();
         if let Err(e) = self
             .inner
-            .send_and_count(&queue, wire_bytes, command, reservation, timings)
+            .send_and_count(&queue, msg_bytes, command, reservation, timings)
             .await
         {
             guard.deregister();
@@ -5413,8 +5458,14 @@ impl Connection {
         charge: u16,
         mut reservation: CreditReservation,
     ) -> Result<WaiterGuard> {
-        let request =
-            self.prepare_request(None, command, body, tree_id, charge, &mut reservation)?;
+        let request = self.prepare_request(
+            None,
+            command,
+            RequestBody::Pack(body),
+            tree_id,
+            charge,
+            &mut reservation,
+        )?;
         self.inner
             .send_and_count(
                 &request.queue,
@@ -5485,15 +5536,81 @@ impl Connection {
         slot: mpsc::Permit<'_, WriteJob>,
         mut reservation: CreditReservation,
     ) -> Result<QueuedRequest> {
-        let request =
-            self.prepare_request(Some(write_tx), command, body, tree_id, 1, &mut reservation)?;
+        let request = self.prepare_request(
+            Some(write_tx),
+            command,
+            RequestBody::Pack(body),
+            tree_id,
+            1,
+            &mut reservation,
+        )?;
+        Ok(self.enqueue_prepared(command, request, slot, reservation))
+    }
+
+    /// Wait for both credits and a queue slot while the writer still owns the
+    /// payload. Taking it, stamping a MessageId, and enqueuing cannot yield.
+    /// A newly learned credit ceiling can ask the caller to split the chunk.
+    pub(crate) async fn queue_owned_write(
+        &self,
+        payload: &mut Option<WritePayload>,
+        tree_id: TreeId,
+        file_id: FileId,
+        offset: u64,
+        chunk_size: u32,
+    ) -> Result<Option<QueuedRequest>> {
+        let len = payload
+            .as_ref()
+            .expect("pending owned WRITE")
+            .remaining()
+            .len() as u32;
+        let charge = credits::charge_for_payload(u64::from(len));
+        self.session_for_request()?;
+        let mut reservation = match self.reserve_credits_in_turn(charge, Command::Write).await {
+            Err(Error::CreditStarvation { .. }) if len > self.fundable_chunk(chunk_size) => {
+                return Ok(None)
+            }
+            result => result?,
+        };
+        let queue = self.inner.write_tx.lock().unwrap().clone();
+        let slot = queue.reserve().await.map_err(|_| Error::Disconnected)?;
+        if len > self.fundable_chunk(chunk_size) {
+            return Ok(None);
+        }
+        let body = RequestBody::Write {
+            payload: payload.take().expect("pending owned WRITE"),
+            file_id,
+            offset,
+        };
+        let request = self.prepare_request(
+            Some(&queue),
+            Command::Write,
+            body,
+            Some(tree_id),
+            charge,
+            &mut reservation,
+        )?;
+        Ok(Some(self.enqueue_prepared(
+            Command::Write,
+            request,
+            slot,
+            reservation,
+        )))
+    }
+
+    fn enqueue_prepared(
+        &self,
+        command: Command,
+        request: PreparedRequest,
+        slot: mpsc::Permit<'_, WriteJob>,
+        reservation: CreditReservation,
+    ) -> QueuedRequest {
         #[cfg(test)]
         if let Some(hook) = self.inner.before_queueing.lock().unwrap().take() {
             hook();
         }
-        let (job, frame) = self
-            .inner
-            .write_job(write_tx, request.wire, command, request.timings);
+        let (job, frame) =
+            self.inner
+                .write_job(&request.queue, request.wire, command, request.timings);
         // Lands behind every frame already handed over and ahead of every
         // one handed over after. The slot works even if the writer has gone
         // since it was reserved; nobody may read the frame then, and
@@ -5504,18 +5621,17 @@ impl Connection {
         // next request spend a credit this one is about to use.
         let _ = reservation.spend();
         trace!(
-            "dispatch: cmd={:?}, msg_id={}, queued without waiting, tree_id={:?}, {}",
+            "dispatch: cmd={:?}, msg_id={}, queued, {}",
             command,
             request.msg_id.0,
-            tree_id,
             request.shape
         );
-        Ok(QueuedRequest {
+        QueuedRequest {
             conn: self.clone(),
             command,
             guard: request.guard,
             frame,
-        })
+        }
     }
 
     /// Hold a place in line for a dropped handle's CLOSE that
@@ -5629,7 +5745,7 @@ impl Connection {
         &self,
         slot_in: Option<&WriteQueue>,
         command: Command,
-        body: &dyn Pack,
+        body: RequestBody<'_>,
         tree_id: Option<TreeId>,
         charge: u16,
         reservation: &mut CreditReservation,
@@ -5637,7 +5753,7 @@ impl Connection {
         if self.inner.disconnected.load(Ordering::Acquire) {
             return Err(Error::Disconnected);
         }
-        let (guard, session_id, queue) =
+        let ((guard, protection), session_id, queue) =
             self.register_request(reservation, slot_in, command, charge, tree_id)?;
         let msg_id = guard.msg_id();
 
@@ -5649,12 +5765,10 @@ impl Connection {
             header.tree_id = Some(tid);
         }
 
-        let (should_sign, should_encrypt) = {
-            let c = self.inner.crypto.lock().unwrap();
-            (c.should_sign, c.should_encrypt)
-        };
+        let should_sign = protection.is_signed();
+        let should_encrypt = protection.is_encrypted();
 
-        if should_sign && !should_encrypt {
+        if should_sign {
             header.flags.set_signed();
         }
         if self.should_set_dfs_flag(tree_id) {
@@ -5662,12 +5776,28 @@ impl Connection {
         }
 
         let headroom = encryption_headroom(should_encrypt);
-        let mut msg_bytes = pack_message_with_headroom(&header, body, headroom);
-        let timings = guard.timings(msg_bytes.len() - headroom);
+        let mut wire = match body {
+            RequestBody::Pack(body) => pack_message_with_headroom(&header, body, headroom).into(),
+            RequestBody::Write {
+                payload,
+                file_id,
+                offset,
+            } => WireBytes {
+                buffer: payload.into_frame(&header, file_id, offset),
+                start: if should_encrypt {
+                    0
+                } else {
+                    TransformHeader::SIZE
+                },
+            },
+        };
+        let timings = guard.timings(wire.as_slice().len() - headroom);
 
+        protection.protect(&mut wire.buffer[wire.start..], session_id, msg_id, false)?;
         if should_encrypt {
-            let wire = self.encrypt_frame(msg_bytes)?;
-            let shape = WireShape::Encrypted { len: wire.len() };
+            let shape = WireShape::Encrypted {
+                len: wire.as_slice().len(),
+            };
             return Ok(PreparedRequest {
                 msg_id,
                 guard,
@@ -5677,25 +5807,18 @@ impl Connection {
                 timings,
             });
         }
-        if should_sign {
-            let c = self.inner.crypto.lock().unwrap();
-            if let (Some(key), Some(algo)) = (&c.signing_key, &c.signing_algorithm) {
-                signing::sign_message(&mut msg_bytes, key, *algo, msg_id.0, false)?;
-            }
-        }
-        if self.compression_enabled() && msg_bytes.len() > Header::SIZE {
-            if let Some(compressed) = compress_message(&msg_bytes, Header::SIZE) {
-                let wire = build_compressed_frame(&compressed);
+        if self.compression_enabled() {
+            if let Some(compressed) = compress_frame(wire.as_slice()) {
                 let shape = WireShape::Compressed {
                     signed: should_sign,
-                    from: msg_bytes.len(),
-                    to: wire.len(),
+                    from: wire.as_slice().len(),
+                    to: compressed.len(),
                 };
                 return Ok(PreparedRequest {
                     msg_id,
                     guard,
                     queue,
-                    wire,
+                    wire: compressed.into(),
                     shape,
                     timings,
                 });
@@ -5703,13 +5826,13 @@ impl Connection {
         }
         let shape = WireShape::Plain {
             signed: should_sign,
-            len: msg_bytes.len(),
+            len: wire.as_slice().len(),
         };
         Ok(PreparedRequest {
             msg_id,
             guard,
             queue,
-            wire: msg_bytes,
+            wire,
             shape,
             timings,
         })
@@ -5904,9 +6027,11 @@ impl Connection {
         // not be closed again if the caller goes away (see `OrphanedOpen`).
         // A related CLOSE closes the most recent CREATE's handle, so that is
         // a CREATE whose next CREATE-or-CLOSE is a CLOSE.
-        let (mut guards, session_id, queue) =
+        let (registered, session_id, queue) =
             self.enter_session(&reservation, None, |waiters, session_id| {
-                ops.iter()
+                let protection = self.outgoing_protection(session_id)?;
+                let guards = ops
+                    .iter()
                     .enumerate()
                     .map(|(idx, op)| {
                         let charge = op.credit_charge.0.max(1);
@@ -5921,17 +6046,16 @@ impl Connection {
                         }
                         guard
                     })
-                    .collect::<VecDeque<_>>()
+                    .collect::<VecDeque<_>>();
+                Ok::<_, Error>((guards, protection))
             })?;
-        let (should_sign, should_encrypt) = {
-            let c = self.inner.crypto.lock().unwrap();
-            (c.should_sign, c.should_encrypt)
-        };
+        let (mut guards, protection) = registered?;
+        let should_sign = protection.is_signed();
+        let should_encrypt = protection.is_encrypted();
 
         // Every sub-request is packed straight into the one buffer that goes
         // on the wire, each starting 8-byte aligned behind the one before.
         let headroom = encryption_headroom(should_encrypt);
-        let mut cursor = WriteCursor::with_headroom(headroom);
         let mut starts: Vec<usize> = Vec::with_capacity(ops.len() + 1);
 
         // Store each suffix's capacity estimate here until packing reaches it.
@@ -5942,6 +6066,7 @@ impl Connection {
             starts.push(remaining_room);
         }
         starts.reverse();
+        let mut cursor = WriteCursor::with_headroom(headroom, remaining_room);
 
         for (i, (op, start)) in ops.iter().zip(&mut starts).enumerate() {
             let charge = op.credit_charge.0.max(1);
@@ -5956,7 +6081,7 @@ impl Connection {
             if i > 0 {
                 header.flags.set_related();
             }
-            if should_sign && !should_encrypt {
+            if should_sign {
                 header.flags.set_signed();
             }
             if self.should_set_dfs_flag(op.tree_id) {
@@ -5983,51 +6108,31 @@ impl Connection {
         }
         let mut compound_buf = cursor.into_inner();
 
-        if should_sign && !should_encrypt {
-            let c = self.inner.crypto.lock().unwrap();
-            if let (Some(key), Some(algo)) = (&c.signing_key, &c.signing_algorithm) {
-                for (i, pair) in starts.windows(2).enumerate() {
-                    let sub_req = &mut compound_buf[headroom + pair[0]..headroom + pair[1]];
-                    signing::sign_message(sub_req, key, *algo, guards[i].msg_id().0, false)?;
-                }
-            }
-        }
-
         let total_len = compound_buf.len() - headroom;
         let timings: Vec<_> = guards
             .iter()
             .zip(starts.windows(2))
             .flat_map(|(guard, pair)| guard.timings(pair[1] - pair[0]))
             .collect();
-        let send_result = if should_encrypt {
-            match self.encrypt_frame(compound_buf) {
-                Ok(enc) => {
-                    self.inner
-                        .send_and_count_then(
-                            &queue,
-                            enc,
-                            ops[0].command,
-                            reservation,
-                            timings,
-                            on_queued,
-                        )
-                        .await
-                }
-                Err(e) => return Err(e),
+        if let OutgoingProtection::Signed(signer) = protection {
+            for (i, pair) in starts.windows(2).enumerate() {
+                let sub_req = &mut compound_buf[headroom + pair[0]..headroom + pair[1]];
+                signer.sign(sub_req, guards[i].msg_id().0, false)?;
             }
         } else {
-            self.inner
-                .send_and_count_then(
-                    &queue,
-                    compound_buf,
-                    ops[0].command,
-                    reservation,
-                    timings,
-                    on_queued,
-                )
-                .await
-        };
-        send_result?;
+            protection.protect(&mut compound_buf, session_id, guards[0].msg_id(), false)?;
+        }
+
+        self.inner
+            .send_and_count_then(
+                &queue,
+                compound_buf,
+                ops[0].command,
+                reservation,
+                timings,
+                on_queued,
+            )
+            .await?;
         self.inner.mark_sent(&guards);
 
         // TRACE: per-request frame plumbing (see execute_cap above).
@@ -6115,35 +6220,42 @@ impl Connection {
         //   client to wait out a response deadline for an answer that was
         //   never coming.
         //
-        // The queue before either check, so a CANCEL that passes them can only
-        // go to the socket they were true of.
-        let queue = self.inner.write_tx.lock().unwrap().clone();
-        // Not an error: nothing is wrong, the request being cancelled died
-        // with its session and the server has already forgotten it.
-        if generation != self.generation() || self.session_id() == SessionId(0) {
-            debug!(
-                "send_cancel: skipping the CANCEL for msg_id={} -- it belongs to \
-                 generation {} and the connection is on {}{}",
-                original_msg_id.0,
-                generation,
-                self.generation(),
-                if self.session_id() == SessionId(0) {
-                    " with no session established"
-                } else {
-                    ""
-                }
-            );
-            return Ok(());
-        }
-        // A pinned clone whose session is gone: the same "died with its
-        // session" as above, caught by the session id when no revival moved
-        // the generation.
-        let Ok(session_id) = self.session_for_request() else {
-            debug!(
-                "send_cancel: skipping the CANCEL for msg_id={} -- this handle's session is gone",
-                original_msg_id.0
-            );
-            return Ok(());
+        let (queue, session_id, protection) = {
+            // Bind the queue and protection under the same teardown gate as
+            // ordinary requests. CANCEL bypasses credit and waiter registration.
+            let _waiters = self.inner.waiters.lock().unwrap();
+            let queue = self.inner.write_tx.lock().unwrap().clone();
+            // Not an error: nothing is wrong, the request being cancelled died
+            // with its session and the server has already forgotten it.
+            if generation != self.generation() || self.session_id() == SessionId(0) {
+                debug!(
+                    "send_cancel: skipping the CANCEL for msg_id={} -- it belongs to \
+                     generation {} and the connection is on {}{}",
+                    original_msg_id.0,
+                    generation,
+                    self.generation(),
+                    if self.session_id() == SessionId(0) {
+                        " with no session established"
+                    } else {
+                        ""
+                    }
+                );
+                return Ok(());
+            }
+            // A pinned clone whose session is gone: the same "died with its
+            // session" as above, caught by the session id when no revival moved
+            // the generation.
+            let Ok(session_id) = self.session_for_request() else {
+                debug!(
+                    "send_cancel: skipping the CANCEL for msg_id={} -- this handle's session is gone",
+                    original_msg_id.0
+                );
+                return Ok(());
+            };
+            let Ok(protection) = self.outgoing_protection(session_id) else {
+                return Ok(());
+            };
+            (queue, session_id, protection)
         };
 
         self.inner
@@ -6151,10 +6263,8 @@ impl Connection {
             .explicit_cancels_sent
             .fetch_add(1, Ordering::Relaxed);
 
-        let (should_sign, should_encrypt) = {
-            let c = self.inner.crypto.lock().unwrap();
-            (c.should_sign, c.should_encrypt)
-        };
+        let should_sign = protection.is_signed();
+        let should_encrypt = protection.is_encrypted();
 
         let mut header = Header::new_request(Command::Cancel);
         header.message_id = original_msg_id;
@@ -6167,7 +6277,7 @@ impl Connection {
             header.async_id = Some(aid);
             header.tree_id = None;
         }
-        if should_sign && !should_encrypt {
+        if should_sign {
             header.flags.set_signed();
         }
 
@@ -6177,72 +6287,41 @@ impl Connection {
         let mut msg_bytes =
             pack_message_with_headroom(&header, &body, encryption_headroom(should_encrypt));
 
-        if should_encrypt {
-            let encrypted = self.encrypt_frame(msg_bytes)?;
-            self.inner
-                .send_and_count(&queue, encrypted, Command::Cancel, credits, Vec::new())
-                .await?;
-            trace!(
-                "send_cancel: msg_id={}, async_id={:?}, encrypted",
-                original_msg_id.0,
-                async_id
-            );
-        } else {
-            if should_sign {
-                let c = self.inner.crypto.lock().unwrap();
-                if let (Some(key), Some(algo)) = (&c.signing_key, &c.signing_algorithm) {
-                    // `is_cancel = true`: the AES-GMAC nonce carries a bit for
-                    // it (MS-SMB2 § 3.1.4.1), and a server negotiating GMAC
-                    // rejects a CANCEL signed without it — silently, since a
-                    // cancel has no success response. So the request stays
-                    // outstanding and the client believes it was cancelled.
-                    signing::sign_message(&mut msg_bytes, key, *algo, original_msg_id.0, true)?;
-                }
-            }
-            self.inner
-                .send_and_count(&queue, msg_bytes, Command::Cancel, credits, Vec::new())
-                .await?;
-            trace!(
-                "send_cancel: msg_id={}, async_id={:?}, signed={}",
-                original_msg_id.0,
-                async_id,
-                should_sign
-            );
-        }
+        // GMAC includes the CANCEL bit in the per-message nonce.
+        protection.protect(&mut msg_bytes, session_id, original_msg_id, true)?;
+        self.inner
+            .send_and_count(&queue, msg_bytes, Command::Cancel, credits, Vec::new())
+            .await?;
+        trace!(
+            "send_cancel: msg_id={}, async_id={:?}, signed={}, encrypted={}",
+            original_msg_id.0,
+            async_id,
+            should_sign,
+            should_encrypt
+        );
         Ok(())
     }
 
-    /// Turn a message packed behind [`encryption_headroom`] into the
-    /// TRANSFORM_HEADER + ciphertext frame, in the buffer it was packed in.
-    ///
-    /// Keys come and go together with `should_encrypt`, so a caller that saw
-    /// it set and finds none here was overtaken by a revival: its session is
-    /// gone, which is `Disconnected` and nothing about the request itself.
-    fn encrypt_frame(&self, mut frame: Vec<u8>) -> Result<Vec<u8>> {
+    /// Reserve a nonce while the session's protection is current. The
+    /// caller holds the waiters lock while binding protection to the queue.
+    fn outgoing_protection(&self, session_id: SessionId) -> Result<OutgoingProtection> {
         let mut c = self.inner.crypto.lock().unwrap();
-        let (enc_key, cipher) = c
-            .encryption
-            .as_ref()
-            .map(|k| (k.encryption_key.clone(), k.cipher))
-            .ok_or(Error::Disconnected)?;
-        let session_id = c.session_id.0;
-        let nonce = c
-            .nonce_gen
-            .as_mut()
-            .ok_or(Error::Disconnected)?
-            .next(cipher);
-        drop(c);
-
-        encryption::encrypt_in_place(&mut frame, &enc_key, cipher, &nonce, session_id)?;
-
-        trace!(
-            "encrypt: plaintext={} bytes, encrypted={} bytes, nonce={:02X?}",
-            frame.len() - TransformHeader::SIZE,
-            frame.len(),
-            &nonce[..cipher.nonce_len()]
-        );
-
-        Ok(frame)
+        if c.session_id != session_id {
+            return Err(Error::Disconnected);
+        }
+        if c.should_encrypt {
+            let keys = c.encryption.clone().ok_or(Error::Disconnected)?;
+            let nonce = c
+                .nonce_gen
+                .as_mut()
+                .ok_or(Error::Disconnected)?
+                .next(keys.encrypt.cipher());
+            return Ok(OutgoingProtection::Encrypted { keys, nonce });
+        }
+        Ok(match &c.signing {
+            Some(signer) => OutgoingProtection::Signed(Arc::clone(signer)),
+            None => OutgoingProtection::Plain,
+        })
     }
 
     /// Register a tree as DFS-enabled.
@@ -6353,10 +6432,14 @@ impl Connection {
         command: Command,
         charge: u16,
         tree_id: Option<TreeId>,
-    ) -> Result<(WaiterGuard, SessionId, WriteQueue)> {
-        self.enter_session(credits, slot_in, |waiters, session_id| {
-            self.insert_request(waiters, command, charge, session_id, tree_id)
-        })
+    ) -> Result<((WaiterGuard, OutgoingProtection), SessionId, WriteQueue)> {
+        let (registered, session_id, queue) =
+            self.enter_session(credits, slot_in, |waiters, session_id| {
+                let protection = self.outgoing_protection(session_id)?;
+                let guard = self.insert_request(waiters, command, charge, session_id, tree_id);
+                Ok::<_, Error>((guard, protection))
+            })?;
+        Ok((registered?, session_id, queue))
     }
 
     /// Give a request going out on `session_id` and `tree_id` its `MessageId`
@@ -7836,8 +7919,8 @@ impl Connection {
             let c = self.inner.crypto.lock().unwrap();
             (
                 SigningInfo {
-                    active: c.should_sign,
-                    algorithm: c.signing_algorithm,
+                    active: c.signing.is_some(),
+                    algorithm: c.signing.as_deref().map(PreparedSigningKey::algorithm),
                 },
                 EncryptionInfo {
                     active: c.should_encrypt,
@@ -7847,7 +7930,7 @@ impl Connection {
                         .encryption
                         .as_ref()
                         .filter(|_| c.should_encrypt)
-                        .map(|k| k.cipher),
+                        .map(|k| k.encrypt.cipher()),
                 },
             )
         };
@@ -8472,31 +8555,25 @@ fn inspect_sub_frame(
     // `SMB2_FLAGS_SIGNED`: that bit arrives in the same untrusted bytes as the
     // payload, so an on-path attacker clears it and rewrites the response.
     // An unsigned frame carries a zero signature and fails verification here.
-    let (should_sign, signing_key, signing_algorithm) = {
-        let c = inner.crypto.lock().unwrap();
-        (c.should_sign, c.signing_key.clone(), c.signing_algorithm)
+    let signer = if was_encrypted {
+        None
+    } else {
+        inner.crypto.lock().unwrap().signing.clone()
     };
-    if should_sign && !was_encrypted && sub.len() >= Header::SIZE {
-        // The `is_cancel` bit is part of the AES-GMAC nonce (MS-SMB2
-        // § 3.1.4.1), so a frame whose command is CANCEL has to be verified
-        // with it set or the MAC can never match. In practice that means
-        // the error response a server sends when it REJECTS a cancel — the
-        // one frame that says the cancel did not take.
+    if let Some(signer) = signer {
+        // The server's error response to a rejected CANCEL uses the CANCEL
+        // bit as well (MS-SMB2 § 3.1.4.1).
         let is_cancel = header.command == Command::Cancel;
-        if let (Some(key), Some(algo)) = (signing_key, signing_algorithm) {
-            if let Err(e) =
-                signing::verify_signature_in_place(sub, &key, algo, header.message_id.0, is_cancel)
-            {
-                inner
-                    .metrics
-                    .signature_failures
-                    .fetch_add(1, Ordering::Relaxed);
-                warn!(
-                    "recv: sub-frame produced error for msg_id={}, reason=signature verify failed: {}",
-                    header.message_id.0, e
-                );
-                return Ok(SubFrameVerdict::Route(header.message_id, Err(e)));
-            }
+        if let Err(e) = signer.verify_in_place(sub, header.message_id.0, is_cancel) {
+            inner
+                .metrics
+                .signature_failures
+                .fetch_add(1, Ordering::Relaxed);
+            warn!(
+                "recv: sub-frame produced error for msg_id={}, reason=signature verify failed: {}",
+                header.message_id.0, e
+            );
+            return Ok(SubFrameVerdict::Route(header.message_id, Err(e)));
         }
     }
 
@@ -8602,13 +8679,13 @@ fn clone_err_for_waiters(e: &Error) -> Error {
 /// Decrypt a TRANSFORM_HEADER frame where it sits: on success the message is
 /// `data[TransformHeader::SIZE..]`.
 fn decrypt_frame(data: &mut [u8], inner: &Inner) -> Result<()> {
-    let c = inner.crypto.lock().unwrap();
-    let (dec_key, cipher) = c
+    let keys = inner
+        .crypto
+        .lock()
+        .unwrap()
         .encryption
-        .as_ref()
-        .map(|k| (k.decryption_key.clone(), k.cipher))
+        .clone()
         .ok_or_else(|| Error::invalid_data("received encrypted message but no decryption key"))?;
-    drop(c);
 
     if data.len() < TransformHeader::SIZE {
         return Err(Error::invalid_data(
@@ -8616,7 +8693,7 @@ fn decrypt_frame(data: &mut [u8], inner: &Inner) -> Result<()> {
         ));
     }
 
-    encryption::decrypt_in_place(data, &dec_key, cipher)
+    keys.decrypt.decrypt_in_place(data)
 }
 
 /// Split a preprocessed frame into sub-frames by `NextCommand` offsets.
@@ -8691,8 +8768,7 @@ pub(crate) fn pack_message(header: &Header, body: &dyn Pack) -> Vec<u8> {
 /// to be encrypted is packed where its frame is built (see
 /// [`encryption_headroom`]) rather than copied into one afterwards.
 fn pack_message_with_headroom(header: &Header, body: &dyn Pack, headroom: usize) -> Vec<u8> {
-    let mut cursor = WriteCursor::with_headroom(headroom);
-    cursor.reserve(Header::SIZE + body.packed_len_hint());
+    let mut cursor = WriteCursor::with_headroom(headroom, Header::SIZE + body.packed_len_hint());
     header.pack(&mut cursor);
     body.pack(&mut cursor);
     cursor.into_inner()
@@ -8783,19 +8859,30 @@ fn generate_salt() -> Vec<u8> {
     salt
 }
 
-fn build_compressed_frame(compressed: &CompressedMessage) -> Vec<u8> {
+/// Encode the LZ4 block directly after the transform header and the original
+/// (possibly signed) SMB header.
+fn compress_frame(message: &[u8]) -> Option<Vec<u8>> {
+    let (prefix, body) = message.split_at_checked(Header::SIZE)?;
+    if body.is_empty() {
+        return None;
+    }
+    let original_size = u32::try_from(body.len()).ok()?;
+    let start = CompressionTransformHeader::SIZE + Header::SIZE;
+    let mut frame = vec![0; start + lz4rip::block::get_maximum_output_size(body.len())];
+    let len = lz4rip::block::compress_ratio_into(body, &mut frame[start..]).ok()?;
+    if len >= body.len() {
+        return None;
+    }
     let header = CompressionTransformHeader {
-        original_compressed_segment_size: compressed.original_size,
+        original_compressed_segment_size: original_size,
         compression_algorithm: COMPRESSION_ALGORITHM_LZ4,
         flags: SMB2_COMPRESSION_FLAG_NONE,
-        offset_or_length: compressed.offset,
+        offset_or_length: Header::SIZE as u32,
     };
-    let mut cursor = WriteCursor::new();
-    header.pack(&mut cursor);
-    let mut frame = cursor.into_inner();
-    frame.extend_from_slice(&compressed.uncompressed_prefix);
-    frame.extend_from_slice(&compressed.compressed_data);
-    frame
+    frame[..CompressionTransformHeader::SIZE].copy_from_slice(&header.to_bytes());
+    frame[CompressionTransformHeader::SIZE..start].copy_from_slice(prefix);
+    frame.truncate(start + len);
+    Some(frame)
 }
 
 fn decompress_response(data: &[u8]) -> Result<Vec<u8>> {
@@ -10505,8 +10592,17 @@ mod tests {
         let payload: Vec<u8> = b"COMPRESS_ME_".iter().copied().cycle().take(2048).collect();
         message.extend_from_slice(&payload);
 
-        let compressed = compress_message(&message, Header::SIZE).expect("should compress");
-        let framed = build_compressed_frame(&compressed);
+        let framed = compress_frame(&message).expect("should compress");
+        let legacy = crate::crypto::compression::compress_message(&message, Header::SIZE).unwrap();
+        let header = CompressionTransformHeader::unpack(&mut ReadCursor::new(&framed)).unwrap();
+        assert_eq!(
+            header.original_compressed_segment_size,
+            legacy.original_size
+        );
+        assert_eq!(header.offset_or_length, legacy.offset);
+        let (prefix, block) = framed[CompressionTransformHeader::SIZE..].split_at(Header::SIZE);
+        assert_eq!(prefix, legacy.uncompressed_prefix);
+        assert_eq!(block, legacy.compressed_data);
 
         // Verify the frame starts with compression protocol ID.
         assert_eq!(&framed[0..4], &COMPRESSION_PROTOCOL_ID);
@@ -10514,6 +10610,194 @@ mod tests {
         // Decompress and verify roundtrip.
         let decompressed = decompress_response(&framed).expect("should decompress");
         assert_eq!(decompressed, message);
+    }
+
+    #[test]
+    fn compress_frame_rejects_empty_or_incompressible_bodies() {
+        let mut message = vec![0; Header::SIZE];
+        assert!(compress_frame(&message).is_none());
+        message.extend((0..=255).map(|i| (i * 137 + 53) as u8));
+        assert!(compress_frame(&message).is_none());
+    }
+
+    #[test]
+    #[ignore = "run in release mode to compare LZ4 frame construction"]
+    fn compression_frame_perf() {
+        fn copied_frame(message: &[u8]) -> Option<Vec<u8>> {
+            let compressed = crate::crypto::compression::compress_message(message, Header::SIZE)?;
+            let header = CompressionTransformHeader {
+                original_compressed_segment_size: compressed.original_size,
+                compression_algorithm: COMPRESSION_ALGORITHM_LZ4,
+                flags: SMB2_COMPRESSION_FLAG_NONE,
+                offset_or_length: compressed.offset,
+            };
+            let mut cursor = WriteCursor::new();
+            header.pack(&mut cursor);
+            let mut wire = cursor.into_inner();
+            wire.extend_from_slice(&compressed.uncompressed_prefix);
+            wire.extend_from_slice(&compressed.compressed_data);
+            Some(wire)
+        }
+
+        const REPEATS: usize = 500;
+        const PAYLOAD: usize = 512 * 1024;
+        let file_id = FileId {
+            persistent: 11,
+            volatile: 12,
+        };
+        let header = Header::new_request(Command::Write);
+        let mut random = 0x4ab30918u32;
+        let incompressible: Vec<_> = (0..PAYLOAD)
+            .map(|_| {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                random as u8
+            })
+            .collect();
+        let compressible: Vec<_> = (0..PAYLOAD)
+            .map(|index| {
+                if index % (16 * 1024) < 12 * 1024 {
+                    incompressible[index % (4 * 1024)]
+                } else {
+                    incompressible[index]
+                }
+            })
+            .collect();
+        for (input, payload) in [
+            ("compressible", compressible),
+            ("incompressible", incompressible),
+        ] {
+            let frame = pack_message(
+                &header,
+                &crate::msg::write::WriteRequestRef::for_file(file_id, 0, &payload),
+            );
+            let expected = copied_frame(&frame);
+            assert_eq!(compress_frame(&frame), expected);
+            assert_eq!(expected.is_some(), input == "compressible");
+            type FrameBuilder = fn(&[u8]) -> Option<Vec<u8>>;
+            let methods: [FrameBuilder; 2] = [copied_frame, compress_frame];
+            for round in 1..=5 {
+                for step in 0..methods.len() {
+                    let index = (round - 1 + step) % methods.len();
+                    let start = Instant::now();
+                    for _ in 0..REPEATS {
+                        std::hint::black_box(methods[index](std::hint::black_box(&frame)));
+                    }
+                    let ns_per_frame = start.elapsed().as_nanos() / REPEATS as u128;
+                    println!(
+                        "LZ4_PERF,{input},{round},{},{ns_per_frame}",
+                        ["copied", "direct"][index]
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn owned_writes_preserve_the_payload_allocation_under_signing_and_encryption() {
+        use crate::msg::write::{WriteRequest, WriteRequestRef};
+
+        let key = [0x42; 16];
+        let file_id = FileId {
+            persistent: 11,
+            volatile: 12,
+        };
+        let data = b"caller-filled buffer";
+        for encrypted in [false, true] {
+            let mock = Arc::new(MockTransport::new());
+            let mut conn = crate::client::test_helpers::setup_connection(&mock);
+            conn.activate_signing(key.to_vec(), SigningAlgorithm::AesCmac);
+            if encrypted {
+                conn.install_encryption(
+                    Some(EncryptionKeys {
+                        cipher: Cipher::Aes128Gcm,
+                        encryption_key: key.to_vec(),
+                        decryption_key: key.to_vec(),
+                    }),
+                    true,
+                );
+            }
+            let mut payload = WritePayload::new(65536);
+            payload.data_mut()[..data.len()].copy_from_slice(data);
+            let address = payload.data_mut().as_ptr();
+            payload.truncate(data.len());
+            let mut reservation = conn.inner.credits.try_reserve(1).unwrap();
+            let mut request = conn
+                .prepare_request(
+                    None,
+                    Command::Write,
+                    RequestBody::Write {
+                        payload,
+                        file_id,
+                        offset: 719,
+                    },
+                    Some(TreeId(10)),
+                    1,
+                    &mut reservation,
+                )
+                .unwrap();
+            let message = if encrypted {
+                assert_eq!(request.wire.start, 0);
+                encryption::decrypt_in_place(&mut request.wire.buffer, &key, Cipher::Aes128Gcm)
+                    .unwrap();
+                &request.wire.as_slice()[TransformHeader::SIZE..]
+            } else {
+                assert_eq!(request.wire.start, TransformHeader::SIZE);
+                signing::verify_signature(
+                    request.wire.as_slice(),
+                    &key,
+                    SigningAlgorithm::AesCmac,
+                    request.msg_id.0,
+                    false,
+                )
+                .unwrap();
+                request.wire.as_slice()
+            };
+            assert_eq!(message[WritePayload::HEADER_LEN..].as_ptr(), address);
+            let mut cursor = ReadCursor::new(message);
+            let header = Header::unpack(&mut cursor).unwrap();
+            assert_eq!(header.flags.is_signed(), !encrypted);
+            let body = WriteRequest::unpack(&mut cursor).unwrap();
+            assert_eq!(body.data, data);
+            assert_eq!(
+                message,
+                pack_message(&header, &WriteRequestRef::for_file(file_id, 719, data))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_admission_to_a_full_queue_keeps_the_owned_write() {
+        let mock = Arc::new(MockTransport::new());
+        let conn = crate::client::test_helpers::setup_connection(&mock);
+        let queue = conn.inner.write_tx.lock().unwrap().clone();
+        let slots = queue.reserve_many(queue.max_capacity()).await.unwrap();
+        let mut payload = Some(WritePayload::new(17));
+        let file_id = FileId {
+            persistent: 11,
+            volatile: 12,
+        };
+        let id = conn.next_message_id();
+        {
+            let request = pin!(conn.queue_owned_write(&mut payload, TreeId(10), file_id, 0, 65536));
+            assert!(futures_util::poll!(request).is_pending());
+        }
+        assert_eq!(conn.next_message_id(), id);
+        assert_eq!(payload.as_ref().unwrap().remaining().len(), 17);
+        drop(slots);
+        mock.queue_response(crate::client::test_helpers::build_write_response(17));
+        let request = conn
+            .queue_owned_write(&mut payload, TreeId(10), file_id, 0, 65536)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(payload.is_none());
+        assert_eq!(
+            request.response().await.unwrap().header.command,
+            Command::Write
+        );
+        mock.assert_fully_consumed();
     }
 
     #[test]
@@ -11752,6 +12036,25 @@ mod tests {
         assert_eq!(
             conn.diagnostics().encryption.cipher,
             Some(Cipher::Aes128Gcm)
+        );
+
+        let next_protection = || {
+            let ((_, protection), _, _) = conn
+                .register_request(&CreditReservation::exempt(), None, Command::Echo, 1, None)
+                .unwrap();
+            let OutgoingProtection::Encrypted { keys, nonce } = protection else {
+                panic!("share requested encryption");
+            };
+            (keys, nonce)
+        };
+        let (first_keys, first_nonce) = next_protection();
+        assert!(conn.encrypt_for_share().unwrap());
+        let (next_keys, second_nonce) = next_protection();
+        assert!(Arc::ptr_eq(&first_keys, &next_keys));
+        assert_eq!(first_nonce, [0; 16]);
+        assert_eq!(
+            second_nonce[0], 1,
+            "another share must keep the nonce counter"
         );
 
         // A later session setup starts from its own verdict.

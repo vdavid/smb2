@@ -463,6 +463,81 @@ async fn a_streamed_tree_write_paces_like_a_writer() {
 // ── Cancel safety ──────────────────────────────────────────────────────
 
 #[tokio::test(start_paused = true)]
+async fn cancelled_owned_commit_precedes_the_next_borrowed_write() {
+    let mock = Arc::new(MockTransport::new());
+    let conn = setup_connection(&mock);
+    let mut writer = FileWriter::new(test_tree(), conn, test_file_id(), 64 * KIB)
+        .with_write_behind(WriteBehind::Fixed(1));
+    writer.write_chunk(b"first").await.unwrap();
+
+    let mut chunk = writer.prepare_chunk().await.unwrap();
+    let mut source = &b"owned"[..];
+    let len = tokio::io::AsyncReadExt::read(&mut source, chunk.buffer_mut())
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), chunk.commit(len))
+            .await
+            .is_err()
+    );
+    assert_eq!(sent_writes(&mock), [(0, 5)]);
+
+    answer_writes(&mock, 2, 5);
+    answer_writes(&mock, 1, 4);
+    answer_finish(&mock);
+    writer.write_chunk(b"tail").await.unwrap();
+    assert_eq!(writer.finish().await.unwrap(), 14);
+    assert_eq!(sent_writes(&mock), [(0, 5), (5, 5), (10, 4)]);
+    assert_eq!(&mock.sent_message(1).unwrap()[112..], b"owned");
+    mock.assert_fully_consumed();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_filled_chunk_splits_if_the_credit_ceiling_falls() {
+    let mock = Arc::new(MockTransport::new());
+    let conn = setup_connection(&mock);
+    let mut writer = FileWriter::new(test_tree(), conn.clone(), test_file_id(), 2 * KIB * KIB);
+    let mut chunk = writer.prepare_chunk().await.unwrap();
+    let split = (64 * KIB) as usize;
+    let len = split + 31;
+    chunk.buffer_mut()[..split].fill(42);
+    chunk.buffer_mut()[split..len].fill(73);
+    conn.set_credit_ceiling(2);
+    answer_writes(&mock, 1, split as u32);
+    answer_writes(&mock, 1, 31);
+    answer_finish(&mock);
+    chunk.commit(len).await.unwrap();
+    assert_eq!(writer.finish().await.unwrap(), len as u64);
+    assert_eq!(sent_writes(&mock), [(0, split as u32), (split as u64, 31)]);
+    assert!(mock.sent_message(0).unwrap()[112..]
+        .iter()
+        .all(|&b| b == 42));
+    assert_eq!(&mock.sent_message(1).unwrap()[112..], &[73; 31]);
+    mock.assert_fully_consumed();
+}
+
+#[tokio::test(start_paused = true)]
+async fn discarded_owned_chunks_send_nothing() {
+    let mock = Arc::new(MockTransport::new());
+    let conn = setup_connection(&mock);
+    let mut writer = FileWriter::new(test_tree(), conn, test_file_id(), 64 * KIB);
+    drop(writer.prepare_chunk().await.unwrap());
+    writer
+        .prepare_chunk()
+        .await
+        .unwrap()
+        .commit(0)
+        .await
+        .unwrap();
+    let mut chunk = writer.prepare_chunk().await.unwrap();
+    let too_long = chunk.buffer_mut().len() + 1;
+    assert!(chunk.commit(too_long).await.is_err());
+    answer_finish(&mock);
+    assert_eq!(writer.finish().await.unwrap(), 0);
+    assert!(sent_writes(&mock).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn dropping_write_chunk_while_it_waits_for_room_loses_nothing() {
     let mock = Arc::new(MockTransport::new());
     let conn = setup_connection(&mock);

@@ -235,9 +235,11 @@ impl WriteCursor {
     /// for the caller to fill in later (an encryption header), so what is
     /// packed never has to be copied behind one.
     /// [`into_inner`](Self::into_inner) returns the headroom too.
-    pub(crate) fn with_headroom(headroom: usize) -> Self {
+    pub(crate) fn with_headroom(headroom: usize, capacity: usize) -> Self {
+        let mut buf = Vec::with_capacity(headroom + capacity);
+        buf.resize(headroom, 0);
         Self {
-            buf: vec![0u8; headroom],
+            buf,
             origin: headroom,
         }
     }
@@ -500,7 +502,7 @@ mod tests {
     #[test]
     fn local_origin_restores_the_outer_cursor_after_transform_headroom() {
         let headroom = crate::msg::transform::TransformHeader::SIZE;
-        let mut cursor = WriteCursor::with_headroom(headroom);
+        let mut cursor = WriteCursor::with_headroom(headroom, 24);
         let previous = [0xAA; 8];
         cursor.write_bytes(&previous);
 

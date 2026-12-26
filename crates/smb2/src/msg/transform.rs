@@ -183,20 +183,21 @@ pub struct CompressionTransformHeader {
 impl CompressionTransformHeader {
     /// Total header size in bytes (16).
     pub const SIZE: usize = 16;
+
+    pub(crate) fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut bytes = [0; Self::SIZE];
+        bytes[..4].copy_from_slice(&COMPRESSION_PROTOCOL_ID);
+        bytes[4..8].copy_from_slice(&self.original_compressed_segment_size.to_le_bytes());
+        bytes[8..10].copy_from_slice(&self.compression_algorithm.to_le_bytes());
+        bytes[10..12].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.offset_or_length.to_le_bytes());
+        bytes
+    }
 }
 
 impl Pack for CompressionTransformHeader {
     fn pack(&self, cursor: &mut WriteCursor) {
-        // ProtocolId (4 bytes)
-        cursor.write_bytes(&COMPRESSION_PROTOCOL_ID);
-        // OriginalCompressedSegmentSize (4 bytes)
-        cursor.write_u32_le(self.original_compressed_segment_size);
-        // CompressionAlgorithm (2 bytes)
-        cursor.write_u16_le(self.compression_algorithm);
-        // Flags (2 bytes)
-        cursor.write_u16_le(self.flags);
-        // Offset/Length (4 bytes)
-        cursor.write_u32_le(self.offset_or_length);
+        cursor.write_bytes(&self.to_bytes());
     }
 }
 

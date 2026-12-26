@@ -110,15 +110,23 @@ pub(crate) struct WriteRequestRef<'a> {
 
 impl WriteRequestRef<'_> {
     /// Bytes in front of the data: the fixed part of the request.
-    const FIXED_LEN: usize = 48;
-}
+    pub(crate) const FIXED_LEN: usize = 48;
 
-impl Pack for WriteRequestRef<'_> {
-    fn packed_len_hint(&self) -> usize {
-        Self::FIXED_LEN + self.data.len().max(1)
+    pub(crate) fn for_file(file_id: FileId, offset: u64, data: &[u8]) -> WriteRequestRef<'_> {
+        WriteRequestRef {
+            data_offset: (super::Header::SIZE + Self::FIXED_LEN) as u16,
+            offset,
+            file_id,
+            channel: 0,
+            remaining_bytes: 0,
+            write_channel_info_offset: 0,
+            write_channel_info_length: 0,
+            flags: 0,
+            data,
+        }
     }
 
-    fn pack(&self, cursor: &mut WriteCursor) {
+    pub(crate) fn pack_fixed(&self, cursor: &mut WriteCursor) {
         cursor.write_u16_le(WriteRequest::STRUCTURE_SIZE);
         cursor.write_u16_le(self.data_offset);
         cursor.write_u32_le(self.data.len() as u32); // Length
@@ -130,7 +138,16 @@ impl Pack for WriteRequestRef<'_> {
         cursor.write_u16_le(self.write_channel_info_offset);
         cursor.write_u16_le(self.write_channel_info_length);
         cursor.write_u32_le(self.flags);
+    }
+}
 
+impl Pack for WriteRequestRef<'_> {
+    fn packed_len_hint(&self) -> usize {
+        Self::FIXED_LEN + self.data.len().max(1)
+    }
+
+    fn pack(&self, cursor: &mut WriteCursor) {
+        self.pack_fixed(cursor);
         // Buffer: write the data (may be empty for zero-length writes).
         // Per StructureSize=49 contract, at least 1 byte is implied.
         if self.data.is_empty() {
@@ -138,6 +155,63 @@ impl Pack for WriteRequestRef<'_> {
         } else {
             cursor.write_bytes(self.data);
         }
+    }
+}
+
+/// Caller-filled storage for a WRITE, with room for all its headers.
+pub(crate) struct WritePayload {
+    frame: Vec<u8>,
+    /// Nonzero only when a smaller credit ceiling forced a split.
+    sent: usize,
+}
+
+impl WritePayload {
+    pub(crate) const HEADER_LEN: usize = super::Header::SIZE + WriteRequestRef::FIXED_LEN;
+    pub(crate) const PREFIX: usize = super::transform::TransformHeader::SIZE + Self::HEADER_LEN;
+    // Direct TCP carries a 24-bit length. Leave room for the largest header.
+    pub(crate) const MAX_LEN: usize = 0xff_ffff - Self::PREFIX;
+
+    pub(crate) fn new(len: usize) -> Self {
+        Self {
+            frame: vec![0; Self::PREFIX + len],
+            sent: 0,
+        }
+    }
+
+    pub(crate) fn data_mut(&mut self) -> &mut [u8] {
+        &mut self.frame[Self::PREFIX..]
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.frame.truncate(Self::PREFIX + len);
+    }
+
+    pub(crate) fn remaining(&self) -> &[u8] {
+        &self.frame[Self::PREFIX + self.sent..]
+    }
+
+    pub(crate) fn is_whole(&self) -> bool {
+        self.sent == 0
+    }
+
+    pub(crate) fn advance(&mut self, len: usize) {
+        self.sent += len;
+    }
+
+    pub(crate) fn into_frame(
+        mut self,
+        header: &super::Header,
+        file_id: FileId,
+        offset: u64,
+    ) -> Vec<u8> {
+        debug_assert!(self.is_whole());
+        let request = WriteRequestRef::for_file(file_id, offset, self.remaining());
+        let mut cursor = WriteCursor::with_capacity(Self::HEADER_LEN);
+        header.pack(&mut cursor);
+        request.pack_fixed(&mut cursor);
+        self.frame[Self::PREFIX - Self::HEADER_LEN..Self::PREFIX]
+            .copy_from_slice(cursor.as_bytes());
+        self.frame
     }
 }
 

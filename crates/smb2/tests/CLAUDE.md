@@ -94,6 +94,12 @@ Scans `src/`, `examples/`, and the CLI's `src/` for log macros and fails on any 
 bare or positionally, per `AGENTS.md` § Logging "The field rule". No server, runs in `cargo test`. A false positive (a
 number held in a variable named like a path) is fixed by renaming the variable, not by loosening the list.
 
+## LZ4 frame benchmark
+
+For LZ4 wire assembly, run
+`cargo test -p smb2 --release --lib compression_frame_perf -- --ignored --nocapture`.
+That compares the copied and direct outputs on compressible and incompressible WRITE frames.
+
 ## Docker integration tests (`tests/docker_integration.rs`)
 
 Tests against 31 Docker-based Samba containers. Deterministic, no real hardware needed. Runs in CI on every PR.

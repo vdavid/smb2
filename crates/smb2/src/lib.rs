@@ -109,7 +109,8 @@ pub use client::{connect, ClientConfig, DfsSignIn, DfsTargetPolicy, SmbClient};
 // Streaming I/O
 pub use client::stream::{
     DownloadCheckpoint, FileDownload, FileReader, FileUpload, FileVersion, FileWriter, Progress,
-    ReadAhead, ReaderOptions, WriteBehind, WriteCheckpoint, DOWNLOAD_CHUNK_SIZE, UPLOAD_CHUNK_SIZE,
+    ReadAhead, ReaderOptions, WriteBehind, WriteCheckpoint, WriteChunk, DOWNLOAD_CHUNK_SIZE,
+    UPLOAD_CHUNK_SIZE,
 };
 
 /// What [`FileDownload::next_chunk`] and [`Frame`] hand out, re-exported so you

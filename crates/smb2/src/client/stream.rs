@@ -35,6 +35,7 @@ use crate::client::write_pipe::WritePipe;
 use crate::error::{Result, ResumeRefusal};
 use crate::msg::create::{CreateDisposition, CreateResponse};
 use crate::msg::read::{ReadRequest, ReadResponse, SMB2_CHANNEL_NONE};
+use crate::msg::write::WritePayload;
 #[cfg(test)]
 use crate::pack::{ReadCursor, Unpack};
 use crate::types::status::NtStatus;
@@ -1343,6 +1344,9 @@ pub struct FileWriter {
     pending_data: Vec<u8>,
     /// Read position within `pending_data`.
     pending_offset: usize,
+    /// A caller-filled chunk waiting for queue admission. It precedes any
+    /// borrowed data buffered after its commit future was dropped.
+    pending_owned: Option<WritePayload>,
     /// Whether the writer has been finalized (handle closed).
     done: bool,
     /// What the server called the file at open, if it said.
@@ -1355,6 +1359,42 @@ pub struct FileWriter {
     /// For a resumed writer, the file's length at open when it was longer
     /// than the checkpoint: `finish` cuts off what's still past its last byte.
     trim_past: Option<u64>,
+}
+
+/// A writable chunk for [`FileWriter`] with space reserved for the SMB headers.
+///
+/// Fill its slice directly from the source, then commit the number of bytes
+/// filled. Dropping the chunk before committing discards it.
+pub struct WriteChunk<'a> {
+    writer: &'a mut FileWriter,
+    payload: WritePayload,
+}
+
+impl WriteChunk<'_> {
+    /// The zero-initialized payload area. It can be filled by an async read.
+    pub fn buffer_mut(&mut self) -> &mut [u8] {
+        self.payload.data_mut()
+    }
+
+    /// Queue the first `len` bytes of this chunk. An empty chunk sends nothing.
+    ///
+    /// Returns once the writer task has accepted the data into its queue.
+    /// [`FileWriter::finish`] waits for the server to confirm and flush it.
+    /// If this future is dropped after it was polled, any data still awaiting
+    /// queue admission remains buffered on the writer.
+    pub async fn commit(mut self, len: usize) -> Result<()> {
+        if len > self.payload.remaining().len() {
+            return Err(Error::invalid_data(
+                "write length exceeds the prepared chunk",
+            ));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        self.payload.truncate(len);
+        self.writer.pending_owned = Some(self.payload);
+        self.writer.send_pending().await
+    }
 }
 
 /// How far an upload is known to be on the server's disk, and which file it
@@ -1637,6 +1677,7 @@ impl FileWriter {
             pipe,
             pending_data: Vec::new(),
             pending_offset: 0,
+            pending_owned: None,
             done: false,
             resolved_path: None,
             identity: None,
@@ -1735,6 +1776,25 @@ impl FileWriter {
         self.send_pending().await
     }
 
+    /// Prepare a buffer the producer can fill in place for one WRITE.
+    ///
+    /// Sends any previously buffered data before preparing the chunk. The
+    /// buffer is sized to the current write and credit limits. If the credit
+    /// limit falls before admission, the writer can split the filled data
+    /// into smaller requests. Compression, when used, creates a wire buffer
+    /// for the compressed representation.
+    pub async fn prepare_chunk(&mut self) -> Result<WriteChunk<'_>> {
+        if self.done {
+            return Err(Error::invalid_data("file writer is closed"));
+        }
+        self.send_pending().await?;
+        let len = (self.pipe.next_len() as usize).min(WritePayload::MAX_LEN);
+        Ok(WriteChunk {
+            writer: self,
+            payload: WritePayload::new(len),
+        })
+    }
+
     /// Finish the writer: send what's buffered, wait for every WRITE's
     /// answer, flush, and close.
     ///
@@ -1817,6 +1877,7 @@ impl FileWriter {
         //    means nothing to the server and carries no credits.
         self.pending_data.clear();
         self.pending_offset = 0;
+        self.pending_owned = None;
 
         // 2. Wait out the WRITEs already on the wire, whatever they say:
         //    their answers are on the way either way.
@@ -1935,6 +1996,26 @@ impl FileWriter {
     /// Hand everything buffered to the pipe, one WRITE at a time. A byte
     /// leaves the buffer only once its WRITE is on the wire.
     async fn send_pending(&mut self) -> Result<()> {
+        while let Some(payload) = &self.pending_owned {
+            if payload.is_whole() && payload.remaining().len() <= self.pipe.next_len() as usize {
+                match self.pipe.send_owned(&mut self.pending_owned).await {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(error) => return Err(self.failed(error).await),
+                }
+            }
+            // A smaller credit window requires repacking pieces of this
+            // buffer. Keep it until all pieces have been accepted in order.
+            let payload = self.pending_owned.as_mut().expect("pending owned WRITE");
+            let len = payload.remaining().len().min(self.pipe.next_len() as usize);
+            if let Err(error) = self.pipe.send(&payload.remaining()[..len]).await {
+                return Err(self.failed(error).await);
+            }
+            payload.advance(len);
+            if payload.remaining().is_empty() {
+                self.pending_owned = None;
+            }
+        }
         while self.pending_offset < self.pending_data.len() {
             let left = self.pending_data.len() - self.pending_offset;
             let len = left.min(self.pipe.next_len() as usize);

@@ -60,7 +60,7 @@ impl Cipher {
     }
 
     /// Returns the expected key length in bytes.
-    fn key_len(self) -> usize {
+    pub(crate) fn key_len(self) -> usize {
         match self {
             Cipher::Aes128Ccm | Cipher::Aes128Gcm => 16,
             Cipher::Aes256Ccm | Cipher::Aes256Gcm => 32,
@@ -157,7 +157,7 @@ pub fn encrypt_message(
     let mut buffer = plaintext.to_vec();
     let nonce_slice = &nonce[..cipher.nonce_len()];
 
-    let tag = encrypt_raw(cipher, key, nonce_slice, aad, &mut buffer)?;
+    let tag = PreparedCipher::new(cipher, key)?.encrypt_raw(nonce_slice, aad, &mut buffer)?;
 
     // Write the 16-byte auth tag into the Signature field (bytes 4..20).
     header_bytes[4..20].copy_from_slice(&tag);
@@ -204,180 +204,174 @@ pub fn decrypt_message(
     let aad = &transform_header[AAD_OFFSET..HEADER_SIZE];
 
     let mut buffer = ciphertext.to_vec();
-    decrypt_raw(cipher, key, nonce, aad, &tag, &mut buffer)?;
+    PreparedCipher::new(cipher, key)?.decrypt_raw(nonce, aad, &tag, &mut buffer)?;
 
     Ok(buffer)
 }
 
 // ── In place ─────────────────────────────────────────────────────────
 
-/// Encrypt an SMB2 message where it sits, without copying it.
-///
-/// `frame` is [`TransformHeader::SIZE`] bytes of room for the TRANSFORM_HEADER followed
-/// by the plaintext. On return it is the frame as it goes on the wire: the
-/// header, then the ciphertext, byte for byte what [`encrypt_message`]
-/// returns in its two halves.
-pub(crate) fn encrypt_in_place(
-    frame: &mut [u8],
-    key: &[u8],
-    cipher: Cipher,
-    nonce: &[u8; 16],
-    session_id: u64,
-) -> Result<(), Error> {
-    if frame.len() < HEADER_SIZE {
-        return Err(Error::invalid_data(format!(
-            "frame must leave {} bytes for the transform header, got {}",
-            HEADER_SIZE,
-            frame.len()
-        )));
-    }
-    if key.len() != cipher.key_len() {
-        return Err(Error::invalid_data(format!(
-            "encryption key length mismatch: expected {}, got {}",
-            cipher.key_len(),
-            key.len()
-        )));
-    }
-
-    let (header_bytes, message) = frame.split_at_mut(HEADER_SIZE);
-    let header = TransformHeader {
-        signature: [0u8; 16],
-        nonce: *nonce,
-        original_message_size: message.len() as u32,
-        flags: SMB2_TRANSFORM_HEADER_FLAG_ENCRYPTED,
-        session_id: SessionId(session_id),
-    };
-    let mut w = WriteCursor::new();
-    header.pack(&mut w);
-    header_bytes.copy_from_slice(&w.as_bytes()[..HEADER_SIZE]);
-
-    let tag = encrypt_raw(
-        cipher,
-        key,
-        &nonce[..cipher.nonce_len()],
-        &header_bytes[AAD_OFFSET..HEADER_SIZE],
-        message,
-    )?;
-    header_bytes[4..20].copy_from_slice(&tag);
-    Ok(())
-}
-
-/// Decrypt an SMB2 message where it sits, without copying it.
-///
-/// `frame` is the TRANSFORM_HEADER followed by the ciphertext, as received.
-/// On success the plaintext is `frame[HEADER_SIZE..]`. On an error that part
-/// of `frame` holds nothing usable.
+#[cfg(test)]
 pub(crate) fn decrypt_in_place(frame: &mut [u8], key: &[u8], cipher: Cipher) -> Result<(), Error> {
-    if frame.len() < HEADER_SIZE {
-        return Err(Error::invalid_data(format!(
-            "encrypted frame must hold a {}-byte transform header, got {} bytes",
-            HEADER_SIZE,
-            frame.len()
-        )));
+    PreparedCipher::new(cipher, key)?.decrypt_in_place(frame)
+}
+
+/// One direction's expanded cipher state. Nonces and tags are per message.
+/// Key material is kept out of Debug output.
+pub(crate) enum PreparedCipher {
+    Aes128Ccm(Aes128Ccm),
+    Aes128Gcm(aes_gcm::Aes128Gcm),
+    Aes256Ccm(Aes256Ccm),
+    Aes256Gcm(aes_gcm::Aes256Gcm),
+}
+
+impl PreparedCipher {
+    pub(crate) fn new(cipher: Cipher, key: &[u8]) -> Result<Self, Error> {
+        let invalid = |_| {
+            Error::invalid_data(format!(
+                "key length mismatch: expected {}, got {}",
+                cipher.key_len(),
+                key.len()
+            ))
+        };
+        Ok(match cipher {
+            Cipher::Aes128Ccm => Self::Aes128Ccm(Aes128Ccm::new_from_slice(key).map_err(invalid)?),
+            Cipher::Aes128Gcm => {
+                Self::Aes128Gcm(aes_gcm::Aes128Gcm::new_from_slice(key).map_err(invalid)?)
+            }
+            Cipher::Aes256Ccm => Self::Aes256Ccm(Aes256Ccm::new_from_slice(key).map_err(invalid)?),
+            Cipher::Aes256Gcm => {
+                Self::Aes256Gcm(aes_gcm::Aes256Gcm::new_from_slice(key).map_err(invalid)?)
+            }
+        })
     }
-    if key.len() != cipher.key_len() {
-        return Err(Error::invalid_data(format!(
-            "decryption key length mismatch: expected {}, got {}",
-            cipher.key_len(),
-            key.len()
-        )));
+
+    pub(crate) fn cipher(&self) -> Cipher {
+        match self {
+            Self::Aes128Ccm(_) => Cipher::Aes128Ccm,
+            Self::Aes128Gcm(_) => Cipher::Aes128Gcm,
+            Self::Aes256Ccm(_) => Cipher::Aes256Ccm,
+            Self::Aes256Gcm(_) => Cipher::Aes256Gcm,
+        }
     }
 
-    let (transform_header, ciphertext) = frame.split_at_mut(HEADER_SIZE);
-    let mut tag = [0u8; 16];
-    tag.copy_from_slice(&transform_header[4..20]);
-    let nonce = &transform_header[20..20 + cipher.nonce_len()];
-    let aad = &transform_header[AAD_OFFSET..HEADER_SIZE];
-    decrypt_raw(cipher, key, nonce, aad, &tag, ciphertext)
-}
-
-// ── Raw encrypt/decrypt helpers ──────────────────────────────────────
-
-/// Copy an auth tag array into a fixed-size `[u8; 16]` array.
-fn tag_to_array<N: aes_gcm::aead::array::ArraySize>(tag: Array<u8, N>) -> [u8; 16] {
-    let mut arr = [0u8; 16];
-    arr.copy_from_slice(tag.as_slice());
-    arr
-}
-
-/// Encrypt `buffer` in place and return the 16-byte auth tag.
-fn encrypt_raw(
-    cipher: Cipher,
-    key: &[u8],
-    nonce: &[u8],
-    aad: &[u8],
-    buffer: &mut [u8],
-) -> Result<[u8; 16], Error> {
-    let map_err = |_| Error::invalid_data("encryption failed");
-    let buf = InOutBuf::from(buffer);
-
-    let tag = match cipher {
-        Cipher::Aes128Ccm => {
-            let c = Aes128Ccm::new(key.try_into().expect("key length validated"));
-            let n = nonce.try_into().expect("nonce length validated");
-            c.encrypt_inout_detached(n, aad, buf)
-                .map(tag_to_array)
-                .map_err(map_err)?
+    /// Encrypt an SMB2 message where it sits, without copying it.
+    ///
+    /// `frame` is [`TransformHeader::SIZE`] bytes of room for the TRANSFORM_HEADER followed
+    /// by the plaintext. On return it is the frame as it goes on the wire: the
+    /// header, then the ciphertext, byte for byte what [`encrypt_message`]
+    /// returns in its two halves.
+    pub(crate) fn encrypt_in_place(
+        &self,
+        frame: &mut [u8],
+        nonce: &[u8; 16],
+        session_id: u64,
+    ) -> Result<(), Error> {
+        if frame.len() < HEADER_SIZE {
+            return Err(Error::invalid_data(format!(
+                "frame must leave {} bytes for the transform header, got {}",
+                HEADER_SIZE,
+                frame.len()
+            )));
         }
-        Cipher::Aes128Gcm => {
-            let c = aes_gcm::Aes128Gcm::new(key.try_into().expect("key length validated"));
-            let n = nonce.try_into().expect("nonce length validated");
-            c.encrypt_inout_detached(n, aad, buf)
-                .map(tag_to_array)
-                .map_err(map_err)?
-        }
-        Cipher::Aes256Ccm => {
-            let c = Aes256Ccm::new(key.try_into().expect("key length validated"));
-            let n = nonce.try_into().expect("nonce length validated");
-            c.encrypt_inout_detached(n, aad, buf)
-                .map(tag_to_array)
-                .map_err(map_err)?
-        }
-        Cipher::Aes256Gcm => {
-            let c = aes_gcm::Aes256Gcm::new(key.try_into().expect("key length validated"));
-            let n = nonce.try_into().expect("nonce length validated");
-            c.encrypt_inout_detached(n, aad, buf)
-                .map(tag_to_array)
-                .map_err(map_err)?
-        }
-    };
+        let (header_bytes, message) = frame.split_at_mut(HEADER_SIZE);
+        let header = TransformHeader {
+            signature: [0u8; 16],
+            nonce: *nonce,
+            original_message_size: message.len() as u32,
+            flags: SMB2_TRANSFORM_HEADER_FLAG_ENCRYPTED,
+            session_id: SessionId(session_id),
+        };
+        let mut w = WriteCursor::new();
+        header.pack(&mut w);
+        header_bytes.copy_from_slice(&w.as_bytes()[..HEADER_SIZE]);
 
-    Ok(tag)
-}
+        let tag = self.encrypt_raw(
+            &nonce[..self.cipher().nonce_len()],
+            &header_bytes[AAD_OFFSET..HEADER_SIZE],
+            message,
+        )?;
+        header_bytes[4..20].copy_from_slice(&tag);
+        Ok(())
+    }
 
-/// Decrypt `buffer` in place, verifying the 16-byte auth tag.
-fn decrypt_raw(
-    cipher: Cipher,
-    key: &[u8],
-    nonce: &[u8],
-    aad: &[u8],
-    tag: &[u8; 16],
-    buffer: &mut [u8],
-) -> Result<(), Error> {
-    let map_err = |_| Error::invalid_data("decryption failed: authentication tag mismatch");
-    let buf = InOutBuf::from(buffer);
-    let t: &Array<u8, _> = tag.into();
+    /// Decrypt an SMB2 message where it sits, without copying it.
+    ///
+    /// `frame` is the TRANSFORM_HEADER followed by the ciphertext, as received.
+    /// On success the plaintext is `frame[HEADER_SIZE..]`. On an error that part
+    /// of `frame` holds nothing usable.
+    pub(crate) fn decrypt_in_place(&self, frame: &mut [u8]) -> Result<(), Error> {
+        if frame.len() < HEADER_SIZE {
+            return Err(Error::invalid_data(format!(
+                "encrypted frame must hold a {}-byte transform header, got {} bytes",
+                HEADER_SIZE,
+                frame.len()
+            )));
+        }
+        let (transform_header, ciphertext) = frame.split_at_mut(HEADER_SIZE);
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&transform_header[4..20]);
+        let nonce = &transform_header[20..20 + self.cipher().nonce_len()];
+        let aad = &transform_header[AAD_OFFSET..HEADER_SIZE];
+        self.decrypt_raw(nonce, aad, &tag, ciphertext)
+    }
 
-    match cipher {
-        Cipher::Aes128Ccm => {
-            let c = Aes128Ccm::new(key.try_into().expect("key length validated"));
-            let n = nonce.try_into().expect("nonce length validated");
-            c.decrypt_inout_detached(n, aad, buf, t).map_err(map_err)
-        }
-        Cipher::Aes128Gcm => {
-            let c = aes_gcm::Aes128Gcm::new(key.try_into().expect("key length validated"));
-            let n = nonce.try_into().expect("nonce length validated");
-            c.decrypt_inout_detached(n, aad, buf, t).map_err(map_err)
-        }
-        Cipher::Aes256Ccm => {
-            let c = Aes256Ccm::new(key.try_into().expect("key length validated"));
-            let n = nonce.try_into().expect("nonce length validated");
-            c.decrypt_inout_detached(n, aad, buf, t).map_err(map_err)
-        }
-        Cipher::Aes256Gcm => {
-            let c = aes_gcm::Aes256Gcm::new(key.try_into().expect("key length validated"));
-            let n = nonce.try_into().expect("nonce length validated");
-            c.decrypt_inout_detached(n, aad, buf, t).map_err(map_err)
+    /// Encrypt `buffer` in place and return the 16-byte auth tag.
+    fn encrypt_raw(&self, nonce: &[u8], aad: &[u8], buffer: &mut [u8]) -> Result<[u8; 16], Error> {
+        let buf = InOutBuf::from(buffer);
+
+        let tag = match self {
+            Self::Aes128Ccm(c) => {
+                let n = nonce.try_into().expect("nonce length validated");
+                c.encrypt_inout_detached(n, aad, buf)
+            }
+            Self::Aes128Gcm(c) => {
+                let n = nonce.try_into().expect("nonce length validated");
+                c.encrypt_inout_detached(n, aad, buf)
+            }
+            Self::Aes256Ccm(c) => {
+                let n = nonce.try_into().expect("nonce length validated");
+                c.encrypt_inout_detached(n, aad, buf)
+            }
+            Self::Aes256Gcm(c) => {
+                let n = nonce.try_into().expect("nonce length validated");
+                c.encrypt_inout_detached(n, aad, buf)
+            }
+        };
+
+        tag.map(Into::into)
+            .map_err(|_| Error::invalid_data("encryption failed"))
+    }
+
+    /// Decrypt `buffer` in place, verifying the 16-byte auth tag.
+    fn decrypt_raw(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        tag: &[u8; 16],
+        buffer: &mut [u8],
+    ) -> Result<(), Error> {
+        let map_err = |_| Error::invalid_data("decryption failed: authentication tag mismatch");
+        let buf = InOutBuf::from(buffer);
+        let t: &Array<u8, _> = tag.into();
+
+        match self {
+            Self::Aes128Ccm(c) => {
+                let n = nonce.try_into().expect("nonce length validated");
+                c.decrypt_inout_detached(n, aad, buf, t).map_err(map_err)
+            }
+            Self::Aes128Gcm(c) => {
+                let n = nonce.try_into().expect("nonce length validated");
+                c.decrypt_inout_detached(n, aad, buf, t).map_err(map_err)
+            }
+            Self::Aes256Ccm(c) => {
+                let n = nonce.try_into().expect("nonce length validated");
+                c.decrypt_inout_detached(n, aad, buf, t).map_err(map_err)
+            }
+            Self::Aes256Gcm(c) => {
+                let n = nonce.try_into().expect("nonce length validated");
+                c.decrypt_inout_detached(n, aad, buf, t).map_err(map_err)
+            }
         }
     }
 }
@@ -446,20 +440,25 @@ mod tests {
             let key = test_key(cipher);
             let plaintext: Vec<u8> = (0..1000u32).map(|i| (i * 7) as u8).collect();
             let session_id = 0x0102_0304_0506_0708;
-            let nonce = NonceGenerator::new().next(cipher);
+            let mut nonces = NonceGenerator::new();
+            let prepared = PreparedCipher::new(cipher, &key).unwrap();
+            for payload in [&plaintext[..], &plaintext[..117]] {
+                let nonce = nonces.next(cipher);
+                let (header, ciphertext) =
+                    encrypt_message(payload, &key, cipher, &nonce, session_id).unwrap();
 
-            let (header, ciphertext) =
-                encrypt_message(&plaintext, &key, cipher, &nonce, session_id).unwrap();
+                let mut frame = vec![0u8; HEADER_SIZE];
+                frame.extend_from_slice(payload);
+                prepared
+                    .encrypt_in_place(&mut frame, &nonce, session_id)
+                    .unwrap();
+                assert_eq!(&frame[..HEADER_SIZE], &header[..], "{cipher:?} header");
+                assert_eq!(&frame[HEADER_SIZE..], &ciphertext[..], "{cipher:?} body");
 
-            let mut frame = vec![0u8; HEADER_SIZE];
-            frame.extend_from_slice(&plaintext);
-            encrypt_in_place(&mut frame, &key, cipher, &nonce, session_id).unwrap();
-            assert_eq!(&frame[..HEADER_SIZE], &header[..], "{cipher:?} header");
-            assert_eq!(&frame[HEADER_SIZE..], &ciphertext[..], "{cipher:?} body");
-
-            decrypt_in_place(&mut frame, &key, cipher).unwrap();
-            assert_eq!(&frame[HEADER_SIZE..], &plaintext[..], "{cipher:?} plain");
-            assert_eq!(&frame[..HEADER_SIZE], &header[..], "{cipher:?} header kept");
+                prepared.decrypt_in_place(&mut frame).unwrap();
+                assert_eq!(&frame[HEADER_SIZE..], payload, "{cipher:?} plain");
+                assert_eq!(&frame[..HEADER_SIZE], &header[..], "{cipher:?} header kept");
+            }
         }
     }
 
@@ -470,12 +469,15 @@ mod tests {
         let nonce = NonceGenerator::new().next(cipher);
         let mut frame = vec![0u8; HEADER_SIZE];
         frame.extend_from_slice(b"some payload worth protecting");
-        encrypt_in_place(&mut frame, &key, cipher, &nonce, 7).unwrap();
+        let prepared = PreparedCipher::new(cipher, &key).unwrap();
+        prepared.encrypt_in_place(&mut frame, &nonce, 7).unwrap();
 
         let last = frame.len() - 1;
         frame[last] ^= 0x01;
-        assert!(decrypt_in_place(&mut frame, &key, cipher).is_err());
-        assert!(decrypt_in_place(&mut [0u8; HEADER_SIZE - 1], &key, cipher).is_err());
+        assert!(prepared.decrypt_in_place(&mut frame).is_err());
+        assert!(prepared
+            .decrypt_in_place(&mut [0u8; HEADER_SIZE - 1])
+            .is_err());
     }
 
     // ── Nonce generator monotonically increases ──────────────────────

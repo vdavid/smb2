@@ -23,7 +23,7 @@ use crate::client::credits;
 use crate::client::read_ahead::{Correction, Dispatch, Outstanding, Window};
 use crate::client::write_behind::{WriteBehind, UPLOAD_CHUNK_SIZE};
 use crate::error::Result;
-use crate::msg::write::{WriteRequestRef, WriteResponse};
+use crate::msg::write::{WritePayload, WriteRequestRef, WriteResponse};
 use crate::pack::{ReadCursor, Unpack};
 use crate::types::status::NtStatus;
 use crate::types::{Command, CreditCharge, FileId, TreeId};
@@ -155,6 +155,41 @@ impl WritePipe {
         }
     }
 
+    /// Queue a caller-filled WRITE. A false result leaves the payload in place
+    /// for the caller to split around a newly learned credit ceiling.
+    pub(crate) async fn send_owned(&mut self, payload: &mut Option<WritePayload>) -> Result<bool> {
+        let len = payload
+            .as_ref()
+            .expect("pending owned WRITE")
+            .remaining()
+            .len() as u32;
+        let sent = async {
+            self.make_room(len).await?;
+            let permit = self.reserve_budget(u64::from(len)).await?;
+            let dispatched_at = Instant::now();
+            let request = self
+                .conn
+                .queue_owned_write(
+                    payload,
+                    self.tree_id,
+                    self.file_id,
+                    self.offset,
+                    self.chunk_size,
+                )
+                .await?;
+            if let Some(request) = request {
+                self.track_dispatch(len, permit, dispatched_at, request.response_with_arrival());
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        .await;
+        match sent {
+            Ok(queued) => Ok(queued),
+            Err(error) => Err(self.fail(error).await),
+        }
+    }
+
     /// Wait for one WRITE's answer and account for it. `Ok(false)` when
     /// nothing is in flight.
     pub(crate) async fn confirm_next(&mut self) -> Result<bool> {
@@ -259,17 +294,7 @@ impl WritePipe {
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<()> {
         let len = data.len() as u32;
-        let req = WriteRequestRef {
-            data_offset: 0x70,
-            offset: self.offset,
-            file_id: self.file_id,
-            channel: 0,
-            remaining_bytes: 0,
-            write_channel_info_offset: 0,
-            write_channel_info_length: 0,
-            flags: 0,
-            data,
-        };
+        let req = WriteRequestRef::for_file(self.file_id, self.offset, data);
         let charge = CreditCharge(credits::charge_for_payload(u64::from(len)));
         // Taken before the send: from here the bytes queue ahead of whatever
         // the connection sends next, which is what the window budgets.
@@ -278,25 +303,38 @@ impl WritePipe {
             .conn
             .dispatch_with_credits(Command::Write, &req, Some(self.tree_id), charge)
             .await?;
+        let conn = self.conn.clone();
+        self.track_dispatch(len, permit, dispatched_at, async move {
+            let frame = conn
+                .await_response_in_place(&mut guard, Command::Write)
+                .await;
+            (frame, guard.arrived_at())
+        });
+        Ok(())
+    }
+
+    fn track_dispatch(
+        &mut self,
+        len: u32,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        dispatched_at: Instant,
+        reply: impl Future<Output = (Result<Frame>, Option<Instant>)> + Send + 'static,
+    ) {
         self.offset += u64::from(len);
         self.in_flight_bytes += u64::from(len);
         self.peak_in_flight_bytes = self.peak_in_flight_bytes.max(self.in_flight_bytes);
         self.window().on_dispatch(dispatched_at, len);
 
-        let conn = self.conn.clone();
         self.in_flight.push(Box::pin(async move {
             let _budget = permit;
-            let frame = conn
-                .await_response_in_place(&mut guard, Command::Write)
-                .await;
+            let (frame, arrived_at) = reply.await;
             Landed {
                 dispatched_at,
-                arrived_at: guard.arrived_at(),
+                arrived_at,
                 len,
                 frame,
             }
         }));
-        Ok(())
     }
 
     /// Account for one WRITE's answer. Synchronous, so nothing between the

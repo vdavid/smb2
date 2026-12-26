@@ -60,6 +60,10 @@ impl ReadRequest {
 }
 
 impl Pack for ReadRequest {
+    fn packed_len_hint(&self) -> usize {
+        Self::STRUCTURE_SIZE as usize - 1 + self.read_channel_info.len().max(1)
+    }
+
     fn pack(&self, cursor: &mut WriteCursor) {
         cursor.write_u16_le(Self::STRUCTURE_SIZE);
         cursor.write_u8(self.padding);

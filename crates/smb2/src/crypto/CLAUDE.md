@@ -4,20 +4,20 @@ Handles all cryptographic operations. Most users don't touch this directly -- `S
 
 ## Key files
 
-| File | Purpose |
-|---|---|
-| `signing.rs` | Sign/verify messages. Three algorithms: HMAC-SHA256, AES-CMAC, AES-GMAC |
-| `encryption.rs` | Encrypt/decrypt messages. Four ciphers: AES-128/256-CCM, AES-128/256-GCM |
-| `kdf.rs` | SP800-108 KDF + `PreauthHasher` (SHA-512 running hash) |
-| `compression.rs` | LZ4 compression for SMB 3.1.1 |
+| File             | Purpose                                                                  |
+| ---------------- | ------------------------------------------------------------------------ |
+| `signing.rs`     | Sign/verify messages. Three algorithms: HMAC-SHA256, AES-CMAC, AES-GMAC  |
+| `encryption.rs`  | Encrypt/decrypt messages. Four ciphers: AES-128/256-CCM, AES-128/256-GCM |
+| `kdf.rs`         | SP800-108 KDF + `PreauthHasher` (SHA-512 running hash)                   |
+| `compression.rs` | LZ4 compression for SMB 3.1.1                                            |
 
 ## Signing algorithms
 
-| Algorithm | Dialect | Key size |
-|---|---|---|
-| HMAC-SHA256 (truncated to 16 bytes) | SMB 2.0.2, 2.1; 3.1.1 if the server selects it | any |
-| AES-128-CMAC | SMB 3.0, 3.0.2; 3.1.1 if selected, or with no signing context | 16 bytes |
-| AES-128-GMAC | SMB 3.1.1 if selected | 16 bytes |
+| Algorithm                           | Dialect                                                       | Key size |
+| ----------------------------------- | ------------------------------------------------------------- | -------- |
+| HMAC-SHA256 (truncated to 16 bytes) | SMB 2.0.2, 2.1; 3.1.1 if the server selects it                | any      |
+| AES-128-CMAC                        | SMB 3.0, 3.0.2; 3.1.1 if selected, or with no signing context | 16 bytes |
+| AES-128-GMAC                        | SMB 3.1.1 if selected                                         | 16 bytes |
 
 On 3.1.1 the algorithm is whatever the server put in its `SMB2_SIGNING_CAPABILITIES` response, which NEGOTIATE resolves once into `NegotiatedParams::signing_algorithm` (`algorithm_for_dialect`); the session reads it from there. ❌ Don't infer it from what the client offered or from the dialect alone: a server restricted to HMAC-SHA256 picks it on 3.1.1, and verifying with CMAC failed the login as a signature mismatch (issue #33). A pick the client didn't offer, a count other than one, or a second context fails NEGOTIATE (MS-SMB2 § 3.2.5.2), because a guess only moves the failure to the first signed response.
 
@@ -26,6 +26,7 @@ GMAC is AES-128-GCM with empty plaintext. The auth tag IS the signature. The 12-
 ## Encryption
 
 Four ciphers, negotiated during NEGOTIATE (`client/connection.rs` `negotiated_cipher`):
+
 - AES-128-CCM (11-byte nonce) -- the only cipher on SMB 3.0 / 3.0.2, granted by the server's `SMB2_GLOBAL_CAP_ENCRYPTION`
 - AES-128-GCM (12-byte nonce) -- SMB 3.1.1
 - AES-256-CCM (11-byte nonce) -- SMB 3.1.1
@@ -38,6 +39,14 @@ Nonces come from a `NonceGenerator` with a monotonic u64 counter. Nonce reuse br
 AAD is the TRANSFORM_HEADER bytes 20..52 (Nonce + OriginalMessageSize + Reserved + Flags + SessionId). The auth tag goes into the Signature field at bytes 4..20.
 
 The connection packs outbound messages with transform-header space and encrypts the payload in place. On receive it decrypts in place and passes the plaintext onward only after authentication succeeds.
+
+## Prepared session keys
+
+`PreparedSigningKey` keeps the initial HMAC-SHA256 or AES-CMAC state and clones it for each MAC.
+AES-GMAC keeps the keyed AES-128-GCM state and computes a detached tag with an empty plaintext.
+`PreparedCipher` keeps one expanded CCM or GCM state per direction for each negotiated AES key size.
+The connection shares these immutable contexts across frames. The public one-shot functions still
+accept raw keys.
 
 ## Key derivation (SP800-108)
 
@@ -63,5 +72,6 @@ The connection packs outbound messages with transform-header space and encrypts 
 - **Signing and encryption are mutually exclusive on the wire**: When encryption is active, the signature field is zeroed (AEAD provides auth). Never sign AND encrypt.
 - **Nonce counter must not be reused**: `NonceGenerator` panics on u64 overflow (unreachable in practice). Each session gets its own generator.
 - **A compressed response decodes to exactly `OriginalCompressedSegmentSize` bytes, or fails**: `decompress_message` decodes into the space after the uncompressed prefix (one buffer, and the slice keeps back-references off the header) and refuses a stream that comes up short. LZ4 itself only errors on a stream that's too LONG for the buffer, so without the check a short one came back as a truncated message parsed as whole.
+- Outbound frames use `compress_ratio_into` to encode into the final frame's pre-sized buffer. Growing the output in steps made incompressible WRITE attempts slower in `compression_frame_perf`. The original signed buffer stays available when the block does not shrink.
 - **`lz4rip` with its ratio profile (`compress_ratio`), not its default**: SMB compression exists for slow links, where size wins. The default `lz4rip::block::compress` is faster but ~10% bigger than `lz4_flex` (PR #54); `compress_ratio` is smaller than `lz4_flex` and slower to compress at 64 KiB and up. Above a few Gbit compressing at all is slower than sending raw (turning it off on fast links is #55).
 - **HMAC-SHA256 for signing accepts any key length**: Unlike CMAC/GMAC which require exactly 16 bytes. HMAC pads/hashes the key internally.
