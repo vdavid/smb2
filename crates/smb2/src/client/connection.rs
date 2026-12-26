@@ -1466,6 +1466,7 @@ fn spawn_plumbing(
     // A fresh life for the fresh socket. The retired one is ended here too,
     // though a revival has normally ended it already by declaring the old
     // socket dead.
+    inner.ended_by_caller.store(false, Ordering::Release);
     let life = SocketLife::new();
     std::mem::replace(&mut *inner.socket_life.lock().unwrap(), life.clone()).end();
 
@@ -2455,6 +2456,10 @@ struct Inner {
     /// The current socket's [`SocketLife`], so declaring the connection dead
     /// can close it. Replaced (and the old one ended) by every revival.
     socket_life: StdMutex<SocketLife>,
+    /// Set when a caller gives up on the current socket via `mark_dead`, and
+    /// cleared when a fresh socket takes its place. This tells negotiate
+    /// validation apart from a server closing the connection itself.
+    ended_by_caller: AtomicBool,
 
     /// How to dial a fresh socket and re-authenticate on it, or `None` when
     /// the consumer has not armed auto-reconnect. See [`SessionReviver`].
@@ -2755,6 +2760,7 @@ impl Inner {
             receiver_task: StdMutex::new(None),
             sweeper_task: StdMutex::new(None),
             socket_life: StdMutex::new(SocketLife::new()),
+            ended_by_caller: AtomicBool::new(false),
             reviver: StdMutex::new(None),
             revive_lock: tokio::sync::Mutex::new(()),
             deferred_closes: StdMutex::new(VecDeque::new()),
@@ -4156,9 +4162,14 @@ impl Connection {
             // An answer that fails its signature check is exactly what a
             // forged one looks like (§ 3.2.5.14.12: terminate).
             Err(e @ Error::SignatureInvalid { .. }) => Err(format!("the response {e}")),
-            // Whoever reconnected closed that socket, so this says nothing
-            // about the server. The new connection has to validate anyway.
-            Err(Error::Disconnected) if !self.pinned_session_is_current() => {
+            // A caller gave up on this socket, or a reconnect is in progress
+            // before its new socket is installed. That says nothing about the
+            // server, and the new connection has to validate anyway.
+            Err(Error::Disconnected)
+                if !self.pinned_session_is_current()
+                    || (self.inner.ended_by_caller.load(Ordering::Acquire)
+                        && self.inner.waiters_of(&life).is_none()) =>
+            {
                 return Err(Error::Disconnected)
             }
             // A server that finds a mismatch terminates the connection
@@ -7160,6 +7171,7 @@ impl Connection {
     /// (a user cancelling, a share unmounted) should be able to say so
     /// without waiting for a deadline to notice.
     pub fn mark_dead(&self) {
+        self.inner.ended_by_caller.store(true, Ordering::Release);
         fan_error_to_waiters(&self.inner, &Error::Disconnected);
     }
 

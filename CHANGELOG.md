@@ -5,6 +5,12 @@ All notable changes to smb2 will be documented in this file.
 The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/), and we use
 [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A connection given up during negotiate validation is no longer reported as a tampered negotiation** ([#80](https://github.com/vdavid/smb2/issues/80)). When another task finishes with the connection while the validation request is in flight, `Tree::connect` now returns the retryable `Error::Disconnected` instead of `Error::NegotiateValidationFailed`.
+
 ## [0.45.2] - 2026-12-23
 
 Fixes for connections that were given up, and requests that failed, although the server was fine: during big uploads on slow links, after sleep, or in the moment the last credit came back. A server that's really gone is still noticed after 30 seconds in most cases. Some cases are left, see the notes below. The CLI gets all of the fixes in 0.9.5.
