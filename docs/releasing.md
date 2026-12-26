@@ -126,6 +126,10 @@ that shouldn't ship, or an `include_str!`/`include_bytes!` that reaches outside 
     - https://docs.rs/smb2/X.Y.Z — confirm the build succeeded and the doc example for `ErrorKind` renders
     - Install it in a throwaway project: `cargo new /tmp/smb2-verify && cd /tmp/smb2-verify && cargo add smb2@X.Y.Z &&
       cargo build`. A green build here is the strongest signal that the published package is intact.
+      - Keep it outside this repo: `.cargo/config.toml` applies to every directory below it. In `/tmp` the new version
+        installs as is, unless your own cargo config or `CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE` sets an age limit too.
+      - If cargo says "version X.Y.Z is too new", put `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow` in front of both
+        cargo commands. It lifts the limit for every crate, so use it for the throwaway project only.
 
 ## Troubleshooting
 
