@@ -336,8 +336,10 @@ pub enum Error {
     /// torn down.
     ///
     /// Only a connection below SMB 3.1.1 with a signing session checks this,
-    /// at its first tree connect. A server with a broken implementation looks
-    /// the same, which is why `reason` says what didn't match.
+    /// at its first tree connect. A server that hangs up instead of answering
+    /// counts too, since that's how Samba refuses, so a server that happens to
+    /// go away at that moment looks the same. So does one with a broken
+    /// implementation, which is why `reason` says what didn't match.
     ///
     /// Classifies as [`ErrorKind::NegotiateValidationFailed`] and is not
     /// retryable: surface it as a security problem with the connection.

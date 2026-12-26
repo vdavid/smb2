@@ -434,6 +434,134 @@ async fn a_connection_marked_dead_during_validation_is_not_a_tampered_negotiatio
     );
 }
 
+/// Hanging up is how Samba answers a rewritten NEGOTIATE, and everyone else on
+/// the connection hears it too: they mark it dead and reconnect, often before
+/// the validating caller gets its turn. ❌ That mustn't turn the server's
+/// verdict into a lost connection worth another try.
+#[tokio::test]
+async fn a_hang_up_stays_a_failed_validation_whoever_reacts_to_it_first() {
+    for what in ["marked dead", "marked dead and reconnected"] {
+        let (mock, conn) = connection(Dialect::Smb3_0_2, true);
+        mock.queue_response(tree_connected(0));
+        let mut first = conn.clone();
+        let mut connecting = Box::pin(connect(&mut first));
+        while mock.sent_count() < 2 {
+            assert!(futures_util::poll!(connecting.as_mut()).is_pending());
+            tokio::task::yield_now().await;
+        }
+
+        mock.close();
+        while !conn.is_disconnected() {
+            tokio::task::yield_now().await;
+        }
+        if what == "marked dead" {
+            conn.mark_dead();
+        } else {
+            revive(&conn).await;
+        }
+        let result = connecting.await;
+
+        assert!(
+            matches!(result, Err(Error::NegotiateValidationFailed { .. })),
+            "{what}: got {result:?}"
+        );
+        assert_eq!(
+            conn.is_disconnected(),
+            what == "marked dead",
+            "{what}: a verdict on the old socket leaves the new one alone"
+        );
+    }
+}
+
+/// Two shares connecting at once both ask. The one whose answer doesn't match
+/// takes the connection down, and the other hears of it as a lost connection,
+/// which it isn't.
+#[tokio::test]
+async fn a_failed_validation_fails_the_ones_beside_it_too() {
+    let (mock, conn) = connection(Dialect::Smb3_0_2, true);
+    mock.queue_response(tree_connected(0));
+    mock.queue_response(tree_connected(1));
+    let (mut one, mut two) = (conn.clone(), conn.clone());
+    let mut one = Box::pin(connect(&mut one));
+    let mut two = Box::pin(connect(&mut two));
+    while mock.sent_count() < 4 {
+        assert!(futures_util::poll!(one.as_mut()).is_pending());
+        assert!(futures_util::poll!(two.as_mut()).is_pending());
+        tokio::task::yield_now().await;
+    }
+
+    let mut tampered = genuine();
+    tampered.dialect = 0x0210;
+    mock.queue_response(signed(ioctl_answer(NtStatus::SUCCESS, Some(tampered)), 2));
+    let (one, two) = tokio::join!(one, two);
+
+    assert_refused(one, &conn, "the one that was answered");
+    assert_refused(two, &conn, "the one beside it");
+}
+
+/// Our own send timeout ends the socket as much as `mark_dead` does: the
+/// question was still waiting behind a frame the socket never took, so the
+/// server hasn't refused anything.
+#[tokio::test(start_paused = true)]
+async fn a_send_timeout_during_validation_is_not_a_tampered_negotiation() {
+    use crate::transport::TransportSend;
+
+    /// Takes the first frame, then nothing more.
+    struct TakesOneFrame(Arc<MockTransport>);
+
+    #[async_trait::async_trait]
+    impl TransportSend for TakesOneFrame {
+        async fn send(&self, data: &[u8]) -> crate::Result<()> {
+            if self.0.sent_count() > 0 {
+                std::future::pending::<()>().await;
+            }
+            self.0.send(data).await
+        }
+    }
+
+    let mock = Arc::new(MockTransport::new());
+    mock.enable_auto_rewrite_msg_id();
+    let (_, template) = connection(Dialect::Smb3_0_2, true);
+    let mut conn = Connection::from_transport(
+        Box::new(TakesOneFrame(mock.clone())),
+        Box::new(mock.clone()),
+        "test-server",
+    );
+    conn.set_test_params(template.params().unwrap());
+    conn.set_session_id(SESSION);
+    conn.activate_signing(KEY.to_vec(), SigningAlgorithm::AesCmac);
+    conn.set_credits(512);
+
+    let mut first = conn.clone();
+    let connecting = tokio::spawn(async move { connect(&mut first).await });
+    while mock.sent_count() < 1 {
+        tokio::task::yield_now().await;
+    }
+    // Somebody else's frame gets stuck first, and the validation queues up
+    // behind it.
+    let other = conn.clone();
+    let stuck = tokio::spawn(async move {
+        other
+            .execute(Command::Echo, &crate::msg::echo::EchoRequest, None)
+            .await
+    });
+    while conn.outstanding_requests().len() < 2 {
+        tokio::task::yield_now().await;
+    }
+    mock.queue_response(tree_connected(0));
+
+    let stuck = stuck.await.unwrap();
+    assert!(
+        matches!(stuck, Err(Error::SendTimeout { .. })),
+        "got {stuck:?}"
+    );
+    let result = connecting.await.unwrap();
+    assert!(
+        matches!(result, Err(Error::Disconnected)),
+        "expected a lost connection, got {result:?}"
+    );
+}
+
 /// What a validation learned is about the socket it ran on. When a reconnect
 /// gets there before the caller hears the answer, that answer must neither
 /// vouch for the new negotiation nor bring the new connection down.

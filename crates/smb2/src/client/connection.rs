@@ -888,22 +888,51 @@ fn first_message_id(frame: &[u8]) -> Option<u64> {
 ///
 /// One per generation. A revival hands its tasks a fresh one, so ending the
 /// dead socket's life can never reach the new socket's tasks.
+///
+/// It also remembers who ended it ([`EndedBy`]), for the one caller to whom a
+/// server hanging up means more than a lost connection.
 #[derive(Clone)]
-struct SocketLife(Arc<watch::Sender<bool>>);
+struct SocketLife(Arc<watch::Sender<Option<EndedBy>>>);
+
+/// Why a socket is finished with, as [`Connection::validate_negotiate`] needs
+/// to know it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndedBy {
+    /// We gave up on it: `mark_dead`, a revival, or one of our own deadlines.
+    /// The server hasn't refused anything.
+    Us,
+    /// Anything else: the server hung up, sent something unreadable, or failed
+    /// the negotiation check. ❌ When in doubt it's this one, because the other
+    /// turns a possible attack into an ordinary lost connection.
+    Failure,
+}
 
 impl SocketLife {
     fn new() -> Self {
-        Self(Arc::new(watch::channel(false).0))
+        Self(Arc::new(watch::channel(None).0))
     }
 
-    /// Tell both tasks to let go of the socket. Idempotent.
-    fn end(&self) {
-        self.0.send_replace(true);
+    /// Tell both tasks to let go of the socket. The first call wins: whoever
+    /// hears that a socket is gone tends to mark it dead too, and that must
+    /// not cover up a server that hung up.
+    fn end(&self, by: EndedBy) {
+        self.0.send_if_modified(|ended| {
+            let first = ended.is_none();
+            if first {
+                *ended = Some(by);
+            }
+            first
+        });
     }
 
     /// Whether [`end`](Self::end) has been called.
     fn is_over(&self) -> bool {
-        *self.0.borrow()
+        self.0.borrow().is_some()
+    }
+
+    /// Whether we ended it ourselves, before anything went wrong with it.
+    fn ended_by_us(&self) -> bool {
+        *self.0.borrow() == Some(EndedBy::Us)
     }
 
     /// Resolves once [`end`](Self::end) has been called, at once if it already
@@ -911,7 +940,7 @@ impl SocketLife {
     async fn ended(&self) {
         let mut rx = self.0.subscribe();
         // Can't fail: `self` holds the sender.
-        let _ = rx.wait_for(|ended| *ended).await;
+        let _ = rx.wait_for(Option::is_some).await;
     }
 }
 
@@ -934,9 +963,9 @@ impl Drop for EndsSocketLife {
         // the whole process.
         let inner = self.inner.upgrade();
         if let Some(inner) = inner.filter(|inner| !inner.waiters.is_poisoned()) {
-            fail_socket(&inner, &self.life, &Error::Disconnected);
+            fail_socket(&inner, &self.life, EndedBy::Failure, &Error::Disconnected);
         }
-        self.life.end();
+        self.life.end(EndedBy::Failure);
     }
 }
 
@@ -1086,7 +1115,11 @@ async fn write_frames(
             // Before answering the caller, so it finds the connection already
             // dead: a caller that reacts by checking `is_disconnected` or by
             // reviving must not see the dead socket as live.
-            fail_socket(&strong, &life, &Error::Disconnected);
+            let by = match result {
+                Err(Error::SendTimeout { .. }) => EndedBy::Us,
+                _ => EndedBy::Failure,
+            };
+            fail_socket(&strong, &life, by, &Error::Disconnected);
             let _ = job.done.send(result);
             return;
         }
@@ -1466,9 +1499,8 @@ fn spawn_plumbing(
     // A fresh life for the fresh socket. The retired one is ended here too,
     // though a revival has normally ended it already by declaring the old
     // socket dead.
-    inner.ended_by_caller.store(false, Ordering::Release);
     let life = SocketLife::new();
-    std::mem::replace(&mut *inner.socket_life.lock().unwrap(), life.clone()).end();
+    std::mem::replace(&mut *inner.socket_life.lock().unwrap(), life.clone()).end(EndedBy::Us);
 
     // Every task holds a `Weak`, so none of them can keep the connection
     // alive. ❌ Never hand one an `Arc<Inner>` to keep: only `Inner::drop`
@@ -2456,10 +2488,6 @@ struct Inner {
     /// The current socket's [`SocketLife`], so declaring the connection dead
     /// can close it. Replaced (and the old one ended) by every revival.
     socket_life: StdMutex<SocketLife>,
-    /// Set when a caller gives up on the current socket via `mark_dead`, and
-    /// cleared when a fresh socket takes its place. This tells negotiate
-    /// validation apart from a server closing the connection itself.
-    ended_by_caller: AtomicBool,
 
     /// How to dial a fresh socket and re-authenticate on it, or `None` when
     /// the consumer has not armed auto-reconnect. See [`SessionReviver`].
@@ -2760,7 +2788,6 @@ impl Inner {
             receiver_task: StdMutex::new(None),
             sweeper_task: StdMutex::new(None),
             socket_life: StdMutex::new(SocketLife::new()),
-            ended_by_caller: AtomicBool::new(false),
             reviver: StdMutex::new(None),
             revive_lock: tokio::sync::Mutex::new(()),
             deferred_closes: StdMutex::new(VecDeque::new()),
@@ -4107,8 +4134,11 @@ impl Connection {
     ///
     /// It sends nothing when the negotiation needs no proof (3.1.1) or none can
     /// be had: a guest or anonymous session doesn't sign, so validation waits
-    /// for a session that does. Every failure tears the connection down and
-    /// returns [`Error::NegotiateValidationFailed`].
+    /// for a session that does. Every failed check tears the connection down
+    /// and returns [`Error::NegotiateValidationFailed`], a server that hangs up
+    /// instead of answering included. A check that couldn't finish because we
+    /// gave up on the socket ourselves ([`EndedBy::Us`]) or ran out of time
+    /// returns that error, and proves nothing either way.
     ///
     /// The verdict is about the socket it was reached on, and a reconnect can
     /// come before the caller hears it. ❌ So nothing here touches the
@@ -4140,6 +4170,11 @@ impl Connection {
             return Ok(());
         }
 
+        // A revival can have come between the TREE_CONNECT's answer and here,
+        // and then `life` is the new socket's. Its own tree connect proves it;
+        // ❌ nothing that happens to this request may be held against it.
+        self.session_for_request()?;
+
         let info = ValidateNegotiateInfoRequest {
             capabilities: CLIENT_CAPABILITIES,
             guid: self.inner.client_guid,
@@ -4162,18 +4197,13 @@ impl Connection {
             // An answer that fails its signature check is exactly what a
             // forged one looks like (§ 3.2.5.14.12: terminate).
             Err(e @ Error::SignatureInvalid { .. }) => Err(format!("the response {e}")),
-            // A caller gave up on this socket, or a reconnect is in progress
-            // before its new socket is installed. That says nothing about the
-            // server, and the new connection has to validate anyway.
-            Err(Error::Disconnected)
-                if !self.pinned_session_is_current()
-                    || (self.inner.ended_by_caller.load(Ordering::Acquire)
-                        && self.inner.waiters_of(&life).is_none()) =>
-            {
-                return Err(Error::Disconnected)
-            }
+            // We gave up on this socket ourselves, so the server hasn't
+            // refused anything, and the next connection has to validate anyway.
+            Err(Error::Disconnected) if life.ended_by_us() => return Err(Error::Disconnected),
             // A server that finds a mismatch terminates the connection
             // (§ 3.3.5.15.12), which is how Samba answers a rewritten NEGOTIATE.
+            // ❌ Still true when somebody marked the connection dead or brought
+            // it back since: they were reacting to the same hang-up.
             Err(Error::Disconnected) => {
                 Err("the server closed the connection when asked to confirm it".to_string())
             }
@@ -4189,7 +4219,7 @@ impl Connection {
                     "negotiate: validation failed, dropping the connection: {reason} server={:?}",
                     self.inner.server_name
                 );
-                fail_socket(&self.inner, &life, &Error::Disconnected);
+                fail_socket(&self.inner, &life, EndedBy::Failure, &Error::Disconnected);
                 Err(Error::NegotiateValidationFailed { reason })
             }
         }
@@ -7171,7 +7201,6 @@ impl Connection {
     /// (a user cancelling, a share unmounted) should be able to say so
     /// without waiting for a deadline to notice.
     pub fn mark_dead(&self) {
-        self.inner.ended_by_caller.store(true, Ordering::Release);
         fan_error_to_waiters(&self.inner, &Error::Disconnected);
     }
 
@@ -7399,7 +7428,7 @@ async fn receiver_loop(
             Err(e) => {
                 debug!("receiver_loop: transport error: {}, shutting down", e);
                 let count = inner.waiters.lock().unwrap().len();
-                fail_socket(&inner, &life, &e);
+                fail_socket(&inner, &life, EndedBy::Failure, &e);
                 // Idle teardown (no in-flight requests) is routine: the server
                 // or OS reaps a session that's been quiet long enough. Real
                 // disconnects with pending waiters stay at WARN because they
@@ -7461,7 +7490,7 @@ async fn receiver_loop(
                         e
                     );
                     let count = inner.waiters.lock().unwrap().len();
-                    fail_socket(&inner, &life, &e);
+                    fail_socket(&inner, &life, EndedBy::Failure, &e);
                     warn!(
                         "receiver_loop: exiting after fan-error to {} waiters",
                         count
@@ -7488,7 +7517,7 @@ async fn receiver_loop(
                         e
                     );
                     let count = inner.waiters.lock().unwrap().len();
-                    fail_socket(&inner, &life, &e);
+                    fail_socket(&inner, &life, EndedBy::Failure, &e);
                     warn!(
                         "receiver_loop: exiting after fan-error to {} waiters",
                         count
@@ -7511,7 +7540,7 @@ async fn receiver_loop(
                     e
                 );
                 let count = inner.waiters.lock().unwrap().len();
-                fail_socket(&inner, &life, &e);
+                fail_socket(&inner, &life, EndedBy::Failure, &e);
                 warn!(
                     "receiver_loop: exiting after fan-error to {} waiters",
                     count
@@ -7546,7 +7575,7 @@ async fn receiver_loop(
                         e
                     );
                     let count = inner.waiters.lock().unwrap().len();
-                    fail_socket(&inner, &life, &e);
+                    fail_socket(&inner, &life, EndedBy::Failure, &e);
                     warn!(
                         "receiver_loop: exiting after fan-error to {} waiters",
                         count
@@ -7951,25 +7980,28 @@ fn inspect_sub_frame(
 /// through. Without that, what was left of the teardown ended the REVIVED
 /// socket or its credits, on a connection that then said it was alive: every
 /// request failed, and nothing was ever going to revive it.
+///
+/// Everyone who calls this one gives up on the connection by choice, so the
+/// socket counts as [`EndedBy::Us`], unless it was gone already.
 fn fan_error_to_waiters(inner: &Inner, e: &Error) {
-    tear_down(inner, None, e);
+    tear_down(inner, None, EndedBy::Us, e);
 }
 
 /// [`fan_error_to_waiters`] for one of the tasks holding a socket's halves:
 /// a no-op once `life` is over, because the connection may be on another
 /// socket by then, which this one's failure says nothing about.
-fn fail_socket(inner: &Inner, life: &SocketLife, e: &Error) {
-    tear_down(inner, Some(life), e);
+fn fail_socket(inner: &Inner, life: &SocketLife, by: EndedBy, e: &Error) {
+    tear_down(inner, Some(life), by, e);
 }
 
-fn tear_down(inner: &Inner, only_if_on: Option<&SocketLife>, e: &Error) {
+fn tear_down(inner: &Inner, only_if_on: Option<&SocketLife>, by: EndedBy, e: &Error) {
     let drained: Vec<(MessageId, Waiter)> = {
         let mut waiters = inner.waiters.lock().unwrap();
         if only_if_on.is_some_and(SocketLife::is_over) {
             return;
         }
         inner.disconnected.store(true, Ordering::Release);
-        inner.socket_life.lock().unwrap().end();
+        inner.socket_life.lock().unwrap().end(by);
         // Sends parked on credits are waiting for a grant that can no longer
         // arrive. Wake them now instead of letting each burn its full deadline.
         inner.credits.close();

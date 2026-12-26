@@ -9,7 +9,8 @@ The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- **A connection given up during negotiate validation is no longer reported as a tampered negotiation** ([#80](https://github.com/vdavid/smb2/issues/80)). When another task finishes with the connection while the validation request is in flight, `Tree::connect` now returns the retryable `Error::Disconnected` instead of `Error::NegotiateValidationFailed`.
+- **Giving up on a connection while a share is connecting is no longer reported as a tampered negotiation** ([#80](https://github.com/vdavid/smb2/issues/80), thanks to [@r00tkrnl](https://github.com/r00tkrnl)). Below SMB 3.1.1, the first share you connect also checks that nobody rewrote the negotiation. If your own side ended the connection during that check (another task called `reconnect` or `mark_dead`, or a send timed out), `connect_share` and `Tree::connect` failed with `Error::NegotiateValidationFailed`, which sounds like an attack and isn't retryable. You now get `Error::Disconnected`, and the next try checks again.
+- **A server that hangs up on that check is now always reported as `Error::NegotiateValidationFailed`.** Hanging up is how Samba refuses a rewritten negotiation. If another task had already reconnected by the time the error came back, you got a retryable `Error::Disconnected` and never heard about it. The new connection ran its own check either way, so nothing went out unchecked.
 
 ## [0.45.2] - 2026-12-23
 
