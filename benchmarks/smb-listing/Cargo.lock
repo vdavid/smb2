@@ -742,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "smb2"
-version = "0.45.2"
+version = "0.45.3"
 dependencies = [
  "aes",
  "aes-gcm",

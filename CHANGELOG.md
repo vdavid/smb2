@@ -5,12 +5,14 @@ All notable changes to smb2 will be documented in this file.
 The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/), and we use
 [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.45.3] - 2026-12-26
+
+Two fixes for telling a lost connection from a tampered one while a share is connecting. They only concern connections below SMB 3.1.1. The CLI gets both in 0.9.6.
 
 ### Fixed
 
 - **Giving up on a connection while a share is connecting is no longer reported as a tampered negotiation** ([#80](https://github.com/vdavid/smb2/issues/80), thanks to [@r00tkrnl](https://github.com/r00tkrnl)). Below SMB 3.1.1, the first share you connect also checks that nobody rewrote the negotiation. If your own side ended the connection during that check (another task called `reconnect` or `mark_dead`, or a send timed out), `connect_share` and `Tree::connect` failed with `Error::NegotiateValidationFailed`, which sounds like an attack and isn't retryable. You now get `Error::Disconnected`, and the next try checks again.
-- **A server that hangs up on that check is now always reported as `Error::NegotiateValidationFailed`.** Hanging up is how Samba refuses a rewritten negotiation. If another task had already reconnected by the time the error came back, you got a retryable `Error::Disconnected` and never heard about it. The new connection ran its own check either way, so nothing went out unchecked.
+- **A server that hangs up on that check is now always reported as `Error::NegotiateValidationFailed`.** Hanging up is how Samba refuses a rewritten negotiation. If another task had already reconnected by the time the error came back, you got a retryable `Error::Disconnected` and never heard about it. The new connection ran its own check either way, so nothing went out unchecked. A server that happens to go away at that very moment, for a restart say, looks the same, so you can get this error for that too.
 
 ## [0.45.2] - 2026-12-23
 
