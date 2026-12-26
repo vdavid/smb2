@@ -1984,7 +1984,10 @@ mod tests {
         for rtt_ms in [1u32, 5, 20, 60, 200] {
             for rate in [3e6, 30e6, 300e6] {
                 let link = Link::new(MS * rtt_ms, rate)
-                    .with_stamp_delay(|k| noise(k, 3 * MS) + if k % 20 == 19 { 10 * MS } else { Duration::ZERO })
+                    .with_stamp_delay(|k| {
+                        let every_20th = u32::from(k % 20 == 19);
+                        noise(k, 3 * MS) + every_20th * 10 * MS
+                    })
                     // 0.98–1.02: `noise` spans 0–40 ms, read here as 0–0.04.
                     .with_rate_wobble(|i| 0.98 + noise(i + 7, 40 * MS).as_secs_f64());
                 let mut w = adaptive(MS * rtt_ms);
