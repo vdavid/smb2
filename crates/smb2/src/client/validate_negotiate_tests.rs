@@ -411,6 +411,29 @@ async fn revive(conn: &Connection) -> Arc<MockTransport> {
     mock
 }
 
+/// Another task can give up on the connection while validation waits for the
+/// answer. That is a lost connection, not a server that failed to confirm the
+/// negotiation, and it must stay retryable.
+#[tokio::test]
+async fn a_connection_marked_dead_during_validation_is_not_a_tampered_negotiation() {
+    let (mock, conn) = connection(Dialect::Smb3_0_2, true);
+    mock.queue_response(tree_connected(0));
+    let mut first = conn.clone();
+    let mut connecting = Box::pin(connect(&mut first));
+    while mock.sent_count() < 2 {
+        assert!(futures_util::poll!(connecting.as_mut()).is_pending());
+        tokio::task::yield_now().await;
+    }
+
+    conn.mark_dead();
+    let result = connecting.await;
+
+    assert!(
+        matches!(result, Err(Error::Disconnected)),
+        "expected a lost connection, got {result:?}"
+    );
+}
+
 /// What a validation learned is about the socket it ran on. When a reconnect
 /// gets there before the caller hears the answer, that answer must neither
 /// vouch for the new negotiation nor bring the new connection down.
