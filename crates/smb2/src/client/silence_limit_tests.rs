@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
-use tokio::time::{sleep, Instant};
+use tokio::time::{advance, sleep, timeout, Instant};
 
 use super::busy_server_tests::{
     assert_took, assert_unresponsive, end_of, write_of, Dials, Ended, Socket, KIB,
@@ -17,13 +17,15 @@ use super::busy_server_tests::{
 use super::probe::{ask, probe_server};
 use crate::client::connection::{pack_message, Connection};
 use crate::client::diagnostics::Liveness;
+use crate::client::tree::Tree;
+use crate::client::watcher::{WatchOptions, Watcher};
 use crate::error::{Error, ErrorKind};
 use crate::msg::change_notify::ChangeNotifyRequest;
 use crate::msg::header::{ErrorResponse, Header};
 use crate::msg::read::ReadRequest;
 use crate::pack::Pack;
 use crate::types::status::NtStatus;
-use crate::types::{Command, FileId, MessageId, TreeId};
+use crate::types::{Command, FileId, MessageId, SessionId, TreeId};
 
 const FILE: FileId = FileId {
     persistent: 1,
@@ -74,6 +76,18 @@ fn watch_of(conn: &Connection) -> JoinHandle<Ended> {
         completion_filter: 1,
     };
     request(conn, Command::ChangeNotify, body)
+}
+
+fn a_share() -> Tree {
+    Tree {
+        pin: None,
+        tree_id: TreeId(1),
+        share_name: "test".to_string(),
+        server: "busy-server".to_string(),
+        is_dfs: false,
+        encrypt_data: false,
+        dfs_origin: None,
+    }
 }
 
 /// Answer everything of `command` the server has.
@@ -300,6 +314,150 @@ async fn a_watch_waits_for_the_limit() {
 
     assert_unresponsive(&result);
     assert_took(took, 300, 301);
+}
+
+/// A `Watcher` replaces its request every 10 minutes, and a new request starts
+/// the count of the silence over. With a limit longer than that, a dead server
+/// was never noticed.
+#[tokio::test(start_paused = true)]
+async fn a_watcher_that_would_refresh_its_request_still_notices_a_dead_server() {
+    for spoke_first in [false, true] {
+        let (socket, mut conn) = patient();
+        conn.set_session_id(SessionId(7));
+        conn.set_silence_limit(Some(secs(900)));
+        let mut watcher = Watcher::new(a_share(), conn.clone(), FILE, WatchOptions::new());
+        let watching = tokio::spawn(async move { watcher.next_events().await.map(|_| ()) });
+        sleep(secs(300)).await;
+        if spoke_first {
+            socket.answer(Command::Echo, MessageId(9999));
+        }
+        let from = if spoke_first { 900 } else { 600 };
+
+        let silent_since = Instant::now();
+        let result = timeout(secs(3600), watching)
+            .await
+            .expect("the watcher must not wait forever")
+            .unwrap();
+
+        assert_unresponsive(&result);
+        assert_took(silent_since.elapsed(), from, from + 1);
+        assert_eq!(conn.diagnostics().metrics.long_poll_refreshes, 0);
+    }
+}
+
+/// Once the server speaks again, the refresh that was due happens.
+#[tokio::test(start_paused = true)]
+async fn a_watcher_refreshes_its_request_after_the_silence() {
+    let (socket, mut conn) = patient();
+    conn.set_session_id(SessionId(7));
+    conn.set_silence_limit(Some(secs(900)));
+    let mut watcher = Watcher::new(a_share(), conn.clone(), FILE, WatchOptions::new());
+    let watching = tokio::spawn(async move { watcher.next_events().await.map(|_| ()) });
+
+    sleep(secs(800)).await;
+    assert_eq!(conn.diagnostics().metrics.long_poll_refreshes, 0);
+    socket.answers_echo.store(true, Ordering::Relaxed);
+    socket.answer(Command::Echo, MessageId(9999));
+    sleep(secs(2)).await;
+
+    assert_eq!(conn.diagnostics().metrics.long_poll_refreshes, 1);
+    assert!(!watching.is_finished());
+}
+
+/// A response timeout that runs out before a silence counts as one (15 s, or
+/// longer with a slower keepalive) doesn't cut it short either.
+#[tokio::test(start_paused = true)]
+async fn a_short_response_timeout_does_not_end_a_silence_the_limit_allows() {
+    for (response_timeout, keepalive) in [(10, 5), (2, 5), (30, 20)] {
+        let (_socket, conn) = patient();
+        conn.set_response_timeout(Some(secs(response_timeout)));
+        conn.set_keepalive(Some(secs(keepalive)));
+
+        let (result, took) = end_of(read_of(&conn)).await;
+
+        assert_unresponsive(&result);
+        assert_took(took, 300, 301);
+    }
+
+    // It still ends a request that a talking server ignores, at six times.
+    let (socket, conn) = patient();
+    conn.set_response_timeout(Some(secs(10)));
+    socket.answers_echo.store(true, Ordering::Relaxed);
+    let (result, took) = end_of(read_of(&conn)).await;
+    assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
+    assert_took(took, 60, 62);
+}
+
+/// The server took nothing of the frame, and nothing else waits for an answer,
+/// so only the frame shows the silence. Whoever watches `liveness` to know when
+/// to ask has to see it, and a request without a credit has to wait along.
+#[tokio::test(start_paused = true)]
+async fn a_silence_only_a_stuck_frame_shows_counts_as_one() {
+    let (socket, conn) = patient();
+    conn.set_credits(1);
+    socket.stick();
+    let stuck = write_of(&conn, 1000 * KIB);
+    sleep(secs(1)).await;
+    let no_credit = write_of(&conn, KIB);
+
+    sleep(secs(280)).await;
+
+    let liveness = conn.liveness();
+    assert!(
+        matches!(liveness, Liveness::Quiet { silent_for } if silent_for > secs(275)),
+        "{liveness:?}"
+    );
+    assert!(!no_credit.is_finished() && !stuck.is_finished());
+    assert!(end_of(stuck).await.0.is_err());
+    assert!(end_of(no_credit).await.0.is_err());
+    assert_eq!(conn.liveness(), Liveness::Disconnected);
+
+    // Without a limit it reads as it always did.
+    let socket = Socket::new();
+    let conn = socket.connect();
+    socket.stick();
+    let _stuck = write_of(&conn, 1000 * KIB);
+    sleep(secs(18)).await;
+    assert_eq!(conn.liveness(), Liveness::Idle);
+}
+
+/// A laptop that sleeps through part of the silence: the time asleep doesn't
+/// count, and the rest does.
+#[tokio::test(start_paused = true)]
+async fn time_asleep_does_not_count_toward_the_limit() {
+    let (_socket, conn) = patient();
+    let reading = read_of(&conn);
+    sleep(secs(100)).await;
+
+    advance(secs(3600)).await;
+
+    let awake = Instant::now();
+    let (result, _) = end_of(reading).await;
+    assert_unresponsive(&result);
+    assert_took(awake.elapsed(), 195, 206);
+}
+
+/// Zero adds nothing, and the longest one there is never runs out. Giving up
+/// by hand still ends everything at once.
+#[tokio::test(start_paused = true)]
+async fn the_smallest_and_the_largest_limit() {
+    for (limit, waits) in [(Duration::ZERO, false), (Duration::MAX, true)] {
+        let (socket, conn) = patient();
+        conn.set_silence_limit(Some(limit));
+        let reading = read_of(&conn);
+        sleep(secs(1)).await;
+        socket.stick();
+        let stuck = write_of(&conn, 100 * KIB);
+        sleep(secs(31)).await;
+        assert_eq!(reading.is_finished(), !waits);
+        assert_eq!(stuck.is_finished(), !waits);
+
+        sleep(secs(3000)).await;
+        assert_eq!(reading.is_finished(), !waits);
+        conn.mark_dead();
+        sleep(Duration::from_millis(10)).await;
+        assert!(reading.is_finished() && stuck.is_finished());
+    }
 }
 
 /// Without probes nobody asks the server, so its silence means nothing, and
@@ -535,6 +693,17 @@ async fn a_probe_of_a_closed_port_says_so() {
 
     assert_eq!(err.kind(), ErrorKind::ConnectionLost, "{err:?}");
     assert!(matches!(err, Error::ConnectFailed { .. }), "{err:?}");
+}
+
+/// Something that isn't an SMB server answers: that's no yes.
+#[tokio::test(start_paused = true)]
+async fn a_probe_of_something_else_is_no_yes() {
+    let socket = Socket::new();
+    socket.deliver(b"HTTP/1.1 400 Bad Request\r\n\r\n".repeat(4));
+
+    let result = ask(socket.connect(), secs(5)).await;
+
+    assert!(matches!(result, Err(Error::Disconnected)), "{result:?}");
 }
 
 /// Somebody hangs up without a word: not an SMB2 server.

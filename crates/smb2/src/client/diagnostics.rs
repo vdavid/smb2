@@ -22,7 +22,9 @@
 //! across an `.await`: `crypto → waiters → dfs_trees → estimated_rtt`,
 //! then, for the `inbound` and `liveness` readings, `inbound →
 //! last_frame_at` and `keepalive_after → waiters → inbound → last_frame_at →
-//! waiters → silence_limit → waiters → probes → outbound → response_timeout`, and last `last_unresponsive`.
+//! waiters → silence_limit → waiters → probes → outbound → response_timeout`
+//! (with nothing waiting for an answer, `outbound` comes right after the
+//! limit and `inbound`), and last `last_unresponsive`.
 //! Each is held only as long as it takes to copy primitives out and
 //! release, and none is held while another is taken. `params` is an `OnceLock` (wait-free read). `preauth_hasher`
 //! and `receiver_task` are not touched by the snapshot.
@@ -239,7 +241,10 @@ pub enum Liveness {
     /// Requests still queued for the socket don't count: the server can't
     /// answer what it hasn't been asked, and a socket that won't take them is
     /// the send deadline's to report
-    /// ([`Error::SendTimeout`](crate::Error::SendTimeout)).
+    /// ([`Error::SendTimeout`](crate::Error::SendTimeout)). With a
+    /// [silence limit](crate::client::Connection::set_silence_limit) that can
+    /// take minutes, so a socket stuck for 15 s then reads as
+    /// [`Quiet`](Self::Quiet).
     Idle,
     /// The server put a byte on the wire within the liveness window, three
     /// keepalive thresholds (15 s at the default 5 s).
@@ -257,7 +262,8 @@ pub enum Liveness {
     /// keepalive off.
     Quiet {
         /// How long, measured from the later of the server's last byte and
-        /// the oldest unanswered request reaching the wire.
+        /// the oldest unanswered request reaching the wire. If all there is is
+        /// a request stuck on its way out, from the last byte either way.
         silent_for: Duration,
     },
     /// The keepalive is armed, work is outstanding, and the server has put

@@ -3300,7 +3300,8 @@ impl Inner {
                     // allows doesn't count.
                     let now = rt::now();
                     if self.silence_limit().is_some()
-                        && matches!(self.judge_silence(), Silence::WithinLimit)
+                        && (matches!(self.judge_silence(), Silence::WithinLimit)
+                            || self.stuck_frame_within_limit())
                     {
                         deadline += now.saturating_duration_since(last_look);
                     }
@@ -3674,6 +3675,56 @@ impl Inner {
         let handshake_only = commands.peek().is_some()
             && commands.all(|c| matches!(c, Command::Negotiate | Command::SessionSetup));
         (!handshake_only).then_some(limit)
+    }
+
+    /// Whether `msg_id` sits in a silence the limit allows, even one too short
+    /// for [`judge_silence`](Self::judge_silence) to look at: the server has
+    /// said nothing at all since the request went out.
+    ///
+    /// For a response timeout shorter than the
+    /// [liveness window](Self::liveness_window), which runs out before a
+    /// silence counts as one. ❌ Not for a server that spoke since: that one
+    /// answers others, and its request gets the response timeout's time.
+    fn asked_into_silence(&self, msg_id: MessageId) -> bool {
+        let Some(limit) = self.silence_limit() else {
+            return false;
+        };
+        if self.quiet_for().is_none_or(|quiet| quiet >= limit) {
+            return false;
+        }
+        let heard = self.last_heard();
+        let waiters = self.waiters.lock().unwrap();
+        waiters
+            .get(&msg_id)
+            .is_some_and(|w| heard.is_none_or(|heard| heard <= w.last_activity))
+    }
+
+    /// How long the frame going out has seen no sign of life, from the socket
+    /// or the server, once that's long enough to count as a silence. `None`
+    /// without a silence limit: the send timeout has it then, and it's over
+    /// soon.
+    ///
+    /// [`quiet_for`](Self::quiet_for) can't see this one if nothing else waits
+    /// for an answer, because the server hasn't got the request yet.
+    fn stuck_frame_silence(&self) -> Option<Duration> {
+        self.silence_limit()?;
+        let window = self.liveness_window();
+        let heard = self.last_heard();
+        let outbound = self.outbound();
+        let clocks = outbound.clocks();
+        let frame = clocks.writing?;
+        let sign_at = clocks
+            .last_byte_at
+            .max(heard)
+            .max(Some(frame.last_sign_at))?;
+        Some(rt::since(sign_at)).filter(|&silent| silent >= window)
+    }
+
+    /// Whether the limit still allows [`stuck_frame_silence`](Self::stuck_frame_silence).
+    fn stuck_frame_within_limit(&self) -> bool {
+        let limit = self.silence_limit();
+        self.stuck_frame_silence()
+            .is_some_and(|silent| limit.is_some_and(|limit| silent < limit))
     }
 
     /// What the server's silence says about it right now.
@@ -6467,7 +6518,10 @@ impl Connection {
             return Liveness::Disconnected;
         }
         let Some(silent_for) = self.inner.quiet_for() else {
-            return Liveness::Idle;
+            return match self.inner.stuck_frame_silence() {
+                Some(silent_for) => Liveness::Quiet { silent_for },
+                None => Liveness::Idle,
+            };
         };
         // A poll that lands right after this process was frozen would read
         // the freeze as the server's silence. The wait loops correct for that
@@ -6607,7 +6661,8 @@ impl Connection {
                 // deregisters first takes the evidence with it.
                 let silence = self.inner.judge_silence();
                 let alive = self.inner.liveness_is_proven();
-                let within_limit = matches!(silence, Silence::WithinLimit);
+                let within_limit = matches!(silence, Silence::WithinLimit)
+                    || self.inner.asked_into_silence(msg_id);
                 let Some(alive_ceiling) = alive_ceiling else {
                     // Without a timeout, only a silence limit that's up ends
                     // it. Compared, not only looked for: one set since the
@@ -6773,12 +6828,15 @@ impl Connection {
             // connection's clock instead of the request's, and held to the
             // response deadline's budget rather than to the shorter window that
             // merely withholds an extension.
-            let verdict = match self.inner.judge_silence() {
+            let silence = self.inner.judge_silence();
+            let silent = !matches!(silence, Silence::NoEvidence);
+            let verdict = match silence {
                 Silence::Unresponsive(evidence) => Some(evidence),
                 _ => None,
             };
             // Without a budget, only a silence limit ends it.
-            let budget = budget.or_else(|| self.inner.silence_limit());
+            let limit = self.inner.silence_limit();
+            let budget = budget.or(limit);
             if let Some(evidence) =
                 verdict.filter(|e| budget.is_some_and(|budget| e.silent_for >= budget))
             {
@@ -6789,6 +6847,14 @@ impl Connection {
                     .response_timeouts
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(self.declare_unresponsive(evidence, command, msg_id));
+            }
+            // ❌ No refresh during a silence the limit covers. Silence counts
+            // from the oldest request still waiting, so each replacement would
+            // start it over, and with a limit longer than the refresh interval
+            // a dead server would never be noticed. The server isn't reading
+            // anyway; the refresh happens once it speaks.
+            if limit.is_some() && silent {
+                continue;
             }
             let Some(registered_for) =
                 refresh.and_then(|r| self.inner.waiter_sent_age(msg_id).filter(|age| *age >= r))
@@ -6930,10 +6996,10 @@ impl Connection {
     ///   changes nothing. To give up sooner, lower
     ///   [`set_response_timeout`](Self::set_response_timeout).
     /// - [`set_response_timeout`](Self::set_response_timeout) is about one
-    ///   request, this about the whole server. A server that answers others but
-    ///   not this one still gets the response timeout's time, and the silences
-    ///   it had meanwhile don't count against the request (up to this limit in
-    ///   total).
+    ///   request, this about the whole server. A request that a server ignores
+    ///   while it answers others gets the response timeout's time, up to six
+    ///   times the value. The silences it sat through don't count against it
+    ///   (up to this limit in total).
     /// - [`set_send_timeout`](Self::set_send_timeout) doesn't end a silence
     ///   this allows, so an upload stuck halfway waits as well.
     /// - [`set_credit_wait_timeout`](Self::set_credit_wait_timeout) stops
@@ -6948,6 +7014,8 @@ impl Connection {
     ///   way, not for how long. If your uploads are what keeps the server busy,
     ///   a smaller budget makes the silences shorter, and this gets you through
     ///   the ones that remain.
+    /// - [`set_long_poll_refresh`](Self::set_long_poll_refresh) waits for the
+    ///   end of a silence.
     /// - Connecting and reconnecting keep their own limits.
     ///
     /// It's for this connection and its clones, stays set when it reconnects,
