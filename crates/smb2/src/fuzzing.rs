@@ -25,6 +25,8 @@
 //! - [`fuzz_stream_information_parse`] / [`fuzz_fs_attributes_parse`] /
 //!   [`fuzz_afp_info_parse`] -- what a server says about a file's named streams,
 //!   its file system, and Finder's info.
+//! - [`fuzz_security_descriptor_parse`] -- a file's permissions, walked by
+//!   server-supplied offsets and sizes, and sent back out. Asserts a property.
 //! - [`fuzz_directory_entries_parse`] -- a QUERY_DIRECTORY output buffer, as
 //!   both listing classes, chained by server-supplied offsets.
 //! - [`fuzz_error_context_walk`] -- a server-controlled chain of lengths
@@ -32,8 +34,7 @@
 //! - [`fuzz_dfs_referral_response_parse`] -- manual offset arithmetic,
 //!   obvious fuzzing target.
 //! - [`fuzz_name_round_trip`] -- the private-use-area filename mapping and
-//!   the lossless UTF-16 codec. The only target here that asserts a property
-//!   rather than "doesn't panic".
+//!   the lossless UTF-16 codec. Asserts a property too.
 
 use crate::msg::header::Header;
 use crate::msg::transform::{CompressionTransformHeader, TransformHeader};
@@ -200,6 +201,13 @@ pub fn fuzz_fs_attributes_parse(data: &[u8]) {
 /// Fuzz the `AFP_AfpInfo` stream parser that FinderInfo comes out of.
 pub fn fuzz_afp_info_parse(data: &[u8]) {
     let _ = crate::client::xattr::finder_info_from_afp_info(data);
+}
+
+/// Fuzz the security descriptor parser, and what's sent when its DACL goes on
+/// another file. Asserts a property: a DACL that parses parses again from the
+/// bytes a set sends, and grants the same.
+pub fn fuzz_security_descriptor_parse(data: &[u8]) {
+    crate::client::security::exercise(data);
 }
 
 /// Fuzz the `FSCTL_VALIDATE_NEGOTIATE_INFO` answer the way the client reads

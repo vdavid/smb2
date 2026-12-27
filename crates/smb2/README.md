@@ -35,6 +35,8 @@ we have more control to reach even better speeds.
 - Setting a file's timestamps (any of them, leaving the rest alone) and its Hidden and Read-only attributes, and reads
   that hand out the file's dates and attributes at no extra cost, so a copy keeps its source's modification date and
   flags
+- Reading a file's permissions and putting them on another file, so a file you replace stays as private as it was. An
+  opaque block, with a check whether two files grant the same access; there's no editor for the entries
 - Junctions and symlinks on Windows shares: listings and `stat` say which entries are links (`entry.is_link()`,
   `ReparseTag`), so a recursive walk can skip them, and deleting (`delete_link`), renaming, or stat-ing one acts on
   the link itself, never on what it points to
@@ -377,6 +379,8 @@ For when you want to do one thing and get the result:
   change times (`changed` moves on a metadata-only change that `modified` misses)
 - `client.stat_with_identity(&mut share, path)`: The same, plus the file's `FileIdentity` (index number and volume serial) in the same round trip, to tell "the same file" from "a file with the same name". It matches the identity a `WriteCheckpoint` carries
 - `client.stat_files(&share, &paths)`: Batch stat
+- `client.get_security_descriptor(&mut share, path)`, `set_dacl(&share, path, &dacl)`: A file's permissions, and putting
+  them on another file
 - `client.list_streams(&mut share, path)`, `read_stream`, `write_stream`, `delete_stream`: Named streams
 - `client.fs_attributes(&mut share)`: What the share's file system says about itself, including named-stream support
 - `client.get_xattr(&mut share, path, name)`, `set_xattr`, `remove_xattr`, `list_xattrs`: macOS xattrs

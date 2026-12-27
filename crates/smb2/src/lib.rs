@@ -135,6 +135,9 @@ pub use client::tree::{
 pub use client::times::FileTimes;
 pub use types::flags::FileAttributes;
 
+// A file's permissions, read and put on another file.
+pub use client::security::{Dacl, SecurityDescriptor};
+
 // Named streams, macOS xattrs, and the pipelined calls over them.
 pub use client::batch::{BatchOptions, BatchResults};
 pub use client::streams::{FsAttributes, StreamInfo};

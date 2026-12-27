@@ -129,6 +129,7 @@ src/
     write_behind.rs       # WriteBehind (the upload knob), UPLOAD_CHUNK_SIZE, the one-frame write cut-off
     write_pipe.rs         # WritePipe: the one engine every pipelined upload runs on
     streams.rs            # Named streams on Tree, and fs_attributes
+    security.rs           # A file's permissions: read its security descriptor, put the DACL on another file
     xattr.rs              # macOS xattrs on Tree, stored the way smbfs stores them, and the bulk calls
     batch.rs              # The pipelined per-path engine: BatchOptions, BatchResults
     download_tests.rs     # FileDownload against the mock (order, cancel safety, closing, adaptive timing, rate hint)
@@ -373,6 +374,8 @@ discover a new pitfall that involves 2+ modules, add it to this list.
 
 44. **Whether a session is anonymous is the client's to know, not the server's to say** ✅ -- An empty username and password log in with the anonymous NTLM AUTHENTICATE (MS-NLMP § 3.1.5.1.2), whose key is no secret (its base key is all zeros), and Samba grants it with no `IS_NULL` flag, which MS-SMB2 § 3.3.5.5.3 makes a MAY. Reading the flags alone, the client took it for a keyed session: it signed, and under `server smb encrypt = desired` (`ENCRYPT_DATA`) it encrypted, and Samba hangs up at the first encrypted request from an anonymous session (§ 3.3.5.2.9). So `NtlmAuthenticator::is_anonymous` goes to `session.rs` `establish`, which neither signs nor encrypts nor keeps a key for it (§ 3.2.5.3.1). Neither a guest nor an anonymous session signs, even for a server that requires signing (§ 3.2.5.3.1: their signing is never required); signing a guest one got its tree connect refused on a signing-mandatory Samba. The same goes for encryption on a guest session, which the client MUST NOT encrypt (§ 3.2.4.1.8). ❌ Don't let `ENCRYPT_DATA` turn on encryption for a session that shares no key with the server. Two Samba limits remain, server-side (Samba 4.20.6): under `desired` it encrypts its own replies to an anonymous session (`smbclient -N` can't read them either), and it exits on an async reply to a guest session. Spans `auth/ntlm.rs` + `client/session.rs`; see `client/CLAUDE.md` § Session setup flow and § Encryption.
 
+45. **A DACL that landed isn't the DACL that was sent, and success doesn't say so** ✅ -- `Tree::set_dacl` puts one file's DACL on another, for a consumer that must not make a private file public by replacing it. Three traps: ❌ `DI` (auto-inherited) never goes out alone, since a server drops it unless `DC` comes along (MS-DTYP § 2.4.6), and the file would stop following its folder. ❌ A descriptor without a DACL must never be set, because it means "everyone may do everything"; `SecurityDescriptor::dacl` is an `Option` so that it can't be. And a server answers success for what it didn't keep (Samba with `nt acl support = no`), or repeats entries it did (a Samba with Unix modes only, so most NAS devices), so `grants_same_access_as` skips a repeat of an earlier entry and the caller reads back. The SET_INFO ends its compound, because it can break a handle lease and wait (pitfall 33). Spans `client/security.rs` + `client/streams.rs` (`query_compound`); see `docs/notes/security-descriptors.md`.
+
 ## Testing
 
 See `tests/CLAUDE.md` for the full testing guide. Quick reference:
@@ -389,7 +392,7 @@ starts one container rather than 16.
 
 ### Docker test containers
 
-30 Samba containers in `tests/docker/internal/`, exercising the full protocol stack:
+31 Samba containers in `tests/docker/internal/`, exercising the full protocol stack:
 
 | Container             | Port  | What it tests                                 |
 |-----------------------|-------|-----------------------------------------------|
@@ -422,6 +425,7 @@ starts one container rather than 16.
 | smb-dfs-failover      | 10461 | Two root targets, the first unreachable: multi-target failover and the `TargetHint` that remembers which one worked |
 | smb-smallcredits      | 10462 | `smb2 max credits = 64`: the credit ceiling, fail-fast on unfundable charges, chunks sized to the window |
 | smb-fruit             | 10464 | `catia fruit streams_xattr`: named streams, macOS xattrs, FinderInfo in `AFP_AfpInfo` |
+| smb-acl               | 10475 | Permissions three ways, one share each: whole Windows ACLs (`acl_xattr`), Unix modes only (Samba's default), and none; two accounts |
 | smb-samba415          | 10463 | Samba 4.15.13, whose smbd crashes on a FLUSH anywhere but last in a compound (pitfall 33): small-file writes keep the connection |
 
 ### Consumer test containers

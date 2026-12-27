@@ -1,9 +1,10 @@
 # fuzz: cargo-fuzz targets over the parse paths
 
 One `[[bin]]` per entry point in `src/fuzzing.rs` (the `fuzzing` feature). Each takes server-chosen bytes and must
-return or reject, never panic. Two also assert a property: `fuzz_name_round_trip` (the private-use-area name mapping
-round-trips and leaves nothing SMB2 rejects) and `fuzz_error_context_walk` (a context count the buffer can't back never
-reports a redirect).
+return or reject, never panic. Three also assert a property: `fuzz_name_round_trip` (the private-use-area name mapping
+round-trips and leaves nothing SMB2 rejects), `fuzz_error_context_walk` (a context count the buffer can't back never
+reports a redirect), and `fuzz_security_descriptor_parse` (a DACL that parses still grants the same in the bytes a set
+sends).
 
 ## Files
 

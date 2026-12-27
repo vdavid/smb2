@@ -47,6 +47,9 @@ const FILE_DISPOSITION_INFORMATION: u8 = 13;
 /// `FILE_NAMED_STREAMS` in `FileSystemAttributes` (MS-FSCC § 2.5.1).
 const FILE_NAMED_STREAMS: u32 = 0x0004_0000;
 
+/// The access a stream listing and `fs_attributes` open with.
+const READ_ATTRIBUTES: u32 = FileAccessMask::FILE_READ_ATTRIBUTES | FileAccessMask::SYNCHRONIZE;
+
 /// What one stream listing asks for first: one credit's worth, far more than
 /// any real file's stream list.
 pub(super) const STREAM_LIST_BUFFER: u32 = 65536;
@@ -298,20 +301,17 @@ impl Tree {
     /// CREATE + QUERY_INFO + CLOSE on `wire_name`, in one round trip. Hands back
     /// the QUERY_INFO's frame whatever its status, having closed the handle if
     /// the compound's CLOSE didn't.
-    async fn query_compound(
+    pub(super) async fn query_compound(
         &self,
         conn: &mut Connection,
         wire_name: String,
+        access: u32,
         create_options: u32,
         query: &QueryInfoRequest,
     ) -> Result<Frame> {
         let conn = &mut self.pinned_conn(conn);
         let conn = &mut conn.pinned_to_session();
-        let mut create = open_request(
-            wire_name,
-            FileAccessMask::FILE_READ_ATTRIBUTES | FileAccessMask::SYNCHRONIZE,
-            CreateDisposition::FileOpen,
-        );
+        let mut create = open_request(wire_name, access, CreateDisposition::FileOpen);
         create.create_options = create_options;
         let close = CloseRequest {
             flags: 0,
@@ -347,7 +347,9 @@ impl Tree {
     ) -> Result<Option<Vec<StreamInfo>>> {
         let query = stream_list_request(buffer);
         let wire_name = self.format_path(path.trim_end_matches('/'));
-        let frame = self.query_compound(conn, wire_name, 0, &query).await?;
+        let frame = self
+            .query_compound(conn, wire_name, READ_ATTRIBUTES, 0, &query)
+            .await?;
         match frame.header.status {
             NtStatus::SUCCESS => {
                 let resp = QueryInfoResponse::unpack(&mut ReadCursor::new(&frame.body))?;
@@ -845,7 +847,13 @@ impl Tree {
             input_buffer: vec![],
         };
         let frame = self
-            .query_compound(conn, String::new(), FILE_DIRECTORY_FILE, &query)
+            .query_compound(
+                conn,
+                String::new(),
+                READ_ATTRIBUTES,
+                FILE_DIRECTORY_FILE,
+                &query,
+            )
             .await?;
         if !frame.header.status.is_success_or_partial() {
             return Err(protocol(frame.header.status, Command::QueryInfo));

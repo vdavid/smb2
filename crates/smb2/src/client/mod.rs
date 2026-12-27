@@ -31,6 +31,7 @@ mod reopen_tests;
 pub mod resolve;
 #[cfg(test)]
 mod resume_tests;
+pub mod security;
 pub mod session;
 pub mod shares;
 #[cfg(all(test, feature = "smol"))]
@@ -71,6 +72,7 @@ pub use directory::{DirectoryReader, ListOptions};
 pub use durable::{DurableHandle, DurableOpen, FileIdentity};
 pub use pipeline::{Op, OpResult, Pipeline};
 pub use resolve::Resolved;
+pub use security::{Dacl, SecurityDescriptor};
 pub use session::Session;
 pub use shares::list_shares;
 pub use stream::{FileDownload, FileUpload, FileWriter, Progress, WriteCheckpoint};
@@ -2249,6 +2251,36 @@ impl SmbClient {
     pub async fn set_times(&mut self, tree: &Tree, path: &str, times: FileTimes) -> Result<()> {
         self.beside_tree(tree, path, |mut conn, tree, path| async move {
             tree.set_times(&mut conn, &path, times).await
+        })
+        .await
+        .map(|(done, _)| done)
+    }
+
+    /// Read a file's or folder's permissions. See
+    /// [`Tree::get_security_descriptor`], with an example of replacing a file
+    /// without making it less private.
+    ///
+    /// Follows a DFS link and replays after a reconnect, like
+    /// [`stat`](Self::stat).
+    pub async fn get_security_descriptor(
+        &mut self,
+        tree: &mut Tree,
+        path: &str,
+    ) -> Result<SecurityDescriptor> {
+        self.replaying(tree, path, |mut conn, tree, path| async move {
+            tree.get_security_descriptor(&mut conn, &path).await
+        })
+        .await
+        .map(|(value, _)| value)
+    }
+
+    /// Put the permissions read from one file on another. See
+    /// [`Tree::set_dacl`], including why success isn't proof.
+    ///
+    /// Follows a DFS link; `tree` stays on its own share.
+    pub async fn set_dacl(&mut self, tree: &Tree, path: &str, dacl: &Dacl) -> Result<()> {
+        self.beside_tree(tree, path, |mut conn, tree, path| async move {
+            tree.set_dacl(&mut conn, &path, dacl).await
         })
         .await
         .map(|(done, _)| done)

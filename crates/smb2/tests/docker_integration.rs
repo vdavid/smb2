@@ -12,6 +12,7 @@ use std::ops::ControlFlow;
 use std::time::Duration;
 
 use smb2::client::{list_shares, ClientConfig, Connection, Session, SmbClient, Tree};
+use smb2::{ErrorKind, RenameOptions, SecurityDescriptor};
 
 const GUEST_ADDR: &str = "127.0.0.1:10445";
 const AUTH_ADDR: &str = "127.0.0.1:10446";
@@ -34,6 +35,7 @@ const DFS_FAILOVER_ADDR: &str = "127.0.0.1:10461";
 const SMALLCREDITS_ADDR: &str = "127.0.0.1:10462";
 const SAMBA415_ADDR: &str = "127.0.0.1:10463";
 const FRUIT_ADDR: &str = "127.0.0.1:10464";
+const ACL_ADDR: &str = "127.0.0.1:10475";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 // ── Helpers ──────────────────────────────────────────────────────────
@@ -9528,4 +9530,476 @@ async fn guest_and_anonymous_sessions_work_unsigned_on_a_server_requiring_signin
         );
         client.delete_file(&tree, &path).await.unwrap();
     }
+}
+
+// ── Permissions (smb-acl) ────────────────────────────────────────────
+//
+// Three shares: `acls` keeps Windows ACLs whole (`acl_xattr`), `modes` makes
+// them up from the Unix mode (Samba's default), and `noacls` keeps none. What
+// each did, entry by entry: `docs/notes/security-descriptors.md`.
+
+const FULL: u32 = 0x001F_01FF;
+const READ: u32 = 0x0012_0089;
+const ALLOW: u8 = 0;
+const DENY: u8 = 1;
+const OBJECT_AND_CONTAINER_INHERIT: u8 = 0x03;
+const INHERITED: u8 = 0x10;
+const PROTECTED: u16 = 0x1000;
+const AUTO_INHERITED: u16 = 0x0400;
+const AUTO_INHERIT_REQUIRED: u16 = 0x0100;
+/// `S-1-1-0`.
+const EVERYONE: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+
+async fn acl_client(user: &str, share: &str) -> (SmbClient, Tree) {
+    let mut client = smb2::connect(ACL_ADDR, user, "testpass")
+        .await
+        .expect("failed to connect to smb-acl");
+    let tree = client.connect_share(share).await.unwrap();
+    (client, tree)
+}
+
+/// A self-relative descriptor holding a DACL of `(type, flags, mask, sid)`.
+fn descriptor(control: u16, aces: &[(u8, u8, u32, &[u8])]) -> SecurityDescriptor {
+    let mut list = Vec::new();
+    for (kind, flags, mask, sid) in aces {
+        list.extend_from_slice(&[*kind, *flags, 8 + sid.len() as u8, 0]);
+        list.extend_from_slice(&mask.to_le_bytes());
+        list.extend_from_slice(sid);
+    }
+    let mut sd = vec![1, 0];
+    sd.extend_from_slice(&(control | 0x8004).to_le_bytes());
+    sd.extend_from_slice(&[0; 12]);
+    sd.extend_from_slice(&20u32.to_le_bytes());
+    sd.extend_from_slice(&[2, 0]);
+    sd.extend_from_slice(&(8 + list.len() as u16).to_le_bytes());
+    sd.extend_from_slice(&(aces.len() as u32).to_le_bytes());
+    sd.extend_from_slice(&list);
+    SecurityDescriptor::from_bytes(sd).unwrap()
+}
+
+fn control_of(sd: &SecurityDescriptor) -> u16 {
+    u16::from_le_bytes([sd.as_bytes()[2], sd.as_bytes()[3]])
+}
+
+fn owner_of(sd: &SecurityDescriptor) -> Vec<u8> {
+    let at = u32::from_le_bytes(sd.as_bytes()[4..8].try_into().unwrap()) as usize;
+    let len = 8 + 4 * usize::from(sd.as_bytes()[at + 1]);
+    sd.as_bytes()[at..at + len].to_vec()
+}
+
+/// A fresh folder with `original` and `new` in it, both testuser's.
+async fn acl_scratch(client: &mut SmbClient, tree: &mut Tree, name: &str) -> String {
+    let dir = format!("_test_acl_{name}");
+    for file in ["original", "new"] {
+        let _ = client.delete_file(tree, &format!("{dir}/{file}")).await;
+    }
+    let _ = client.delete_directory(tree, &dir).await;
+    client.create_directory(tree, &dir).await.unwrap();
+    for file in ["original", "new"] {
+        client
+            .write_file(tree, &format!("{dir}/{file}"), file.as_bytes())
+            .await
+            .unwrap();
+    }
+    dir
+}
+
+/// The SIDs of testuser and otheruser, off a file each made.
+async fn acl_sids(name: &str) -> (Vec<u8>, Vec<u8>) {
+    let mut sids = Vec::new();
+    for user in ["testuser", "otheruser"] {
+        let (mut client, mut tree) = acl_client(user, "acls").await;
+        let probe = format!("_sid_{name}_{user}");
+        client.write_file(&tree, &probe, b"").await.unwrap();
+        let sd = client.get_security_descriptor(&mut tree, &probe).await;
+        sids.push(owner_of(&sd.unwrap()));
+        client.delete_file(&tree, &probe).await.unwrap();
+    }
+    assert_ne!(sids[0], sids[1]);
+    (sids.remove(0), sids.remove(0))
+}
+
+/// Gives `original` the DACL of `wanted`, copies it to `new` through a read,
+/// and hands back both as the server then has them.
+async fn copy_dacl(
+    client: &mut SmbClient,
+    tree: &mut Tree,
+    dir: &str,
+    wanted: &SecurityDescriptor,
+) -> (SecurityDescriptor, SecurityDescriptor) {
+    let (original, new) = (format!("{dir}/original"), format!("{dir}/new"));
+    let dacl = wanted.dacl().unwrap();
+    client.set_dacl(tree, &original, dacl).await.unwrap();
+    let from = client.get_security_descriptor(tree, &original).await;
+    let from = from.unwrap();
+    assert!(from.grants_same_access_as(wanted), "{from:?}");
+    let before = client.get_security_descriptor(tree, &new).await.unwrap();
+    assert!(!before.grants_same_access_as(&from), "nothing to copy");
+    let dacl = from.dacl().unwrap();
+    client.set_dacl(tree, &new, dacl).await.unwrap();
+    let to = client.get_security_descriptor(tree, &new).await.unwrap();
+    assert!(to.grants_same_access_as(&from), "{from:?} became {to:?}");
+    (from, to)
+}
+
+#[tokio::test]
+#[ignore]
+async fn acl_a_replaced_private_file_stays_private() {
+    let (me, _) = acl_sids("private").await;
+    let (mut client, mut tree) = acl_client("testuser", "acls").await;
+    let (mut other, mut others) = acl_client("otheruser", "acls").await;
+    let dir = acl_scratch(&mut client, &mut tree, "private").await;
+    let (original, new) = (format!("{dir}/original"), format!("{dir}/new"));
+    let read = other.read_file(&mut others, &new).await;
+    assert_eq!(read.unwrap(), b"new", "a new file is open to everyone here");
+
+    let private = descriptor(0, &[(ALLOW, 0, FULL, &me)]);
+    let (_, to) = copy_dacl(&mut client, &mut tree, &dir, &private).await;
+    assert!(to.dacl().unwrap().has_explicit_entries());
+    assert!(!to.dacl().unwrap().is_protected());
+
+    let replace = RenameOptions::new().replace_if_exists(true);
+    client
+        .rename_with(&tree, &new, &original, replace)
+        .await
+        .unwrap();
+    let after = client.get_security_descriptor(&mut tree, &original).await;
+    assert!(after.unwrap().grants_same_access_as(&private));
+    let refused = other.read_file(&mut others, &original).await.unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::AccessDenied);
+    let read = client.read_file(&mut tree, &original).await.unwrap();
+    assert_eq!(read, b"new");
+
+    // The permissions themselves are off limits too: no READ_CONTROL.
+    let refused = other.get_security_descriptor(&mut others, &original).await;
+    assert_eq!(refused.unwrap_err().kind(), ErrorKind::AccessDenied);
+}
+
+#[tokio::test]
+#[ignore]
+async fn acl_inherited_entries_stay_inherited() {
+    let (me, them) = acl_sids("inherited").await;
+    let (mut client, mut tree) = acl_client("testuser", "acls").await;
+    let dir = acl_scratch(&mut client, &mut tree, "inherited").await;
+    // A folder that hands its entries down, on a server that marks them.
+    let folder = descriptor(
+        AUTO_INHERITED,
+        &[
+            (ALLOW, OBJECT_AND_CONTAINER_INHERIT, FULL, &me),
+            (ALLOW, OBJECT_AND_CONTAINER_INHERIT, READ, &them),
+        ],
+    );
+    client
+        .set_dacl(&tree, &dir, folder.dacl().unwrap())
+        .await
+        .unwrap();
+    let on_folder = client.get_security_descriptor(&mut tree, &dir).await;
+    let on_folder = on_folder.unwrap();
+    assert!(
+        on_folder.grants_same_access_as(&folder),
+        "a folder takes one"
+    );
+    assert_ne!(control_of(&on_folder) & AUTO_INHERITED, 0);
+
+    let original = format!("{dir}/original");
+    client.delete_file(&tree, &original).await.unwrap();
+    client
+        .write_file(&tree, &original, b"original")
+        .await
+        .unwrap();
+    let from = client.get_security_descriptor(&mut tree, &original).await;
+    let from = from.unwrap();
+    let dacl = from.dacl().unwrap();
+    assert!(!dacl.has_explicit_entries(), "the server's own inheritance");
+    assert!(!dacl.is_protected());
+
+    // `new` predates the folder's DACL, so it inherited nothing.
+    let new = format!("{dir}/new");
+    client.set_dacl(&tree, &new, dacl).await.unwrap();
+    let to = client.get_security_descriptor(&mut tree, &new).await;
+    let to = to.unwrap();
+    assert!(to.grants_same_access_as(&from), "{from:?} became {to:?}");
+    assert!(!to.dacl().unwrap().has_explicit_entries());
+    assert_eq!(control_of(&to), control_of(&from));
+    assert_ne!(control_of(&to) & AUTO_INHERITED, 0, "DI made it across");
+    let delete = [original, new];
+    for path in delete {
+        client.delete_file(&tree, &path).await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn acl_a_protected_dacl_stays_protected_and_keeps_both_kinds_of_entry() {
+    let (me, them) = acl_sids("protected").await;
+    let (mut client, mut tree) = acl_client("testuser", "acls").await;
+    let dir = acl_scratch(&mut client, &mut tree, "protected").await;
+    let wanted = descriptor(
+        PROTECTED | AUTO_INHERITED,
+        &[(ALLOW, 0, FULL, &me), (ALLOW, INHERITED, READ, &them)],
+    );
+    let (from, to) = copy_dacl(&mut client, &mut tree, &dir, &wanted).await;
+    assert!(to.dacl().unwrap().is_protected());
+    assert!(to.dacl().unwrap().has_explicit_entries());
+    assert_eq!(control_of(&to), control_of(&from));
+}
+
+#[tokio::test]
+#[ignore]
+async fn acl_a_deny_entry_keeps_its_place() {
+    let (_, them) = acl_sids("deny").await;
+    let (mut client, mut tree) = acl_client("testuser", "acls").await;
+    let (mut other, mut others) = acl_client("otheruser", "acls").await;
+    let deny = (DENY, 0, READ, &them[..]);
+    let allow = (ALLOW, 0, FULL, &EVERYONE[..]);
+    for (name, aces, readable) in [
+        ("deny_first", [deny, allow], false),
+        ("deny_last", [allow, deny], true),
+    ] {
+        let dir = acl_scratch(&mut client, &mut tree, name).await;
+        let wanted = descriptor(PROTECTED, &aces);
+        copy_dacl(&mut client, &mut tree, &dir, &wanted).await;
+        for file in ["original", "new"] {
+            let read = other.read_file(&mut others, &format!("{dir}/{file}")).await;
+            assert_eq!(read.is_ok(), readable, "{name}: {file}");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn acl_a_set_without_write_dac_is_refused_and_changes_nothing() {
+    let (me, them) = acl_sids("refused").await;
+    let (mut client, mut tree) = acl_client("testuser", "acls").await;
+    let (mut other, mut others) = acl_client("otheruser", "acls").await;
+    let dir = acl_scratch(&mut client, &mut tree, "refused").await;
+    let wanted = descriptor(0, &[(ALLOW, 0, FULL, &me), (ALLOW, 0, READ, &them)]);
+    copy_dacl(&mut client, &mut tree, &dir, &wanted).await;
+
+    let new = format!("{dir}/new");
+    let seen = other.get_security_descriptor(&mut others, &new).await;
+    assert!(seen.unwrap().grants_same_access_as(&wanted), "may look");
+    let open = descriptor(0, &[(ALLOW, 0, FULL, &EVERYONE)]);
+    let refused = other.set_dacl(&others, &new, open.dacl().unwrap()).await;
+    assert_eq!(refused.unwrap_err().kind(), ErrorKind::AccessDenied);
+    let after = client.get_security_descriptor(&mut tree, &new).await;
+    assert!(after.unwrap().grants_same_access_as(&wanted));
+}
+
+#[tokio::test]
+#[ignore]
+async fn acl_a_dacl_goes_on_beside_an_open_writer_that_it_forbids_to_write() {
+    let (me, _) = acl_sids("writer").await;
+    let (mut client, mut tree) = acl_client("testuser", "acls").await;
+    let dir = acl_scratch(&mut client, &mut tree, "writer").await;
+    let new = format!("{dir}/new");
+    let mut writer = client.create_file_writer(&tree, &new).await.unwrap();
+    let read_only = descriptor(PROTECTED, &[(ALLOW, 0, READ, &me)]);
+    client
+        .set_dacl(&tree, &new, read_only.dacl().unwrap())
+        .await
+        .unwrap();
+    writer.write_chunk(b"written after").await.unwrap();
+    writer.finish().await.unwrap();
+
+    let after = client.get_security_descriptor(&mut tree, &new).await;
+    assert!(after.unwrap().grants_same_access_as(&read_only));
+    let read = client.read_file(&mut tree, &new).await.unwrap();
+    assert_eq!(read, b"written after");
+    let refused = client.write_file(&tree, &new, b"again").await;
+    assert_eq!(refused.unwrap_err().kind(), ErrorKind::AccessDenied);
+    // The owner may always change it back, which is what lets this clean up.
+    let open = descriptor(0, &[(ALLOW, 0, FULL, &me)]);
+    client
+        .set_dacl(&tree, &new, open.dacl().unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn acl_a_long_dacl_round_trips() {
+    let (me, _) = acl_sids("long").await;
+    let (mut client, mut tree) = acl_client("testuser", "acls").await;
+    let dir = acl_scratch(&mut client, &mut tree, "long").await;
+    // As long as it gets on any Docker host: Samba keeps the list in an xattr,
+    // which ext4 caps at one 4 KiB block (`STATUS_DISK_FULL` past it).
+    let accounts: Vec<Vec<u8>> = (0..80u32)
+        .map(|rid| {
+            let mut sid = me.clone();
+            let at = sid.len() - 4;
+            sid[at..].copy_from_slice(&(50_000 + rid).to_le_bytes());
+            sid
+        })
+        .collect();
+    let mut aces = vec![(ALLOW, 0, FULL, &me[..])];
+    aces.extend(accounts.iter().map(|sid| (DENY, 0, READ, &sid[..])));
+    let wanted = descriptor(PROTECTED, &aces);
+    copy_dacl(&mut client, &mut tree, &dir, &wanted).await;
+}
+
+/// What the retry for a big descriptor and the `DI | DC` pair stand on, asked
+/// of the server directly.
+#[tokio::test]
+#[ignore]
+async fn acl_the_server_answers_the_way_the_crate_expects() {
+    use smb2::msg::create::{
+        CreateDisposition, CreateRequest, CreateResponse, ImpersonationLevel, ShareAccess,
+    };
+    use smb2::msg::query_info::{InfoType, QueryInfoRequest};
+    use smb2::msg::set_info::SetInfoRequest;
+    use smb2::pack::{ReadCursor, Unpack};
+    use smb2::types::flags::FileAccessMask;
+    use smb2::types::status::NtStatus;
+    use smb2::types::{Command, OplockLevel};
+
+    let (mut client, mut tree) = acl_client("testuser", "acls").await;
+    let dir = acl_scratch(&mut client, &mut tree, "raw").await;
+    let path = format!("{dir}/new");
+    let mut conn = client.connection().clone();
+    let create = CreateRequest {
+        requested_oplock_level: OplockLevel::None,
+        impersonation_level: ImpersonationLevel::Impersonation,
+        desired_access: FileAccessMask::new(
+            FileAccessMask::READ_CONTROL | FileAccessMask::WRITE_DAC,
+        ),
+        file_attributes: 0,
+        share_access: ShareAccess(7),
+        create_disposition: CreateDisposition::FileOpen,
+        create_options: 0,
+        name: path.replace('/', "\\"),
+        create_contexts: vec![],
+    };
+    let frame = conn
+        .execute(Command::Create, &create, Some(tree.tree_id))
+        .await
+        .unwrap();
+    assert_eq!(frame.header.status, NtStatus::SUCCESS);
+    let file_id = CreateResponse::unpack(&mut ReadCursor::new(&frame.body))
+        .unwrap()
+        .file_id;
+
+    let query = QueryInfoRequest {
+        info_type: InfoType::Security,
+        file_info_class: 0,
+        output_buffer_length: 24,
+        additional_information: 7,
+        flags: 0,
+        file_id,
+        input_buffer: vec![],
+    };
+    let frame = conn
+        .execute(Command::QueryInfo, &query, Some(tree.tree_id))
+        .await
+        .unwrap();
+    assert_eq!(frame.header.status, NtStatus::BUFFER_TOO_SMALL);
+
+    for (sent, kept) in [
+        (AUTO_INHERITED, false),
+        (AUTO_INHERIT_REQUIRED, false),
+        (AUTO_INHERITED | AUTO_INHERIT_REQUIRED, true),
+    ] {
+        let set = SetInfoRequest {
+            info_type: InfoType::Security,
+            file_info_class: 0,
+            additional_information: 4,
+            file_id,
+            buffer: descriptor(sent, &[(ALLOW, INHERITED, FULL, &EVERYONE)])
+                .as_bytes()
+                .to_vec(),
+        };
+        let frame = conn
+            .execute(Command::SetInfo, &set, Some(tree.tree_id))
+            .await
+            .unwrap();
+        assert_eq!(frame.header.status, NtStatus::SUCCESS);
+        let after = client.get_security_descriptor(&mut tree, &path).await;
+        let after = control_of(&after.unwrap());
+        assert_eq!(after & AUTO_INHERITED != 0, kept, "sent {sent:#x}");
+        assert_eq!(after & AUTO_INHERIT_REQUIRED, 0, "never stored");
+    }
+    tree.close_handle(&mut conn, file_id).await.unwrap();
+}
+
+/// The usual NAS: files another program left with a Unix mode, and a new one
+/// whose default mode is looser.
+#[tokio::test]
+#[ignore]
+async fn modes_a_unix_mode_comes_across_as_a_dacl() {
+    let (mut client, mut tree) = acl_client("testuser", "modes").await;
+    let (mut other, mut others) = acl_client("otheruser", "modes").await;
+    for (mode, readable) in [("600", false), ("640", false), ("644", true)] {
+        let (original, new) = (format!("seed/{mode}.txt"), format!("seed/{mode}.tmp"));
+        let _ = client.delete_file(&tree, &new).await;
+        let from = client.get_security_descriptor(&mut tree, &original).await;
+        let from = from.unwrap();
+        let dacl = from.dacl().unwrap();
+        assert!(dacl.is_protected(), "Samba says so for every mode");
+        assert!(dacl.has_explicit_entries());
+
+        client.write_file(&tree, &new, b"new").await.unwrap();
+        let read = other.read_file(&mut others, &new).await;
+        assert!(read.is_ok(), "{mode}: a new file is readable by everyone");
+        client.set_dacl(&tree, &new, dacl).await.unwrap();
+        let to = client.get_security_descriptor(&mut tree, &new).await;
+        let to = to.unwrap();
+        assert!(to.grants_same_access_as(&from), "{mode}");
+        assert_ne!(
+            to.as_bytes(),
+            from.as_bytes(),
+            "{mode}: Samba stopped repeating entries, so update the docs"
+        );
+        for path in [&original, &new] {
+            let read = other.read_file(&mut others, path).await;
+            assert_eq!(read.is_ok(), readable, "{path}");
+        }
+        client.delete_file(&tree, &new).await.unwrap();
+    }
+}
+
+/// Unix permissions can't say "deny", and the new owner gets an entry of their
+/// own, so the read-back is what tells the caller.
+#[tokio::test]
+#[ignore]
+async fn modes_a_dacl_that_does_not_fit_unix_permissions_reads_back_different() {
+    let (mut client, mut tree) = acl_client("testuser", "modes").await;
+    let (mut other, mut others) = acl_client("otheruser", "modes").await;
+    let from = client.get_security_descriptor(&mut tree, "seed/644.txt");
+    let from = from.await.unwrap();
+    let new = "seed/other_owner.tmp";
+    let _ = other.delete_file(&others, new).await;
+    other.write_file(&others, new, b"new").await.unwrap();
+    other
+        .set_dacl(&others, new, from.dacl().unwrap())
+        .await
+        .unwrap();
+    let to = other.get_security_descriptor(&mut others, new).await;
+    assert!(!to.unwrap().grants_same_access_as(&from), "another owner");
+    other.delete_file(&others, new).await.unwrap();
+
+    let refused = other
+        .set_dacl(&others, "seed/644.txt", from.dacl().unwrap())
+        .await;
+    assert_eq!(refused.unwrap_err().kind(), ErrorKind::AccessDenied);
+}
+
+#[tokio::test]
+#[ignore]
+async fn noacls_a_share_without_permissions_says_so_and_swallows_a_set() {
+    let (mut client, mut tree) = acl_client("testuser", "noacls").await;
+    let dir = acl_scratch(&mut client, &mut tree, "none").await;
+    let new = format!("{dir}/new");
+    let before = client.get_security_descriptor(&mut tree, &new).await;
+    let before = before.unwrap();
+    assert!(before.dacl().is_none());
+
+    let private = descriptor(PROTECTED, &[(ALLOW, 0, READ, &EVERYONE)]);
+    client
+        .set_dacl(&tree, &new, private.dacl().unwrap())
+        .await
+        .expect("Samba answers success");
+    let after = client.get_security_descriptor(&mut tree, &new).await;
+    let after = after.unwrap();
+    assert!(after.dacl().is_none(), "and changes nothing");
+    assert!(!after.grants_same_access_as(&private));
 }

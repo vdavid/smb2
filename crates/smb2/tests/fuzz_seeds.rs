@@ -515,6 +515,47 @@ fn generate_fuzz_seeds() {
         write_seed("fuzz_afp_info_parse", "short", &afp[..20]);
     }
 
+    // ── fuzz_security_descriptor_parse ──────────────────────────────
+    {
+        let everyone = [1u8, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        let entry = |kind: u8, flags: u8, extra: &[u8]| {
+            let mut ace = vec![kind, flags, 20 + extra.len() as u8, 0, 0x89, 0, 0x12, 0];
+            ace.extend_from_slice(&everyone);
+            ace.extend_from_slice(extra);
+            ace
+        };
+        // Owner and group at 20, then the DACL.
+        let descriptor = |control: u16, aces: &[Vec<u8>]| {
+            let body = aces.concat();
+            let mut sd = vec![1u8, 0];
+            sd.extend_from_slice(&(control | 0x8004).to_le_bytes());
+            for offset in [20u32, 20, 0, 32] {
+                sd.extend_from_slice(&offset.to_le_bytes());
+            }
+            sd.extend_from_slice(&everyone);
+            sd.extend_from_slice(&[2, 0, 8 + body.len() as u8, 0, aces.len() as u8, 0, 0, 0]);
+            sd.extend_from_slice(&body);
+            sd
+        };
+        let deny_first = descriptor(0x1000, &[entry(1, 0, &[]), entry(0, 0, &[])]);
+        for (name, seed) in [
+            ("inherited", descriptor(0x0400, &[entry(0, 0x10, &[])])),
+            ("protected_deny_first", deny_first.clone()),
+            ("empty_dacl", descriptor(0, &[])),
+            (
+                "callback_and_padding",
+                descriptor(0, &[entry(9, 3, b"artx"), entry(0, 0, &[0; 4])]),
+            ),
+            ("cut_short", deny_first[..deny_first.len() - 5].to_vec()),
+        ] {
+            write_seed("fuzz_security_descriptor_parse", name, &seed);
+        }
+        let mut no_dacl = descriptor(0, &[]);
+        no_dacl[2] = 0;
+        no_dacl[16..20].fill(0);
+        write_seed("fuzz_security_descriptor_parse", "no_dacl", &no_dacl);
+    }
+
     // ── fuzz_validate_negotiate_response_parse ──────────────────────
     {
         use smb2::msg::ioctl::{
