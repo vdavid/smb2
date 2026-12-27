@@ -2551,8 +2551,8 @@ impl SmbClient {
             .beside_tree(tree, path, |conn, tree, path| async move {
                 let mut conn = tree.pinned_conn(&conn).pinned_to_session();
                 if data.len() as u64 <= conn.compound_write_limit() {
-                    // The limit is `max_write`, lowered to what the credit
-                    // window funds. A refused compound CREATE fails the WRITE
+                    // The limit keeps the whole frame within `max_write` and
+                    // what the credit window funds. A refused compound CREATE fails the WRITE
                     // with it, so a retry behind a link writes nothing twice.
                     tree.write_file_compound(&mut conn, &path, data).await?;
                     Ok((None, conn))

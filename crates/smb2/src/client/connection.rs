@@ -4464,7 +4464,8 @@ impl Connection {
     ///   (512 KiB): up to one chunk, a streamed upload is one WRITE anyway,
     ///   plus the round trips. That's also the answer with no hint.
     /// - Never more than [`compound_write_limit`](Self::compound_write_limit):
-    ///   `MaxWriteSize`, lowered to what half the credit window funds. That
+    ///   `MaxWriteSize`, less room for the rest of the frame, and lowered to
+    ///   what half the credit window funds. That
     ///   one beats the one-chunk floor and can be 0 on a tiny window, meaning
     ///   stream everything.
     ///
@@ -4719,9 +4720,22 @@ impl Connection {
 
     /// The largest `data` [`Tree::write_file_compound`](crate::Tree::write_file_compound)
     /// (or [`Tree::write_file_compound_exclusive`](crate::Tree::write_file_compound_exclusive))
-    /// sends comfortably on this connection right now, in bytes.
+    /// sends safely on this connection right now, in bytes. The same goes for
+    /// [`Tree::write_file_then_rename`](crate::Tree::write_file_then_rename).
     ///
-    /// The server's `MaxWriteSize`, which bounds one WRITE, lowered once the
+    /// The server's `MaxWriteSize`, less room for everything that shares the
+    /// frame with the data: the headers, the other requests, and the path. A
+    /// Windows server counts all of that, and drops the connection on a frame
+    /// that's over by a few hundred bytes. So an 8 MiB `MaxWriteSize` gives
+    /// 8,322,560 bytes, and a file of exactly 8 MiB doesn't fit.
+    ///
+    /// The room is enough for any path the protocol can carry, up to 32,767
+    /// UTF-16 units, so the answer doesn't depend on yours. The one exception
+    /// is a server with a `MaxWriteSize` under 256 KiB, where that would leave
+    /// little or nothing: there it's enough for a path of an eighth of
+    /// `MaxWriteSize` (8,192 units at 64 KiB).
+    ///
+    /// It's lowered further once the
     /// server has shown a [`credit_ceiling`](Self::credit_ceiling) to what
     /// half the window funds next to the CREATE and FLUSH riding along (and
     /// the CLOSE, with
@@ -4729,17 +4743,21 @@ impl Connection {
     /// because a chain charging the whole window can only be funded once
     /// everything else on the connection has been answered, and a directory
     /// watcher's long poll never is on cue. Can be 0 on a tiny window, meaning
-    /// stream everything. Before NEGOTIATE, assumes the 64 KiB every dialect
-    /// allows.
+    /// stream everything. Before NEGOTIATE, assumes the 64 KiB `MaxWriteSize`
+    /// every dialect allows.
     ///
     /// A consumer that promises "one frame carries all the data" for a
     /// compound write should decide by this, up front: a bigger chain can
-    /// wait out the credit deadline or fail with [`Error::CreditStarvation`].
+    /// cost the connection, wait out the credit deadline, or fail with
+    /// [`Error::CreditStarvation`].
     #[must_use]
     pub fn compound_write_limit(&self) -> u64 {
         let max_write = self.params().map_or(65536, |p| p.max_write_size);
         let riders = 2 + u16::from(self.one_frame_small_writes());
-        self.fundable_payload(u64::from(max_write), riders)
+        self.fundable_payload(
+            u64::from(max_write - compound_write_room(max_write)),
+            riders,
+        )
     }
 
     /// Whether this server has refused a listing in
@@ -8343,6 +8361,23 @@ fn pack_message_with_headroom(header: &Header, body: &dyn Pack, headroom: usize)
 /// that didn't say how long it is (a FLUSH or CLOSE is 24 bytes).
 const COMPOUND_SUB_REQUEST_ROOM: usize = Header::SIZE + 8 + 128;
 
+/// How much of `max_write` a compound write leaves for what isn't data, so that
+/// the whole frame stays within it ([`Connection::compound_write_limit`]).
+///
+/// ❌ Not only the WRITE has to fit. A Windows 10 server with a MaxWriteSize of
+/// 8 MiB took a frame of 8 MiB + 304 bytes and reset the connection at 8 MiB +
+/// 312 (2026-12-27).
+fn compound_write_room(max_write: u32) -> u32 {
+    // The TRANSFORM_HEADER (52), CREATE (120), WRITE (112), FLUSH (88), and
+    // CLOSE (88), plus the padding between them: under 480.
+    const FIXED: u32 = 512;
+    // A CREATE's NameLength is 16 bits, so no path is longer.
+    const LONGEST_PATH: u32 = 65536;
+    // A quarter at most, or a server that takes only 64 KiB gets no compound
+    // write at all.
+    LONGEST_PATH.min(max_write / 4) + FIXED
+}
+
 /// How much room to leave in front of a message: the TRANSFORM_HEADER it
 /// gets when it is encrypted, nothing otherwise.
 fn encryption_headroom(should_encrypt: bool) -> usize {
@@ -8675,7 +8710,8 @@ mod tests {
         conn.set_test_params(params);
         conn.note_read_rate(1e12);
         assert_eq!(conn.quick_read_limit(), 8 * 1024 * 1024);
-        assert_eq!(conn.compound_write_limit(), 8 * 1024 * 1024);
+        // Room for the longest path (64 KiB) and the headers.
+        assert_eq!(conn.compound_write_limit(), 8 * 1024 * 1024 - 65536 - 512);
         assert_eq!(conn.fundable_chunk(8 * 1024 * 1024), 8 * 1024 * 1024);
 
         conn.set_credit_ceiling(64);

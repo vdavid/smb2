@@ -9,9 +9,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::*;
-use crate::client::connection::pack_message;
+use crate::client::connection::{pack_message, EncryptionKeys};
 use crate::client::test_helpers::*;
 use crate::client::tree::FILE_DISPOSITION_INFORMATION;
+use crate::crypto::encryption::Cipher;
 use crate::error::Leftover;
 use crate::msg::create::CreateAction;
 use crate::msg::header::{ErrorResponse, Header};
@@ -859,4 +860,109 @@ async fn a_failed_temporary_file_is_removed_as_well() {
     let (left, source) = leftover(Err(source));
     assert_eq!(left, Leftover::Removed);
     assert_eq!(source.kind(), ErrorKind::DiskFull);
+}
+
+// ── How big one frame gets ────────────────────────────────────────────
+
+/// Every write that goes by `compound_write_limit`, on `name`.
+#[derive(Clone, Copy, Debug)]
+enum Write {
+    Plain,
+    Exclusive,
+    ThenRename,
+    Stream,
+}
+
+/// The first frame `write` puts on the wire for `len` bytes.
+async fn first_frame(
+    write: Write,
+    (max_write, encrypted, one_frame): (u32, bool, bool),
+    name: &str,
+    len: u64,
+) -> Vec<u8> {
+    let mock = Arc::new(MockTransport::new());
+    let mut conn = setup_connection(&mock);
+    let mut params = conn.params().unwrap();
+    params.max_write_size = max_write;
+    conn.set_test_params(params);
+    conn.set_one_frame_small_writes(one_frame);
+    if encrypted {
+        let keys = EncryptionKeys {
+            encryption_key: vec![1; 16],
+            decryption_key: vec![2; 16],
+            cipher: Cipher::Aes128Gcm,
+        };
+        conn.install_encryption(Some(keys), true);
+    }
+    let (name, data) = (name.to_string(), vec![0u8; len as usize]);
+    let task = tokio::spawn(async move {
+        let (tree, conn) = (tree(), &mut conn);
+        match write {
+            Write::Plain => drop(tree.write_file(conn, &name, &data).await),
+            Write::Exclusive => {
+                drop(tree.write_file_compound_exclusive(conn, &name, &data).await);
+            }
+            Write::ThenRename => {
+                drop(tree.write_file_then_rename(conn, &name, "f", &data).await);
+            }
+            // The stream's name is part of the longest name.
+            Write::Stream => {
+                let name = name.strip_suffix(":s").unwrap_or(&name);
+                drop(tree.write_stream_unprobed(conn, name, "s", &data).await);
+            }
+        }
+    });
+    wait_until(|| mock.sent_count() > 0).await;
+    task.abort();
+    mock.sent_message(0).unwrap()
+}
+
+/// A Windows server drops the connection on a frame a little bigger than its
+/// MaxWriteSize, whatever the WRITE in it carries (Windows 10, 2026-12-27:
+/// 8 MiB + 304 bytes went through, 8 MiB + 312 didn't). So the limit is for
+/// the frame, not for the data.
+#[tokio::test]
+async fn a_frame_at_the_compound_write_limit_fits_the_servers_max_write() {
+    for (max_write, longest) in [(65536u32, 8192), (1 << 20, 32767), (8 << 20, 32767)] {
+        let long = format!("{}:s", "n".repeat(longest - 2));
+        for (encrypted, one_frame) in [(false, false), (true, false), (false, true), (true, true)] {
+            let server = (max_write, encrypted, one_frame);
+            let mock = Arc::new(MockTransport::new());
+            let mut conn = setup_connection(&mock);
+            let mut params = conn.params().unwrap();
+            params.max_write_size = max_write;
+            conn.set_test_params(params);
+            conn.set_one_frame_small_writes(one_frame);
+            let limit = conn.compound_write_limit();
+            assert!(limit >= u64::from(max_write) / 2, "still worth it");
+
+            for name in ["e", &long] {
+                for write in [
+                    Write::Plain,
+                    Write::Exclusive,
+                    Write::ThenRename,
+                    Write::Stream,
+                ] {
+                    let what = format!("{write:?} {server:?}, a name of {}", name.len());
+                    let frame = first_frame(write, server, name, limit).await;
+                    assert!(frame.len() as u64 > limit, "{what}: one frame has it all");
+                    assert!(
+                        frame.len() <= max_write as usize,
+                        "{what}: the frame is {} bytes",
+                        frame.len()
+                    );
+                }
+                // Past it, the pipelined path opens the file on its own.
+                for write in [Write::Plain, Write::Stream] {
+                    for len in [limit + 1, u64::from(max_write)] {
+                        let frame = first_frame(write, server, name, len).await;
+                        assert!(
+                            (frame.len() as u64) < limit,
+                            "{write:?} {server:?}, {len} bytes: only a CREATE"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

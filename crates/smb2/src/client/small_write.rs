@@ -61,7 +61,7 @@ impl Tree {
     /// Write a small file: CREATE + WRITE + FLUSH in one compound frame, then
     /// a standalone CLOSE (2 round trips).
     ///
-    /// Best for files that fit in MaxWriteSize. For larger files, use
+    /// For files up to [`Connection::compound_write_limit`]. For larger ones, use
     /// [`write_file_pipelined`](Self::write_file_pipelined).
     ///
     /// The FLUSH ends its chain. A server may refuse an operation that goes

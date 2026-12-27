@@ -26,9 +26,13 @@ A new small file that can't be written is removed again, safely, and you can wri
 - **The docs of `Connection::set_write_budget`** say how to use it for pacing, where they told you not to.
 - **The docs of `Connection::set_send_timeout`** say that a stuck write can keep the socket open for that long after you drop the connection, and how to let go at once ([#79](https://github.com/vdavid/smb2/issues/79)).
 
+### Fixed
+
+- **A file of exactly 8 MiB, or a little less, no longer costs you the connection to a Windows server.** Windows counts the path and the headers too when it checks a request's size, and hangs up when it's too big. So `write_file`, `upload`, `write_file_compound`, and named stream and xattr writes failed with `Error::SendFailed` ("connection reset"), along with everything else on that connection. In our tests on Windows 10 it was the last 24 to 96 bytes below 8 MiB, more with a longer path. `write_file` has done this since 0.3.0. `Connection::compound_write_limit` leaves room for the whole request now, so it's lower: 8,322,560 bytes where it was 8,388,608. A bigger file goes up in pieces, as before. If you use `write_file_compound` yourself, compare with that limit, and not with `max_write_size`.
+
 ### Notes
 
-- **We tested `write_file_then_rename` against Samba 4.15 and 4.20, and the removal against 4.20 only.** No Windows server or NAS has confirmed either yet.
+- **We tested `write_file_then_rename` against Samba 4.15 and 4.20 and Windows 10, and the removal against Samba 4.20 and Windows 10.** No NAS has confirmed either yet.
 
 ## [0.45.4] - 2026-12-27
 

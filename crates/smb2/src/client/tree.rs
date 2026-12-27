@@ -1930,7 +1930,7 @@ impl Tree {
     /// Returns the total number of bytes written.
     pub async fn write_file(&self, conn: &mut Connection, path: &str, data: &[u8]) -> Result<u64> {
         let conn = &mut self.pinned_conn(conn);
-        // `max_write`, lowered to what the credit window funds.
+        // Keeps the whole frame within `max_write` and the credit window.
         if data.len() as u64 <= conn.compound_write_limit() {
             self.write_file_compound(conn, path, data).await
         } else {

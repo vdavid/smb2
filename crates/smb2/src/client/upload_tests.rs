@@ -347,8 +347,8 @@ async fn the_quick_write_limit_stays_within_the_compound_write_limit() {
     conn.note_write_rate(1e9);
     assert_eq!(
         conn.quick_write_limit(),
-        65536,
-        "one WRITE carries at most MaxWriteSize"
+        65536 - 16384 - 512,
+        "one frame carries at most MaxWriteSize, the path and headers included"
     );
 
     let conn = connection_with_max_write(&mock, 8 * MIB);
