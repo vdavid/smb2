@@ -29,6 +29,7 @@ A new small file that can't be written is removed again, safely, and you can wri
 ### Fixed
 
 - **A file of exactly 8 MiB, or a little less, no longer costs you the connection to a Windows server.** Windows counts the path and the headers too when it checks a request's size, and hangs up when it's too big. So `write_file`, `upload`, `write_file_compound`, and named stream and xattr writes failed with `Error::SendFailed` ("connection reset"), along with everything else on that connection. In our tests on Windows 10 it was the last 24 to 96 bytes below 8 MiB, more with a longer path. `write_file` has done this since 0.3.0. `Connection::compound_write_limit` leaves room for the whole request now, so it's lower: 8,322,560 bytes where it was 8,388,608. A bigger file goes up in pieces, as before. If you use `write_file_compound` yourself, compare with that limit, and not with `max_write_size`.
+- **You can rename a file or folder to a one-character name at the top of a Windows share.** `rename` and `rename_with` to a name like `x` failed there with `Error::Protocol` and status `0xC0000004` (`STATUS_INFO_LENGTH_MISMATCH`), and nothing was renamed. Longer names, and any name inside a folder, were fine.
 
 ### Notes
 

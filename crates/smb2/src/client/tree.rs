@@ -146,7 +146,7 @@ pub(super) const FILE_STANDARD_INFORMATION: u8 = 5;
 /// attributes and the reparse tag.
 const FILE_ATTRIBUTE_TAG_INFORMATION: u8 = 35;
 
-/// FileRenameInformation class for SET_INFO (MS-FSCC 2.4.34.2).
+/// FileRenameInformation class for SET_INFO (MS-FSCC 2.4.42.2).
 pub(super) const FILE_RENAME_INFORMATION: u8 = 10;
 
 /// FileDispositionInformation class for SET_INFO (MS-FSCC 2.4.11).
@@ -3697,7 +3697,12 @@ pub(crate) fn close_outcome(frame: &Frame) -> Result<()> {
     Ok(())
 }
 
-/// Build a FILE_RENAME_INFORMATION_TYPE_2 buffer (MS-FSCC 2.4.42.2).
+/// Build a FILE_RENAME_INFORMATION_TYPE_2 buffer (MS-FSCC 2.4.42.2), for every
+/// rename this crate sends.
+///
+/// Its Padding field makes it at least 24 bytes, which only a one-character
+/// name at the share's root needs. ❌ Don't drop it: Windows answers a shorter
+/// buffer with `STATUS_INFO_LENGTH_MISMATCH` (Windows 10, 2026-12-27).
 pub(super) fn build_rename_info_buffer(new_name: &str, replace_if_exists: bool) -> Vec<u8> {
     let name_u16 = crate::name::to_utf16(new_name);
     let name_byte_len = name_u16.len() * 2;
@@ -3709,6 +3714,9 @@ pub(super) fn build_rename_info_buffer(new_name: &str, replace_if_exists: bool) 
     buf.extend_from_slice(&(name_byte_len as u32).to_le_bytes()); // FileNameLength
     for &u in &name_u16 {
         buf.extend_from_slice(&u.to_le_bytes());
+    }
+    if buf.len() < 24 {
+        buf.resize(24, 0);
     }
     buf
 }
@@ -5743,7 +5751,26 @@ mod tests {
         assert_eq!(infos[0][0], 0, "rename never replaces");
         assert_eq!(infos[1][0], 0, "the default options don't replace");
         assert_eq!(infos[2][0], 1, "replace_if_exists sets ReplaceIfExists");
-        assert_eq!(&infos[2][20..], &[b'c', 0]);
+        // A one-character name is padded to the 24 bytes a server may insist
+        // on, and the padding isn't part of the name.
+        assert_eq!(infos[2][16..], [2, 0, 0, 0, b'c', 0, 0, 0]);
+    }
+
+    /// MS-FSCC § 2.4.42.2 byte by byte: the structure is at least 24 bytes, and
+    /// a name that fills it gets no padding.
+    #[test]
+    fn a_rename_buffer_is_never_shorter_than_its_structure() {
+        // ReplaceIfExists, Reserved, and RootDirectory.
+        let fixed = |replace| [&[replace][..], &[0; 15]].concat();
+        for (name, replace, rest) in [
+            ("x", false, &[2, 0, 0, 0, b'x', 0, 0, 0][..]),
+            ("x", true, &[2, 0, 0, 0, b'x', 0, 0, 0]),
+            ("xy", false, &[4, 0, 0, 0, b'x', 0, b'y', 0]),
+            ("xyz", false, &[6, 0, 0, 0, b'x', 0, b'y', 0, b'z', 0]),
+        ] {
+            let expected = [&fixed(u8::from(replace))[..], rest].concat();
+            assert_eq!(build_rename_info_buffer(name, replace), expected, "{name}");
+        }
     }
 
     #[tokio::test]

@@ -159,6 +159,26 @@ async fn a_file_is_written_flushed_and_then_renamed_through_its_own_handle() {
     }
 }
 
+/// Windows refuses a rename buffer under 24 bytes, so a one-character name at
+/// the share's root is padded, and its length says so.
+#[tokio::test]
+async fn a_final_name_of_one_character_is_padded() {
+    let mock = Arc::new(MockTransport::new());
+    let mut conn = setup_connection(&mock);
+    mock.queue_response(written());
+    mock.queue_response(removal(build_set_info_response(), build_close_response()));
+
+    tree()
+        .write_file_then_rename(&mut conn, "tmp", "x", b"abc")
+        .await
+        .unwrap();
+
+    let sent = sent(&mock);
+    let rename = SetInfoRequest::unpack(&mut ReadCursor::new(&sent[1][0].1)).unwrap();
+    assert_eq!(rename.buffer.len(), 24);
+    assert_eq!(rename.buffer[16..], [2, 0, 0, 0, b'x', 0, 0, 0]);
+}
+
 /// The rename may only go out once the bytes are safe: what follows a failure
 /// is the removal.
 #[tokio::test]

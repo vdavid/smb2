@@ -10095,6 +10095,55 @@ async fn write_then_rename_works_on_every_server() {
     }
 }
 
+/// The shortest names, at the share's root (where the padding of the rename
+/// buffer shows) and in a folder: files both ways, replacing too, and folders.
+#[tokio::test]
+#[ignore]
+async fn renames_to_the_shortest_names_work_on_every_server() {
+    let _ = env_logger::try_init();
+    for server in SMALL_WRITE_SERVERS {
+        let (mut client, mut tree, dir) = small_write_scratch(server, "short").await;
+        for prefix in [String::new(), format!("{dir}/")] {
+            for name in ["q", "qz", "qzk"] {
+                let what = format!("{}: {prefix}{name}", server.0);
+                let (from, to) = (format!("{dir}/from.tmp"), format!("{prefix}{name}"));
+                let _ = client.delete_file(&tree, &to).await;
+
+                client
+                    .write_file_then_rename(&tree, &from, &to, b"one")
+                    .await
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                assert_eq!(
+                    client.read_file_pipelined(&mut tree, &to).await.unwrap(),
+                    b"one"
+                );
+
+                client.write_file(&tree, &from, b"two").await.unwrap();
+                let replace = RenameOptions::new().replace_if_exists(true);
+                client
+                    .rename_with(&tree, &from, &to, replace)
+                    .await
+                    .unwrap_or_else(|e| panic!("{what}, replacing: {e:?}"));
+                assert_eq!(
+                    client.read_file_pipelined(&mut tree, &to).await.unwrap(),
+                    b"two"
+                );
+                client.delete_file(&tree, &to).await.unwrap();
+
+                client.create_directory(&tree, &from).await.unwrap();
+                client
+                    .rename(&tree, &from, &to)
+                    .await
+                    .unwrap_or_else(|e| panic!("{what}, a folder: {e:?}"));
+                assert!(client.stat(&mut tree, &to).await.unwrap().is_directory);
+                client.delete_directory(&tree, &to).await.unwrap();
+            }
+        }
+        assert!(names_in(&mut client, &mut tree, &dir).await.is_empty());
+        client.delete_directory(&tree, &dir).await.unwrap();
+    }
+}
+
 /// What's on the share after each refusal is what the outcome says.
 #[tokio::test]
 #[ignore]
