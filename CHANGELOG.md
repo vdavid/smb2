@@ -7,30 +7,28 @@ The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-Small writes get safer: a failed one says what it left behind, and a new file that couldn't be written is removed again. Some failures come back as a different `Error` variant now, so read **Breaking** if you match on them.
+A new small file that can't be written is removed again, safely, and you can write one under a temporary name and rename it in two round trips. You can also watch how each request goes. If you match on `Error` variants, read **Breaking**.
 
 ### Breaking
 
-- **A small write that fails halfway returns `Error::CompoundWriteFailed { leftover, source }`** ([#75](https://github.com/vdavid/smb2/issues/75)). Before, you got the `Error::Protocol` naming the refused WRITE or FLUSH, or an `Error::InvalidData`; that's the `source` now. It concerns `write_file_compound` and `write_file_compound_exclusive`, and `write_file` and `upload` for data that fits in one frame. A refused CREATE (a taken name, say) and a lost connection come back as before. Code that looks at `kind()`, `status()`, or `is_retryable()` keeps working; code that matches on `Error::Protocol` needs a look.
-- **`write_file_compound_exclusive` removes the new file itself when the write fails.** If your code deletes it by name, stop doing that when `leftover` is `Leftover::Removed`: whatever is at the path by then is someone else's.
-- **A WRITE the server cut short is `Error::ShortWrite { written, sent }`**, where it was `Error::InvalidData`, for small writes (as the `source`) and for every streamed or pipelined one. Its `kind()` is still `InvalidData`.
+- **`write_file_compound_exclusive` removes its new file when the write fails, and says how that went** ([#75](https://github.com/vdavid/smb2/issues/75)). The error is `Error::CompoundWriteFailed { leftover, source }` now, and `source` is the error you got before. What to change: if you delete the file by name after a failure, do it only for `Leftover::Kept`. After `Removed`, whatever is at the path is someone else's, and after `Unknown` it may be. A refused CREATE (a taken name, say) and a connection lost during the write come back as before. A folder where you may add files but not delete them still takes new ones, and a failed one stays there.
+- **A WRITE the server cut short is `Error::ShortWrite { written, sent }`**, where it was `Error::InvalidData`. That goes for every kind of file write, named streams included.
+
+`kind()`, `status()`, and `is_retryable()` answer as before for both, so code that uses only those needs no change.
 
 ### Added
 
-- **`Connection::on_request` tells you how each request went** ([#68](https://github.com/vdavid/smb2/issues/68)): the command, its size and the answer's, how long it waited to go out, how long the answer took, and whether it was answered, timed out, or failed. Use it to draw a graph, or to find out what a server can take and set `Connection::set_write_budget` to match. It only reports; nothing in this crate changes its pace because of it. Without an observer it costs about a nanosecond per request. The new types are `RequestSample`, `RequestOutcome`, and `RequestObserver`, in `smb2::client`.
-- **`Leftover` says whether a failed small write left a file at the path**: `Removed` or `Kept`. A new file is removed through the handle that created it, so the removal can never hit a file someone else put there meanwhile. A write that may have replaced a file never deletes anything. Where you may add files but not delete them, small writes go on working, and a failed one leaves its file.
-
-- **`write_file_then_rename` writes a small file under a temporary name, then renames it to its final one** ([#66](https://github.com/vdavid/smb2/issues/66)), on `SmbClient` and on `Tree`. The final name never holds part of a file, and it takes two round trips, as many as a plain small write. The data is flushed before the rename. Both names must be free: it never replaces a file, and you pick the temporary name.
-- **`Error::WriteThenRenameFailed` says how far that call got**, in a `WriteThenRenameOutcome`: it failed before the rename, the final name is taken, the server refused the rename for another reason, or the rename went unanswered, so you have to look which name the file has. `kind()`, `status()`, and `is_retryable()` answer for the error underneath.
+- **`write_file_then_rename` writes a small file under a temporary name, then renames it** ([#66](https://github.com/vdavid/smb2/issues/66)), on `SmbClient` and `Tree`. The final name never holds part of a file, and it takes two round trips, as many as a plain small write. You pick the temporary name. Both names must be free, since it never replaces a file. When it fails, `Error::WriteThenRenameFailed` says how far it got.
+- **`Connection::on_request` tells you how each request went** ([#68](https://github.com/vdavid/smb2/issues/68)): its size, how long it waited to go out, how long the answer took, and how it ended. Use it for a graph, or to pace uploads with `Connection::set_write_budget`. This crate doesn't act on the numbers itself.
 
 ### Changed
 
-- **The docs of `Connection::set_write_budget` no longer tell you not to use it for pacing.** They now say what it does to an upload's speed, and how to choose a value while transfers run.
-- **The docs of `Connection::set_send_timeout` say that a stuck write can keep the socket open after you drop the connection** ([#79](https://github.com/vdavid/smb2/issues/79)), until that timeout, and how to let go at once with `Connection::mark_dead`. Nothing about it changed.
+- **The docs of `Connection::set_write_budget`** say how to use it for pacing, where they told you not to.
+- **The docs of `Connection::set_send_timeout`** say that a stuck write can keep the socket open for that long after you drop the connection, and how to let go at once ([#79](https://github.com/vdavid/smb2/issues/79)).
 
 ### Notes
 
-- **We tested the new write against Samba 4.15 and 4.20 only.** No Windows server has confirmed it yet.
+- **We tested `write_file_then_rename` against Samba 4.15 and 4.20, and the removal against 4.20 only.** No Windows server or NAS has confirmed either yet.
 
 ## [0.45.4] - 2026-12-27
 

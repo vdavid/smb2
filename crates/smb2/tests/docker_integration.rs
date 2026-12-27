@@ -10175,13 +10175,12 @@ async fn a_full_disk_removes_a_new_file_and_keeps_an_overwritten_one() {
     let path = |name: &str| format!("{dir}/{name}");
     // More than the disk has left, in one WRITE.
     let big = vec![7u8; 900_000];
-    let kept_or_removed = |result: smb2::Result<u64>| match result {
+    // Samba writes what fits and answers with that count, or refuses.
+    let is_full =
+        |e: &Error| matches!(e, Error::ShortWrite { .. }) || e.kind() == ErrorKind::DiskFull;
+    let left_behind = |result: smb2::Result<u64>| match result {
         Err(Error::CompoundWriteFailed { leftover, source }) => {
-            // Samba writes what fits and answers with that count, or refuses.
-            assert!(
-                matches!(*source, Error::ShortWrite { .. }) || source.kind() == ErrorKind::DiskFull,
-                "{source:?}"
-            );
+            assert!(is_full(&source), "{source:?}");
             leftover
         }
         other => panic!("{other:?}"),
@@ -10207,7 +10206,7 @@ async fn a_full_disk_removes_a_new_file_and_keeps_an_overwritten_one() {
     let result = client
         .write_file_compound_exclusive(&tree, &path("new"), &big)
         .await;
-    assert_eq!(kept_or_removed(result), Leftover::Removed);
+    assert_eq!(left_behind(result), Leftover::Removed);
     assert_eq!(
         names_in(&mut client, &mut tree, &dir).await,
         ["filler", "old"]
@@ -10219,7 +10218,7 @@ async fn a_full_disk_removes_a_new_file_and_keeps_an_overwritten_one() {
     {
         Err(Error::WriteThenRenameFailed { outcome, source }) => {
             assert_eq!(outcome, Outcome::BeforeRename);
-            assert_eq!(kept_or_removed(Err(*source)), Leftover::Removed);
+            assert_eq!(left_behind(Err(*source)), Leftover::Removed);
         }
         other => panic!("{other:?}"),
     }
@@ -10228,8 +10227,11 @@ async fn a_full_disk_removes_a_new_file_and_keeps_an_overwritten_one() {
         ["filler", "old"]
     );
 
-    let result = client.write_file_compound(&tree, &path("old"), &big).await;
-    assert_eq!(kept_or_removed(result), Leftover::Kept);
+    let error = client
+        .write_file_compound(&tree, &path("old"), &big)
+        .await
+        .unwrap_err();
+    assert!(is_full(&error), "{error:?}");
     let after = client
         .stat_with_identity(&mut tree, &path("old"))
         .await

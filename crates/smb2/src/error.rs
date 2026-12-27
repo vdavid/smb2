@@ -164,26 +164,32 @@ impl std::fmt::Display for SignatureFailure {
     }
 }
 
-/// Whether a failed small write left its file on the share.
+/// What a failed write of a new file left at the path.
 ///
 /// Returned inside [`Error::CompoundWriteFailed`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Leftover {
-    /// The file this call created is gone again: the server took its delete,
-    /// through the handle that created it. ❌ Don't delete by name after this.
-    /// Whatever is at the path now is someone else's.
+    /// Nothing. The server took the delete of the new file, through the handle
+    /// that created it. ❌ Don't delete by name after this. Whatever is at the
+    /// path now is someone else's.
     Removed,
-    /// A file this call created or emptied was still at the path when its
-    /// handle closed. It can be empty, short, or whole but not flushed.
+    /// The new file: it was still at the path when its handle closed, empty,
+    /// short, or whole but not flushed. From then on it's like any other file,
+    /// so if you delete it by name, do it soon.
     Kept,
+    /// Nobody knows. Mostly, the delete went out and no answer came back, or
+    /// the server took the delete and then refused to close the file. ❌ Don't
+    /// delete by name on this alone: what's at the path may be someone else's.
+    Unknown,
 }
 
 impl std::fmt::Display for Leftover {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Removed => "the new file was removed again",
-            Self::Kept => "an incomplete file may still be there",
+            Self::Kept => "the new file is still there, maybe incomplete",
+            Self::Unknown => "nobody knows if the new file is still there",
         })
     }
 }
@@ -277,26 +283,28 @@ pub enum Error {
         sent: u64,
     },
 
-    /// A small write failed after the server had opened its file: it refused
+    /// Writing a new file failed after the server had created it: it refused
     /// the WRITE or the FLUSH, wrote only part of the data
     /// ([`ShortWrite`](Self::ShortWrite)), or answered the WRITE with
-    /// something unreadable.
+    /// something unreadable. This call then tried to remove the file, and
+    /// `leftover` says how that went.
     ///
-    /// `leftover` says whether a file is left behind. Only a write that had to
-    /// create its file
-    /// ([`write_file_compound_exclusive`](crate::Tree::write_file_compound_exclusive),
-    /// [`write_file_then_rename`](crate::Tree::write_file_then_rename)) removes
-    /// it. One that may have replaced a file never deletes.
+    /// Only the calls that had to create their file return it:
+    /// [`write_file_compound_exclusive`](crate::Tree::write_file_compound_exclusive),
+    /// and [`write_file_then_rename`](crate::Tree::write_file_then_rename) as
+    /// the `source` of its error. The writes that may replace a file never
+    /// delete one, so they return what's `source` here.
     ///
     /// [`kind`](Self::kind), [`status`](Self::status), and
     /// [`is_retryable`](Self::is_retryable) answer for `source`. A refused
-    /// CREATE stays an [`Error::Protocol`], since nothing was opened, and a
-    /// lost connection stays what it is, since nobody knows then what's there.
+    /// CREATE stays an [`Error::Protocol`], since nothing was created. A
+    /// connection lost during the write, or an answer to it that never came,
+    /// stays what it is, and the file may be there or not.
     #[error("the write failed, and {leftover}: {source}")]
     CompoundWriteFailed {
-        /// Whether a file is left at the path.
+        /// What's left at the path.
         leftover: Leftover,
-        /// What went wrong.
+        /// Why the write failed.
         source: Box<Error>,
     },
 

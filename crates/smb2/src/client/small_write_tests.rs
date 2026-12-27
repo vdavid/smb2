@@ -13,8 +13,9 @@ use crate::client::connection::pack_message;
 use crate::client::test_helpers::*;
 use crate::client::tree::FILE_DISPOSITION_INFORMATION;
 use crate::error::Leftover;
+use crate::msg::create::CreateAction;
 use crate::msg::header::{ErrorResponse, Header};
-use crate::transport::MockTransport;
+use crate::transport::{MockTransport, TransportSend};
 use crate::types::TreeId;
 use crate::ErrorKind;
 
@@ -33,6 +34,11 @@ fn tree() -> Tree {
         encrypt_data: false,
         dfs_origin: None,
     }
+}
+
+/// The answer to a CREATE that made a new file.
+fn created() -> Vec<u8> {
+    build_create_response_with_action(FID, 0, CreateAction::FileCreated)
 }
 
 /// An answer carrying only `status`.
@@ -59,11 +65,7 @@ fn unreadable_write() -> Vec<u8> {
 
 /// The answers to CREATE + WRITE + FLUSH when all three worked, for 3 bytes.
 fn written() -> Vec<u8> {
-    build_compound_response_frame(&[
-        build_create_response(FID, 0),
-        build_write_response(3),
-        build_flush_response(),
-    ])
+    build_compound_response_frame(&[created(), build_write_response(3), build_flush_response()])
 }
 
 /// Every request in every frame sent: its command, and its body.
@@ -160,7 +162,6 @@ async fn a_file_is_written_flushed_and_then_renamed_through_its_own_handle() {
 /// is the removal.
 #[tokio::test]
 async fn nothing_is_renamed_unless_the_data_was_written_and_flushed() {
-    let create = || build_create_response(FID, 0);
     let full = NtStatus::DISK_FULL;
     let cases = [
         (
@@ -191,7 +192,7 @@ async fn nothing_is_renamed_unless_the_data_was_written_and_flushed() {
     for (what, write, flush, kind) in cases {
         let mock = Arc::new(MockTransport::new());
         let mut conn = setup_connection(&mock);
-        mock.queue_response(build_compound_response_frame(&[create(), write, flush]));
+        mock.queue_response(build_compound_response_frame(&[created(), write, flush]));
         mock.queue_response(removal(build_set_info_response(), build_close_response()));
 
         let (outcome, source) = failure(write_then_rename(&mut conn).await);
@@ -351,11 +352,7 @@ async fn a_connection_lost_before_the_rename_says_it_never_went_out() {
 async fn short_of_credits(mock: &Arc<MockTransport>, granted: u16) -> Connection {
     let conn = setup_connection(mock);
     conn.set_credits(3);
-    let mut answers = [
-        build_create_response(FID, 0),
-        build_write_response(3),
-        build_flush_response(),
-    ];
+    let mut answers = [created(), build_write_response(3), build_flush_response()];
     for (i, answer) in answers.iter_mut().enumerate() {
         // CreditResponse, MS-SMB2 § 2.2.1.2.
         let credits = if i == 0 { granted } else { 0 };
@@ -436,7 +433,7 @@ fn leftover(result: Result<u64>) -> (Leftover, Error) {
 /// The answers to CREATE + WRITE + FLUSH when the disk was full.
 fn disk_full() -> Vec<u8> {
     build_compound_response_frame(&[
-        build_create_response(FID, 0),
+        created(),
         build_write_error_response(NtStatus::DISK_FULL),
         refused(Command::Flush, NtStatus::DISK_FULL),
     ])
@@ -490,7 +487,7 @@ async fn a_failed_write_removes_only_a_file_it_must_have_created() {
             let mock = Arc::new(MockTransport::new());
             let mut conn = setup_connection(&mock);
             mock.queue_response(build_compound_response_frame(&[
-                build_create_response(FID, 0),
+                created(),
                 write.clone(),
                 flush.clone(),
             ]));
@@ -502,26 +499,16 @@ async fn a_failed_write_removes_only_a_file_it_must_have_created() {
             let error = call.run(&mut conn).await.unwrap_err();
 
             assert_eq!(error.kind(), kind, "{what}, {call:?}: {error}");
-            let (left, source) = leftover(Err(error));
-            if what == "a short WRITE" {
-                assert!(
-                    matches!(
-                        source,
-                        Error::ShortWrite {
-                            written: 2,
-                            sent: 3
-                        }
-                    ),
-                    "{source:?}"
-                );
-            }
             assert_eq!(asked_for_delete(&mock, 0), call == Call::Exclusive);
-            match call {
+            let source = match call {
+                // Nothing to say about the file: it stays, always. So the
+                // error is the plain one that a big write gets too.
                 Call::Replacing => {
-                    assert_eq!(left, Leftover::Kept, "{what}");
                     assert_eq!(commands(&mock), [&FIRST[..], &[Command::Close]], "{what}");
+                    error
                 }
                 Call::Exclusive => {
+                    let (left, source) = leftover(Err(error));
                     assert_eq!(left, Leftover::Removed, "{what}");
                     assert_eq!(commands(&mock), [&FIRST[..], &SECOND[..]], "{what}");
                     let sent = sent(&mock);
@@ -529,36 +516,85 @@ async fn a_failed_write_removes_only_a_file_it_must_have_created() {
                     assert_eq!(set.file_id, FID);
                     assert_eq!(set.file_info_class, FILE_DISPOSITION_INFORMATION);
                     assert_eq!(set.buffer, [1]);
+                    source
                 }
-            }
+            };
+            let short = matches!(
+                source,
+                Error::ShortWrite {
+                    written: 2,
+                    sent: 3
+                }
+            );
+            assert_eq!(short, what == "a short WRITE", "{call:?}: {source:?}");
+            assert!(
+                !matches!(source, Error::CompoundWriteFailed { .. }),
+                "{what}, {call:?}: {source:?}"
+            );
+        }
+    }
+}
+
+/// `FileCreate` can't open a file that was there, but a server that says it
+/// did gets no delete: its word is enough to leave a file alone.
+#[tokio::test]
+async fn a_file_the_server_says_it_found_there_is_never_removed() {
+    for action in [
+        CreateAction::FileOpened,
+        CreateAction::FileOverwritten,
+        CreateAction::FileSuperseded,
+    ] {
+        for renaming in [false, true] {
+            let mock = Arc::new(MockTransport::new());
+            let mut conn = setup_connection(&mock);
+            mock.queue_response(build_compound_response_frame(&[
+                build_create_response_with_action(FID, 0, action),
+                build_write_error_response(NtStatus::DISK_FULL),
+                refused(Command::Flush, NtStatus::DISK_FULL),
+            ]));
+            mock.queue_response(build_close_response());
+
+            let result = if renaming {
+                Err(failure(write_then_rename(&mut conn).await).1)
+            } else {
+                Call::Exclusive.run(&mut conn).await
+            };
+
+            // ❌ Not `Kept`: a caller may delete that by name.
+            assert_eq!(leftover(result).0, Leftover::Unknown, "{action:?}");
+            assert_eq!(commands(&mock), [&FIRST[..], &[Command::Close]]);
         }
     }
 }
 
 #[tokio::test]
-async fn a_refused_removal_says_the_file_is_kept_and_closes_the_handle() {
+async fn a_refused_removal_says_what_it_knows_and_closes_the_handle() {
     let denied = NtStatus::ACCESS_DENIED;
-    for (what, answer, closes_again) in [
+    for (what, answer, left, closes_again) in [
         (
             "a refused SET_INFO that took the CLOSE down",
             removal(
                 refused(Command::SetInfo, denied),
                 build_close_error_response(denied),
             ),
+            Leftover::Kept,
             true,
         ),
         (
             "a refused SET_INFO",
             removal(refused(Command::SetInfo, denied), build_close_response()),
+            Leftover::Kept,
             false,
         ),
-        // What a QNAP with its recycle bin on can answer, keeping the file.
+        // The server had taken the delete. A QNAP with its recycle bin on can
+        // answer this and keep the file, and nothing says the next one does.
         (
             "a refused CLOSE",
             removal(
                 build_set_info_response(),
                 build_close_error_response(NtStatus::UNSUCCESSFUL),
             ),
+            Leftover::Unknown,
             true,
         ),
     ] {
@@ -571,7 +607,7 @@ async fn a_refused_removal_says_the_file_is_kept_and_closes_the_handle() {
         let error = Call::Exclusive.run(&mut conn).await.unwrap_err();
 
         assert_eq!(error.status(), Some(NtStatus::DISK_FULL), "{what}");
-        assert_eq!(leftover(Err(error)).0, Leftover::Kept, "{what}");
+        assert_eq!(leftover(Err(error)).0, left, "{what}");
         let mut expected = vec![FIRST.to_vec(), SECOND.to_vec()];
         if closes_again {
             expected.push(vec![Command::Close]);
@@ -638,7 +674,7 @@ async fn a_handle_the_one_frame_write_already_closed_deletes_nothing() {
     let mut conn = setup_connection(&mock);
     conn.set_one_frame_small_writes(true);
     mock.queue_response(build_compound_response_frame(&[
-        build_create_response(FID, 0),
+        created(),
         build_write_response(2),
         build_flush_response(),
         build_close_response(),
@@ -651,9 +687,43 @@ async fn a_handle_the_one_frame_write_already_closed_deletes_nothing() {
     assert_eq!(mock.sent_count(), 1);
 }
 
-/// Nobody knows then whether the file is there, so nothing claims to.
+/// A refused CLOSE can still have let go of the handle, and then the file id
+/// may already be another open's. Good enough for one more CLOSE, never for a
+/// delete.
 #[tokio::test]
-async fn a_connection_lost_under_the_removal_is_reported_as_that() {
+async fn a_handle_whose_close_was_refused_is_never_deleted_through() {
+    let mock = Arc::new(MockTransport::new());
+    let mut conn = setup_connection(&mock);
+    conn.set_one_frame_small_writes(true);
+    let full = NtStatus::DISK_FULL;
+    mock.queue_response(build_compound_response_frame(&[
+        created(),
+        build_write_error_response(full),
+        refused(Command::Flush, full),
+        build_close_error_response(full),
+    ]));
+    mock.queue_response(build_close_response());
+
+    let (left, _) = leftover(Call::Exclusive.run(&mut conn).await);
+
+    assert_eq!(left, Leftover::Kept);
+    let first = [&FIRST[..], &[Command::Close]].concat();
+    assert_eq!(commands(&mock), [&first[..], &[Command::Close]]);
+}
+
+/// Nobody knows then whether the file is there, and why the write failed is
+/// still worth hearing: the lost connection shows up at the next call.
+#[tokio::test]
+async fn an_unanswered_removal_is_unknown_and_keeps_the_reason() {
+    // Out of time, on a connection that goes on.
+    let mock = Arc::new(MockTransport::new());
+    let mut conn = setup_connection(&mock);
+    conn.set_response_timeout(Some(Duration::from_millis(50)));
+    mock.queue_response(disk_full());
+    let (left, source) = leftover(Call::Exclusive.run(&mut conn).await);
+    assert_eq!(left, Leftover::Unknown);
+    assert_eq!(source.kind(), ErrorKind::DiskFull);
+
     let mock = Arc::new(MockTransport::new());
     let mut conn = setup_connection(&mock);
     mock.queue_response(disk_full());
@@ -663,7 +733,72 @@ async fn a_connection_lost_under_the_removal_is_reported_as_that() {
         mock.close();
     };
     let (result, ()) = tokio::join!(write, hang_up);
-    assert!(matches!(result, Err(Error::Disconnected)), "{result:?}");
+    let (left, source) = leftover(result);
+    assert_eq!(left, Leftover::Unknown);
+    assert_eq!(source.kind(), ErrorKind::DiskFull);
+}
+
+/// How the second frame's send goes wrong.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BadSend {
+    /// The socket takes no more bytes.
+    Stuck,
+    /// The socket is gone.
+    Broken,
+}
+
+/// Sends the first frame, and then never a whole one again.
+struct SecondSendFails(Arc<MockTransport>, BadSend);
+
+#[async_trait::async_trait]
+impl TransportSend for SecondSendFails {
+    async fn send(&self, data: &[u8]) -> Result<()> {
+        match self.1 {
+            _ if self.0.sent_count() == 0 => self.0.send(data).await,
+            BadSend::Stuck => std::future::pending().await,
+            BadSend::Broken => Err(Error::Io(std::io::ErrorKind::BrokenPipe.into())),
+        }
+    }
+}
+
+/// The server never had the whole frame, so it can't have run any of it.
+#[tokio::test]
+async fn a_second_frame_that_never_got_out_whole_changed_nothing() {
+    for bad in [BadSend::Stuck, BadSend::Broken] {
+        for first in [written(), disk_full()] {
+            let mock = Arc::new(MockTransport::new());
+            mock.enable_auto_rewrite_msg_id();
+            let mut conn = Connection::from_transport(
+                Box::new(SecondSendFails(Arc::clone(&mock), bad)),
+                Box::new(Arc::clone(&mock)),
+                "test-server",
+            );
+            conn.set_session_id(crate::types::SessionId(0x1234));
+            conn.set_credits(64);
+            conn.set_send_timeout(Some(Duration::from_millis(50)));
+            mock.queue_response(first.clone());
+
+            let (outcome, source) = failure(write_then_rename(&mut conn).await);
+
+            assert_eq!(outcome, WriteThenRenameOutcome::BeforeRename, "{bad:?}");
+            if first == written() {
+                assert_eq!(
+                    matches!(source, Error::SendTimeout { .. }),
+                    bad == BadSend::Stuck,
+                    "{source:?}"
+                );
+                assert_eq!(
+                    matches!(source, Error::SendFailed { .. }),
+                    bad == BadSend::Broken,
+                    "{source:?}"
+                );
+            } else {
+                let (left, source) = leftover(Err(source));
+                assert_eq!(left, Leftover::Kept, "{bad:?}");
+                assert_eq!(source.kind(), ErrorKind::DiskFull);
+            }
+        }
+    }
 }
 
 /// Dropped while the removal waits for credits, it hasn't gone out, so the
@@ -683,7 +818,7 @@ async fn a_write_dropped_during_its_removal_leaves_no_handle_open() {
     let mut conn = setup_connection(&mock);
     conn.set_credits(4);
     let mut answers = [
-        build_create_response(FID, 0),
+        created(),
         build_write_error_response(NtStatus::DISK_FULL),
         refused(Command::Flush, NtStatus::DISK_FULL),
     ];
