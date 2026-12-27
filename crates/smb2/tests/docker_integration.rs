@@ -10003,3 +10003,189 @@ async fn noacls_a_share_without_permissions_says_so_and_swallows_a_set() {
     assert!(after.dacl().is_none(), "and changes nothing");
     assert!(!after.grants_same_access_as(&private));
 }
+
+// ── Small files under a temporary name, then renamed ──────────────────
+
+/// `(name, address, account, share)` of the servers a small write has to work
+/// on, small-write quirks included: Samba 4.15 crashes on anything after a
+/// FLUSH, and the 64-credit server funds little at once.
+const SMALL_WRITE_SERVERS: [(&str, &str, &str, &str); 9] = [
+    ("guest", GUEST_ADDR, "", "public"),
+    ("samba415", SAMBA415_ADDR, "", "public"),
+    ("signing", SIGNING_ADDR, "testuser", "private"),
+    ("signing-hmac", SIGNING_HMAC_ADDR, "testuser", "private"),
+    ("encryption", ENCRYPTION_ADDR, "testuser", "private"),
+    ("smallcredits", SMALLCREDITS_ADDR, "", "public"),
+    ("maxread", MAXREAD_ADDR, "", "public"),
+    ("fruit", FRUIT_ADDR, "", "public"),
+    ("acl", ACL_ADDR, "testuser", "acls"),
+];
+
+/// A client on one of [`SMALL_WRITE_SERVERS`], and an empty folder there.
+async fn small_write_scratch(
+    (name, addr, user, share): (&str, &str, &str, &str),
+    test: &str,
+) -> (SmbClient, Tree, String) {
+    let password = if user.is_empty() { "" } else { "testpass" };
+    let mut client = smb2::connect(addr, user, password)
+        .await
+        .unwrap_or_else(|e| panic!("connect to {name} failed: {e}"));
+    let mut tree = client.connect_share(share).await.unwrap();
+    let dir = format!("_test_small_{test}");
+    for file in names_in(&mut client, &mut tree, &dir).await {
+        let _ = client.delete_file(&tree, &format!("{dir}/{file}")).await;
+    }
+    let _ = client.delete_directory(&tree, &dir).await;
+    client.create_directory(&tree, &dir).await.unwrap();
+    (client, tree, dir)
+}
+
+/// The names in `dir`, sorted. None when it isn't there.
+async fn names_in(client: &mut SmbClient, tree: &mut Tree, dir: &str) -> Vec<String> {
+    let mut names: Vec<String> = match client.list_directory(tree, dir).await {
+        Ok(entries) => entries.into_iter().map(|e| e.name).collect(),
+        Err(_) => vec![],
+    };
+    names.retain(|n| n != "." && n != "..");
+    names.sort();
+    names
+}
+
+/// Twenty files on one connection: on Samba 4.15 the crash a FLUSH in the
+/// wrong place causes comes a moment later, so one file wouldn't notice.
+#[tokio::test]
+#[ignore]
+async fn write_then_rename_works_on_every_server() {
+    let _ = env_logger::try_init();
+    for server in SMALL_WRITE_SERVERS {
+        let name = server.0;
+        let (mut client, mut tree, dir) = small_write_scratch(server, "rename").await;
+        let mut expected = Vec::new();
+        for i in 0..20u8 {
+            let to = format!("{dir}/f{i:02}");
+            let data = vec![i; usize::from(i) * 300];
+            let before = client.diagnostics().primary.metrics;
+            let written = client
+                .write_file_then_rename(&tree, &format!("{to}.tmp"), &to, &data)
+                .await
+                .unwrap_or_else(|e| panic!("{name}, file {i}: {e:?}"));
+            let after = client.diagnostics().primary.metrics;
+            assert_eq!(written, data.len() as u64, "{name}");
+            assert_eq!(
+                (
+                    after.compound_requests_sent - before.compound_requests_sent,
+                    after.requests_sent - before.requests_sent
+                ),
+                (2, 5),
+                "{name}: two frames, and no CLOSE of its own"
+            );
+            // The handle is gone: a read would meet a sharing violation if not.
+            assert_eq!(
+                client.read_file_pipelined(&mut tree, &to).await.unwrap(),
+                data
+            );
+            expected.push(format!("f{i:02}"));
+        }
+        assert_eq!(names_in(&mut client, &mut tree, &dir).await, expected);
+        for file in expected {
+            let path = format!("{dir}/{file}");
+            client.delete_file(&tree, &path).await.unwrap();
+        }
+        client.delete_directory(&tree, &dir).await.unwrap();
+    }
+}
+
+/// What's on the share after each refusal is what the outcome says.
+#[tokio::test]
+#[ignore]
+async fn write_then_rename_says_which_name_was_taken_and_touches_neither() {
+    use smb2::{Error, WriteThenRenameOutcome as Outcome};
+    let _ = env_logger::try_init();
+    for server in SMALL_WRITE_SERVERS {
+        let name = server.0;
+        let (mut client, mut tree, dir) = small_write_scratch(server, "taken").await;
+        let (temp, to) = (format!("{dir}/f.tmp"), format!("{dir}/f"));
+        let outcome = |result: smb2::Result<u64>| match result {
+            Err(Error::WriteThenRenameFailed { outcome, source }) => (outcome, source.kind()),
+            other => panic!("{name}: {other:?}"),
+        };
+
+        client.write_file(&tree, &to, b"theirs").await.unwrap();
+        let result = client
+            .write_file_then_rename(&tree, &temp, &to, b"ours")
+            .await;
+        assert_eq!(
+            outcome(result),
+            (Outcome::NameTaken, ErrorKind::AlreadyExists),
+            "{name}"
+        );
+        assert_eq!(
+            client.read_file_pipelined(&mut tree, &to).await.unwrap(),
+            b"theirs"
+        );
+        assert_eq!(
+            client.read_file_pipelined(&mut tree, &temp).await.unwrap(),
+            b"ours"
+        );
+
+        // Now the temporary name is the taken one, and the final one is free.
+        client.delete_file(&tree, &to).await.unwrap();
+        let result = client
+            .write_file_then_rename(&tree, &temp, &to, b"more")
+            .await;
+        assert_eq!(
+            outcome(result),
+            (Outcome::BeforeRename, ErrorKind::AlreadyExists),
+            "{name}"
+        );
+        assert_eq!(
+            client.read_file_pipelined(&mut tree, &temp).await.unwrap(),
+            b"ours"
+        );
+        assert_eq!(names_in(&mut client, &mut tree, &dir).await, ["f.tmp"]);
+
+        // A final name in a folder that isn't there.
+        client.delete_file(&tree, &temp).await.unwrap();
+        let result = client
+            .write_file_then_rename(&tree, &temp, &format!("{dir}/no/f"), b"ours")
+            .await;
+        assert_eq!(
+            outcome(result),
+            (Outcome::RenameRefused, ErrorKind::NotFound),
+            "{name}"
+        );
+        assert_eq!(
+            client.read_file_pipelined(&mut tree, &temp).await.unwrap(),
+            b"ours"
+        );
+        client.delete_file(&tree, &temp).await.unwrap();
+        client.delete_directory(&tree, &dir).await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn dfs_link_write_then_rename_lands_on_the_target() {
+    let _ = env_logger::try_init();
+    let mut client = dfs_client().await;
+    let mut tree = client.connect_share("dfs").await.unwrap();
+    let (temp, to) = ("data/_small_dfs.tmp", "data/_small_dfs");
+    for path in [temp, to] {
+        let _ = client.delete_file(&tree, path).await;
+    }
+
+    client
+        .write_file_then_rename(&tree, temp, to, b"through a link")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        client.read_file(&mut tree, to).await.unwrap(),
+        b"through a link"
+    );
+    assert_eq!(
+        client.stat(&mut tree, temp).await.unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    client.delete_file(&tree, to).await.unwrap();
+}

@@ -5,6 +5,17 @@ All notable changes to smb2 will be documented in this file.
 The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/), and we use
 [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`write_file_then_rename` writes a small file under a temporary name, then renames it to its final one** ([#66](https://github.com/vdavid/smb2/issues/66)), on `SmbClient` and on `Tree`. The final name never holds part of a file, and it takes two round trips, as many as a plain small write. The data is flushed before the rename. Both names must be free: it never replaces a file, and you pick the temporary name.
+- **`Error::WriteThenRenameFailed` says how far that call got**, in a `WriteThenRenameOutcome`: it failed before the rename, the final name is taken, the server refused the rename for another reason, or the rename went unanswered, so you have to look which name the file has. `kind()`, `status()`, and `is_retryable()` answer for the error underneath.
+
+### Notes
+
+- **We tested the new write against Samba 4.15 and 4.20 only.** No Windows server has confirmed it yet.
+
 ## [0.45.4] - 2026-12-27
 
 If your app replaces files (uploads a temp file, then renames it over the original), the new file can now keep the original's permissions. The CLI is unchanged.

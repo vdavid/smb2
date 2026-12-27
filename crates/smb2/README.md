@@ -398,6 +398,8 @@ For when you want to do one thing and get the result:
 - `client.rename(&share, from, to)`: Rename a file
 - `client.rename_with(&share, from, to, RenameOptions::new().replace_if_exists(true))`: Rename over an existing file
   in one step, so a "write a temp, then rename it over" save never leaves the name missing
+- `client.write_file_then_rename(&share, temp, to, data)`: Write a small file under a temporary name and rename it to a
+  free one, in two round trips. The error says how far it got
 - `client.rename_files(&mut share, &renames)`: Batch rename
 - `client.create_directory(&share, path)`: Create a directory
 - `client.delete_directory(&share, path)`: Remove a directory

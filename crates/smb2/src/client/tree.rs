@@ -36,7 +36,6 @@ use crate::msg::tree_connect::{TreeConnectRequest, TreeConnectRequestFlags, Tree
 use crate::msg::tree_disconnect::TreeDisconnectRequest;
 #[cfg(test)]
 use crate::msg::write::WriteRequest;
-use crate::msg::write::{WriteRequestRef, WriteResponse};
 use crate::pack::{FileTime, ReadCursor, Unpack};
 use crate::rt;
 use crate::types::flags::{FileAccessMask, FileAttributes};
@@ -124,7 +123,7 @@ pub(super) fn all_or_first_err(
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 
 /// Create option: the target must not be a directory.
-const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+pub(super) const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 
 /// Create option: open a reparse point itself, not what it points to
 /// (MS-SMB2 § 2.2.13). Without it, the server opens a junction's target and
@@ -148,10 +147,10 @@ pub(super) const FILE_STANDARD_INFORMATION: u8 = 5;
 const FILE_ATTRIBUTE_TAG_INFORMATION: u8 = 35;
 
 /// FileRenameInformation class for SET_INFO (MS-FSCC 2.4.34.2).
-const FILE_RENAME_INFORMATION: u8 = 10;
+pub(super) const FILE_RENAME_INFORMATION: u8 = 10;
 
 /// FileDispositionInformation class for SET_INFO (MS-FSCC 2.4.11).
-const FILE_DISPOSITION_INFORMATION: u8 = 13;
+pub(super) const FILE_DISPOSITION_INFORMATION: u8 = 13;
 
 /// How long a delete whose CLOSE came back `STATUS_UNSUCCESSFUL` waits before
 /// its one retry: room for the delete that won QNAP's recycle-folder race to
@@ -1922,259 +1921,6 @@ impl Tree {
         results
     }
 
-    /// Write a small file: CREATE + WRITE + FLUSH in one compound frame, then
-    /// a standalone CLOSE (2 round trips).
-    ///
-    /// Best for files that fit in MaxWriteSize. For larger files, use
-    /// [`write_file_pipelined`](Self::write_file_pipelined).
-    ///
-    /// The FLUSH ends its chain. A server may refuse an operation that goes
-    /// async anywhere but last in a compound (MS-SMB2 § 3.3.5.2.7), a FLUSH
-    /// is the one that does, and on Samba up to 4.15 that refusal also crashes
-    /// the server's connection process. The data is flushed when this
-    /// returns, and a refused FLUSH is an error (after the handle is closed).
-    /// So is a server that writes only part of `data` ([`Error::InvalidData`]),
-    /// which leaves a short file behind.
-    ///
-    /// With [`Connection::set_one_frame_small_writes`] the CLOSE rides in the
-    /// same frame after the FLUSH (1 round trip), for a server known to take
-    /// that. Whatever that chain leaves open still gets a standalone CLOSE.
-    ///
-    /// Dropping the future after the first frame doesn't leave the handle open:
-    /// a CLOSE goes out once the server has answered the frame. The file itself
-    /// stays, whole or not. The one exception is a drop while the standalone
-    /// CLOSE is still waiting to be sent (no credit on hand, say): it isn't sent
-    /// again, and the handle stays open until the session ends.
-    ///
-    /// Creates the file, or REPLACES whatever holds the name (`FileOverwriteIf`).
-    /// When the name must be new, use
-    /// [`write_file_compound_exclusive`](Self::write_file_compound_exclusive).
-    pub async fn write_file_compound(
-        &self,
-        conn: &mut Connection,
-        path: &str,
-        data: &[u8],
-    ) -> Result<u64> {
-        let conn = &mut self.pinned_conn(conn);
-        self.write_file_compound_with_disposition(
-            conn,
-            path,
-            data,
-            CreateDisposition::FileOverwriteIf,
-        )
-        .await
-    }
-
-    /// Write a small NEW file: CREATE + WRITE + FLUSH in one compound frame,
-    /// then a standalone CLOSE.
-    ///
-    /// The same write as
-    /// [`write_file_compound`](Self::write_file_compound), with the CREATE
-    /// asking for a new file (`FileCreate`): if the name already exists, the
-    /// server refuses with `STATUS_OBJECT_NAME_COLLISION`, which surfaces as
-    /// [`crate::ErrorKind::AlreadyExists`], and leaves the existing file
-    /// untouched. The server decides it atomically, so a file another writer
-    /// put at the name after the caller last looked is refused too, never
-    /// replaced.
-    ///
-    /// The refusal is an [`Error::Protocol`] naming [`Command::Create`], so a
-    /// caller can tell that nothing was opened or written, and there is nothing
-    /// of its own to clean up at that name.
-    pub async fn write_file_compound_exclusive(
-        &self,
-        conn: &mut Connection,
-        path: &str,
-        data: &[u8],
-    ) -> Result<u64> {
-        let conn = &mut self.pinned_conn(conn);
-        self.write_file_compound_with_disposition(conn, path, data, CreateDisposition::FileCreate)
-            .await
-    }
-
-    /// Shared body of [`write_file_compound`](Self::write_file_compound)
-    /// (`FileOverwriteIf`) and
-    /// [`write_file_compound_exclusive`](Self::write_file_compound_exclusive)
-    /// (`FileCreate`). Private so the disposition stays a strict allow-list.
-    async fn write_file_compound_with_disposition(
-        &self,
-        conn: &mut Connection,
-        path: &str,
-        data: &[u8],
-        create_disposition: CreateDisposition,
-    ) -> Result<u64> {
-        let conn = &mut self.pinned_conn(conn);
-        // The CLOSE carries the handle the CREATE opens, so both go out pinned
-        // to the session it opens in (pinned before the CREATE).
-        let conn = &mut conn.pinned_to_session();
-        let normalized = self.format_path(path);
-        trace!(
-            "tree: write_file_compound path={:?}, len={}, disposition={:?}",
-            path,
-            data.len(),
-            create_disposition
-        );
-
-        // Build CREATE request (write access, the caller's disposition).
-        let create_req = CreateRequest {
-            requested_oplock_level: OplockLevel::None,
-            impersonation_level: ImpersonationLevel::Impersonation,
-            desired_access: FileAccessMask::new(
-                FileAccessMask::FILE_WRITE_DATA
-                    | FileAccessMask::FILE_WRITE_ATTRIBUTES
-                    | FileAccessMask::SYNCHRONIZE,
-            ),
-            file_attributes: FileAttributes::NORMAL,
-            share_access: ShareAccess(0),
-            create_disposition,
-            create_options: FILE_NON_DIRECTORY_FILE,
-            name: normalized.clone(),
-            create_contexts: vec![],
-        };
-
-        // Build WRITE request with sentinel FileId.
-        // DataOffset = Header::SIZE (64) + WriteRequest fixed body (48) = 0x70.
-        let write_credit_charge = credits::charge_for_payload(data.len() as u64);
-        let write_req = WriteRequestRef {
-            data_offset: 0x70,
-            offset: 0,
-            file_id: FileId::SENTINEL,
-            channel: 0,
-            remaining_bytes: 0,
-            write_channel_info_offset: 0,
-            write_channel_info_length: 0,
-            flags: 0,
-            data,
-        };
-
-        let flush_req = FlushRequest {
-            file_id: FileId::SENTINEL,
-        };
-
-        let close_req = CloseRequest {
-            flags: 0,
-            file_id: FileId::SENTINEL,
-        };
-
-        // ❌ By default nothing may follow the FLUSH: it's the op that goes
-        // async, and only the last op in a chain may (AGENTS.md pitfall 33).
-        // The CLOSE rides along only when the caller vouched for the server.
-        let ops = [
-            CompoundOp {
-                command: Command::Create,
-                body: &create_req,
-                tree_id: Some(self.tree_id),
-                credit_charge: CreditCharge(1),
-            },
-            CompoundOp {
-                command: Command::Write,
-                body: &write_req,
-                tree_id: Some(self.tree_id),
-                credit_charge: CreditCharge(write_credit_charge),
-            },
-            CompoundOp {
-                command: Command::Flush,
-                body: &flush_req,
-                tree_id: Some(self.tree_id),
-                credit_charge: CreditCharge(1),
-            },
-            CompoundOp {
-                command: Command::Close,
-                body: &close_req,
-                tree_id: Some(self.tree_id),
-                credit_charge: CreditCharge(1),
-            },
-        ];
-        let ops = if conn.one_frame_small_writes() {
-            &ops[..]
-        } else {
-            &ops[..3]
-        };
-
-        let responses = all_or_first_err(conn.execute_compound(ops).await?, ops.len())?;
-
-        let create_header = &responses[0].header;
-        let create_body = &responses[0].body;
-        let write_header = &responses[1].header;
-        let write_body = &responses[1].body;
-        let flush_header = &responses[2].header;
-        // A CLOSE in the chain that didn't succeed left the handle open (a
-        // server fails it along with a refused WRITE or FLUSH).
-        let closed_in_chain = responses
-            .get(3)
-            .is_some_and(|close| close.header.status == NtStatus::SUCCESS);
-
-        // Check CREATE response.
-        if create_header.status != NtStatus::SUCCESS {
-            // CREATE failed -- the rest fail too (cascaded). No handle to clean up.
-            return Err(Error::Protocol {
-                status: create_header.status,
-                command: Command::Create,
-            });
-        }
-
-        let mut cursor = ReadCursor::new(create_body);
-        let create_resp = CreateResponse::unpack(&mut cursor)?;
-        let file_id = create_resp.file_id;
-        // So a WRITE answer that doesn't parse can't leave the handle open.
-        let open =
-            (!closed_in_chain).then(|| OpenHandle::new(self, conn, file_id, "write_file_compound"));
-
-        // Check WRITE response.
-        if write_header.status != NtStatus::SUCCESS {
-            if let Some(open) = open {
-                debug!(
-                    "tree: compound WRITE failed ({:?}), issuing standalone CLOSE",
-                    write_header.status
-                );
-                let _ = open.close(self, conn).await;
-            }
-            return Err(Error::Protocol {
-                status: write_header.status,
-                command: Command::Write,
-            });
-        }
-
-        let mut cursor = ReadCursor::new(write_body);
-        let write_resp = WriteResponse::unpack(&mut cursor)?;
-        // A server that wrote less than it was sent leaves a short file, so it's
-        // refused like `WritePipe::land` does, whatever the FLUSH says.
-        if u64::from(write_resp.count) < data.len() as u64 {
-            if let Some(open) = open {
-                let _ = open.close(self, conn).await;
-            }
-            return Err(Error::invalid_data(format!(
-                "the server wrote {} of the {} bytes a WRITE sent",
-                write_resp.count,
-                data.len()
-            )));
-        }
-        let bytes_written = u64::from(write_resp.count);
-
-        if flush_header.status != NtStatus::SUCCESS {
-            // Nothing vouches for the data, so the write isn't done. The
-            // handle still has to go.
-            if let Some(open) = open {
-                let _ = open.close(self, conn).await;
-            }
-            return Err(Error::Protocol {
-                status: flush_header.status,
-                command: Command::Flush,
-            });
-        }
-        if let Some(open) = open {
-            if let Err(e) = open.close(self, conn).await {
-                // Written and flushed; the handle goes with the session at worst.
-                debug!("tree: CLOSE after the compound write failed: {e} (data already flushed)");
-            }
-        }
-
-        debug!(
-            "tree: write_file_compound done, wrote {} bytes",
-            bytes_written
-        );
-        Ok(bytes_written)
-    }
-
     /// Write data to a file (create or overwrite).
     ///
     /// For data within [`Connection::compound_write_limit`], uses
@@ -3851,6 +3597,17 @@ impl OpenHandle {
         self.file_id
     }
 
+    /// Whether dropping it would still send a CLOSE.
+    pub(crate) fn is_open(&self) -> bool {
+        self.armed
+    }
+
+    /// A CLOSE for it is on its way (or was already answered) in a compound,
+    /// so nothing more may be sent.
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+
     /// The call's own CLOSE. Disarmed on the first poll, before anything is
     /// sent, so dropping this future sends nothing more either way.
     pub(crate) async fn close(mut self, tree: &Tree, conn: &mut Connection) -> Result<()> {
@@ -3941,7 +3698,7 @@ pub(crate) fn close_outcome(frame: &Frame) -> Result<()> {
 }
 
 /// Build a FILE_RENAME_INFORMATION_TYPE_2 buffer (MS-FSCC 2.4.42.2).
-fn build_rename_info_buffer(new_name: &str, replace_if_exists: bool) -> Vec<u8> {
+pub(super) fn build_rename_info_buffer(new_name: &str, replace_if_exists: bool) -> Vec<u8> {
     let name_u16 = crate::name::to_utf16(new_name);
     let name_byte_len = name_u16.len() * 2;
 
@@ -3961,7 +3718,7 @@ fn build_rename_info_buffer(new_name: &str, replace_if_exists: bool) -> Vec<u8> 
 /// `/` is the separator, `\` is a name character, and any character SMB2
 /// refuses is mapped into the private-use area per component. See
 /// [`crate::name`] for the table and why the mapping is unconditional.
-fn normalize_path(path: &str) -> String {
+pub(super) fn normalize_path(path: &str) -> String {
     crate::name::encode_path(path)
 }
 

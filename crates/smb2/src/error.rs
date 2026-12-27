@@ -164,6 +164,46 @@ impl std::fmt::Display for SignatureFailure {
     }
 }
 
+/// How far a failed write-then-rename got.
+///
+/// Returned inside [`Error::WriteThenRenameFailed`] by
+/// [`Tree::write_file_then_rename`](crate::Tree::write_file_then_rename). It
+/// says what's under the two names, so a caller knows what to clean up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WriteThenRenameOutcome {
+    /// The rename didn't happen: the server never got it. This call put
+    /// nothing under the final name.
+    ///
+    /// The temporary file may be there. The error's `source` says more: an
+    /// [`Error::Protocol`] naming [`Command::Create`] means this call never
+    /// made one, so a file at the temporary name is someone else's.
+    BeforeRename,
+    /// The server refused the rename because the final name is taken, and left
+    /// what holds it alone. The temporary file is there, with all of the data,
+    /// flushed: rename it to another name, or delete it.
+    NameTaken,
+    /// The server refused the rename for another reason, which the error's
+    /// `source` has. This call put nothing under the final name, and the
+    /// temporary file is there, with all of the data, flushed.
+    RenameRefused,
+    /// The rename went out and no answer to it came back that can be trusted,
+    /// so the data is under one of the two names, whole and flushed. Look at
+    /// the share to find out which.
+    RenameUnanswered,
+}
+
+impl std::fmt::Display for WriteThenRenameOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::BeforeRename => "failed before the rename",
+            Self::NameTaken => "the final name is taken",
+            Self::RenameRefused => "the server refused the rename",
+            Self::RenameUnanswered => "the rename went unanswered, so it may have happened",
+        })
+    }
+}
+
 /// Top-level error type for SMB2 operations.
 ///
 /// `#[non_exhaustive]`: new variants appear as the crate learns to tell more
@@ -194,6 +234,23 @@ pub enum Error {
     NamedStreamsUnsupported {
         /// The path whose stream the server refused, as the caller gave it.
         path: String,
+    },
+
+    /// [`Tree::write_file_then_rename`](crate::Tree::write_file_then_rename)
+    /// failed. `outcome` says how far it got, and `source` why.
+    ///
+    /// [`kind`](Self::kind), [`status`](Self::status), and
+    /// [`is_retryable`](Self::is_retryable) answer for `source`. ❗ A taken
+    /// name is [`ErrorKind::AlreadyExists`] for either name: `outcome` is
+    /// [`NameTaken`](WriteThenRenameOutcome::NameTaken) for the final one, and
+    /// [`BeforeRename`](WriteThenRenameOutcome::BeforeRename) for the
+    /// temporary one.
+    #[error("couldn't write the file and rename it ({outcome}): {source}")]
+    WriteThenRenameFailed {
+        /// How far it got.
+        outcome: WriteThenRenameOutcome,
+        /// What went wrong.
+        source: Box<Error>,
     },
 
     /// The data is malformed or does not match the expected format.
@@ -854,6 +911,9 @@ impl Error {
     /// whole of that request, so it can't have run. A call that sends several
     /// requests may have had earlier ones run, though.
     pub fn is_retryable(&self) -> bool {
+        if let Error::WriteThenRenameFailed { source, .. } = self {
+            return source.is_retryable();
+        }
         matches!(
             self,
             Error::Timeout
@@ -879,10 +939,12 @@ impl Error {
         )
     }
 
-    /// Returns the NTSTATUS code if this is a protocol error.
+    /// Returns the NTSTATUS code if this is a protocol error, or wraps one the
+    /// way [`Error::WriteThenRenameFailed`] does.
     pub fn status(&self) -> Option<NtStatus> {
         match self {
             Error::Protocol { status, .. } => Some(*status),
+            Error::WriteThenRenameFailed { source, .. } => source.status(),
             _ => None,
         }
     }
@@ -1063,6 +1125,7 @@ impl Error {
             Error::NamedStreamsUnsupported { .. } | Error::StreamDeleteIgnored { .. } => {
                 ErrorKind::Unsupported
             }
+            Error::WriteThenRenameFailed { source, .. } => source.kind(),
             Error::InvalidData { .. } => ErrorKind::InvalidData,
             Error::Auth { .. } => ErrorKind::AuthRequired,
             Error::SignatureInvalid { .. } => ErrorKind::SignatureInvalid,

@@ -97,6 +97,7 @@ pub mod __bench {
 // Error types
 pub use error::{
     DurableLoss, Error, ErrorKind, FileChange, Result, ResumeRefusal, SignatureFailure,
+    WriteThenRenameOutcome,
 };
 
 /// Filename mapping for characters SMB2 does not allow on the wire.

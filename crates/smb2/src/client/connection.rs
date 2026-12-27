@@ -2840,11 +2840,26 @@ impl Inner {
         command: Command,
         credits: CreditReservation,
     ) -> Result<()> {
+        self.send_and_count_then(queue, bytes, command, credits, || ())
+            .await
+    }
+
+    /// [`send_and_count`](Self::send_and_count), calling `on_queued` once the
+    /// frame is in the queue, with no await in between.
+    async fn send_and_count_then(
+        self: &Arc<Self>,
+        queue: &WriteQueue,
+        bytes: Vec<u8>,
+        command: Command,
+        credits: CreditReservation,
+        on_queued: impl FnOnce() + Send,
+    ) -> Result<()> {
         let (job, frame) = self.write_job(queue, bytes, command);
         if queue.send(job).await.is_err() {
             // The writer task is gone, so the connection is dead.
             return Err(Error::Disconnected);
         }
+        on_queued();
         let spent = credits.spend();
         let sent = frame.settle().await;
         if sent.is_err() {
@@ -5549,11 +5564,27 @@ impl Connection {
     ///   a later READ fail — so callers typically match on each inner
     ///   result individually.
     pub async fn execute_compound(&self, ops: &[CompoundOp<'_>]) -> Result<Vec<Result<Frame>>> {
+        self.execute_compound_then(ops, || ()).await
+    }
+
+    /// [`execute_compound`](Self::execute_compound), calling `on_queued` at the
+    /// moment the frame goes into the writer's queue.
+    ///
+    /// Nothing awaits between the two, so a caller whose chain carries the
+    /// CLOSE of a handle it holds learns exactly when that CLOSE stops being
+    /// its own to send: a future dropped before the call still owes one, and
+    /// one dropped after must not send a second. After an error, an
+    /// `on_queued` that never ran proves the server got none of it.
+    pub(crate) async fn execute_compound_then(
+        &self,
+        ops: &[CompoundOp<'_>],
+        on_queued: impl FnOnce() + Send,
+    ) -> Result<Vec<Result<Frame>>> {
         self.inner
             .metrics
             .compound_requests_sent
             .fetch_add(1, Ordering::Relaxed);
-        let result = self.execute_compound_inner(ops).await;
+        let result = self.execute_compound_inner(ops, on_queued).await;
         if result.is_err() {
             self.inner
                 .metrics
@@ -5563,7 +5594,11 @@ impl Connection {
         result
     }
 
-    async fn execute_compound_inner(&self, ops: &[CompoundOp<'_>]) -> Result<Vec<Result<Frame>>> {
+    async fn execute_compound_inner(
+        &self,
+        ops: &[CompoundOp<'_>],
+        on_queued: impl FnOnce() + Send,
+    ) -> Result<Vec<Result<Frame>>> {
         if ops.is_empty() {
             return Err(Error::invalid_data(
                 "compound request must have at least one operation",
@@ -5688,14 +5723,14 @@ impl Connection {
             match self.encrypt_frame(compound_buf) {
                 Ok(enc) => {
                     self.inner
-                        .send_and_count(&queue, enc, ops[0].command, reservation)
+                        .send_and_count_then(&queue, enc, ops[0].command, reservation, on_queued)
                         .await
                 }
                 Err(e) => return Err(e),
             }
         } else {
             self.inner
-                .send_and_count(&queue, compound_buf, ops[0].command, reservation)
+                .send_and_count_then(&queue, compound_buf, ops[0].command, reservation, on_queued)
                 .await
         };
         send_result?;

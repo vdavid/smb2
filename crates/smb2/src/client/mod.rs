@@ -34,6 +34,7 @@ mod resume_tests;
 pub mod security;
 pub mod session;
 pub mod shares;
+pub(crate) mod small_write;
 #[cfg(all(test, feature = "smol"))]
 mod smol_runtime_tests;
 #[cfg(test)]
@@ -1426,6 +1427,66 @@ impl SmbClient {
         }
     }
 
+    /// [`beside_tree`](Self::beside_tree) for a call with a second path, `to`,
+    /// that a file moves to.
+    ///
+    /// Two steps behind a link: following it says where `from` lives, and the
+    /// destination, which SET_INFO takes share-relative with no DFS prefix,
+    /// needs the same link to move along with it. So `op` runs right away only
+    /// on the caller's own tree. On a link's target, the path is handed back
+    /// first, and `op` runs once both paths are known.
+    async fn beside_tree_moving<T, F, Fut>(
+        &mut self,
+        tree: &Tree,
+        from: &str,
+        to: &str,
+        mut op: F,
+    ) -> Result<T>
+    where
+        F: FnMut(Connection, Tree, String, String) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        enum Step<T> {
+            Done(T),
+            OnTarget(String),
+        }
+        let mut first = |conn: Connection, on: Tree, path: String| {
+            let on_caller_tree = (on.tree_id, &on.server) == (tree.tree_id, &tree.server);
+            let step = if on_caller_tree {
+                Ok(op(conn, on, path, to.to_string()))
+            } else {
+                Err(path)
+            };
+            async move {
+                match step {
+                    Ok(done) => done.await.map(Step::Done),
+                    Err(path) => Ok(Step::OnTarget(path)),
+                }
+            }
+        };
+        let followed = self.follow_dfs_link(tree, from, &mut first).await;
+        let (remaining, link) = match (followed.result, followed.moved_to) {
+            (Ok(Step::Done(value)), _) => return Ok(value),
+            (Ok(Step::OnTarget(remaining)), Some(link)) => (remaining, link),
+            (Ok(Step::OnTarget(_)), None) => {
+                return Err(Error::invalid_data("DFS: a move lost its link"))
+            }
+            (Err(e), moved_to) => return Err(self.link_loss(tree, from, moved_to.as_ref(), e)),
+        };
+        // A destination outside the link is a move between shares, which no
+        // single SMB rename can do: the server's own answer stands.
+        let Some(target_to) = link.target_path(to) else {
+            return Err(Error::Protocol {
+                status: NtStatus::PATH_NOT_COVERED,
+                command: crate::types::Command::Create,
+            });
+        };
+        let conn = self.connections.for_tree(&link.tree)?.clone();
+        op(conn, link.tree.clone(), remaining, target_to)
+            .await
+            .map_err(|e| self.link_loss(tree, from, Some(&link), e))
+    }
+
     /// [`beside_tree`](Self::beside_tree) for the calls that also run again after
     /// reviving a dead session: the reads, listings, and `stat`, whose retry
     /// can't change what was asked for (see [`ClientConfig::auto_reconnect`]).
@@ -1467,6 +1528,10 @@ impl SmbClient {
     /// so it's where a link is reported, and it's what makes the retry safe
     /// for the streamed calls: they all open before they read their source.
     fn is_dfs_link(&self, err: &Error) -> bool {
+        let err = match err {
+            Error::WriteThenRenameFailed { source, .. } => source,
+            err => err,
+        };
         self.config.dfs_enabled
             && matches!(
                 err,
@@ -1588,6 +1653,14 @@ impl SmbClient {
     /// connection go, so the next call through the link dials afresh.
     fn link_loss(&mut self, tree: &Tree, path: &str, moved_to: Option<&Link>, err: Error) -> Error {
         use crate::ErrorKind;
+        // How far it got stays the first thing the error says.
+        let err = match err {
+            Error::WriteThenRenameFailed { outcome, source } => {
+                let source = Box::new(self.link_loss(tree, path, moved_to, *source));
+                return Error::WriteThenRenameFailed { outcome, source };
+            }
+            err => err,
+        };
         if !matches!(
             err.kind(),
             ErrorKind::ConnectionLost | ErrorKind::SessionExpired
@@ -1977,6 +2050,35 @@ impl SmbClient {
         .map(|(done, _)| done)
     }
 
+    /// Write a small file under a temporary name, then rename it to its final
+    /// one, so the final name never holds part of a file. Both names must be
+    /// free. See [`Tree::write_file_then_rename`] for the example, and for what
+    /// each failure leaves on the share.
+    ///
+    /// Behind a DFS link, both names have to sit inside the same link folder,
+    /// as for [`rename`](Self::rename). If they don't, nothing is written.
+    pub async fn write_file_then_rename(
+        &mut self,
+        tree: &Tree,
+        temp: &str,
+        to: &str,
+        data: &[u8],
+    ) -> Result<u64> {
+        self.beside_tree_moving(tree, temp, to, |mut conn, tree, temp, to| async move {
+            tree.write_file_then_rename(&mut conn, &temp, &to, data)
+                .await
+        })
+        .await
+        .map_err(|e| match e {
+            Error::WriteThenRenameFailed { .. } => e,
+            // It never got as far as the tree's own call.
+            e => Error::WriteThenRenameFailed {
+                outcome: crate::WriteThenRenameOutcome::BeforeRename,
+                source: Box::new(e),
+            },
+        })
+    }
+
     /// Write data to a file using pipelined I/O (faster for large files).
     pub async fn write_file_pipelined(
         &mut self,
@@ -2154,47 +2256,10 @@ impl SmbClient {
         to: &str,
         options: RenameOptions,
     ) -> Result<()> {
-        // Two steps behind a link: following it says where `from` lives, and
-        // the rename's destination, which SET_INFO takes share-relative with
-        // no DFS prefix, needs the same link to move along with it. So the
-        // op renames only on the caller's own tree, and on a link's target
-        // hands the path back for the rename below.
-        let caller = (tree.tree_id, tree.server.clone());
-        let mut op = |mut conn: Connection, on: Tree, path: String| {
-            let on_caller_tree = (on.tree_id, &on.server) == (caller.0, &caller.1);
-            async move {
-                if !on_caller_tree {
-                    return Ok(Some(path));
-                }
-                on.rename_with(&mut conn, &path, to, options)
-                    .await
-                    .map(|()| None)
-            }
-        };
-        let followed = self.follow_dfs_link(tree, from, &mut op).await;
-        let outcome = match followed.result {
-            Ok(outcome) => outcome,
-            Err(e) => return Err(self.link_loss(tree, from, followed.moved_to.as_ref(), e)),
-        };
-        let (remaining, link) = match (outcome, followed.moved_to) {
-            (None, _) => return Ok(()),
-            (Some(remaining), Some(link)) => (remaining, link),
-            (Some(_), None) => return Err(Error::invalid_data("DFS: a rename lost its link")),
-        };
-        // A destination outside the link is a move between shares, which no
-        // single SMB rename can do: the server's own answer stands.
-        let Some(target_to) = link.target_path(to) else {
-            return Err(Error::Protocol {
-                status: NtStatus::PATH_NOT_COVERED,
-                command: crate::types::Command::Create,
-            });
-        };
-        let mut conn = self.connections.for_tree(&link.tree)?.clone();
-        let renamed = link
-            .tree
-            .rename_with(&mut conn, &remaining, &target_to, options)
-            .await;
-        renamed.map_err(|e| self.link_loss(tree, from, Some(&link), e))
+        self.beside_tree_moving(tree, from, to, |mut conn, tree, from, to| async move {
+            tree.rename_with(&mut conn, &from, &to, options).await
+        })
+        .await
     }
 
     /// Rename multiple files on the given share.
@@ -4022,6 +4087,75 @@ mod tests {
             rename.windows(to.len()).any(|w| w == to.as_slice()),
             "the destination isn't the target's b\\x.txt"
         );
+        mock.assert_fully_consumed();
+    }
+
+    /// The first frame goes to the target only once both names are mapped, so
+    /// the file is never written where it couldn't be renamed.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_then_rename_behind_a_link_runs_on_its_target() {
+        use crate::client::test_helpers::{
+            build_close_response, build_compound_response_frame, build_create_response,
+            build_flush_response, build_set_info_response, build_write_response,
+        };
+        let mock = Arc::new(MockTransport::new());
+        let mut client = make_mock_client(&mock, SessionId(0x77)).await;
+        mock.queue_response(path_not_covered(3));
+        queue_link_referral(&mock);
+        mock.queue_response(build_compound_response_frame(&[
+            build_create_response(
+                FileId {
+                    persistent: 5,
+                    volatile: 5,
+                },
+                0,
+            ),
+            build_write_response(2),
+            build_flush_response(),
+        ]));
+        mock.queue_response(build_compound_response_frame(&[
+            build_set_info_response(),
+            build_close_response(),
+        ]));
+
+        let tree = a_dfs_root_tree();
+        client
+            .write_file_then_rename(&tree, "data/a/x.tmp", "data/b/x", b"hi")
+            .await
+            .expect("both names are inside the link");
+
+        assert_eq!(creates_on(&mock), [Some(TreeId(1)), Some(LINK_TARGET_TREE)]);
+        let rename = mock.sent_messages().last().cloned().expect("the rename");
+        let to: Vec<u8> = "b\\x".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(rename.windows(to.len()).any(|w| w == to.as_slice()));
+        mock.assert_fully_consumed();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_then_rename_out_of_a_link_writes_nothing() {
+        let mock = Arc::new(MockTransport::new());
+        let mut client = make_mock_client(&mock, SessionId(0x77)).await;
+        mock.queue_response(path_not_covered(3));
+        queue_link_referral(&mock);
+
+        let tree = a_dfs_root_tree();
+        let error = client
+            .write_file_then_rename(&tree, "data/x.tmp", "x", b"hi")
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                Error::WriteThenRenameFailed {
+                    outcome: crate::WriteThenRenameOutcome::BeforeRename,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(error.status(), Some(NtStatus::PATH_NOT_COVERED));
+        assert_eq!(creates_on(&mock), [Some(TreeId(1))]);
         mock.assert_fully_consumed();
     }
 
