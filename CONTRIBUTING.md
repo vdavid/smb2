@@ -148,6 +148,10 @@ Everything is little-endian on the wire (except the TCP transport framing, which
 
 For non-trivial changes, consider opening an issue first to discuss the approach.
 
+## License
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE), without any additional terms or conditions.
+
 ## Questions?
 
 Open an issue. Happy to chat!
