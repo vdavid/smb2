@@ -7868,6 +7868,17 @@ mod tests {
         mock.queue_response(build_close_response());
     }
 
+    /// Why a small write failed that left its file at the path.
+    fn kept(error: Error) -> Error {
+        match error {
+            Error::CompoundWriteFailed {
+                leftover: crate::Leftover::Kept,
+                source,
+            } => *source,
+            other => panic!("expected a kept leftover, got {other:?}"),
+        }
+    }
+
     /// The FileId of a sent frame that is a CLOSE on its own.
     fn standalone_close(frame: &[u8]) -> FileId {
         let mut cursor = ReadCursor::new(frame);
@@ -7972,6 +7983,7 @@ mod tests {
             .await
             .unwrap_err();
 
+        let err = kept(err);
         assert!(
             matches!(
                 err,
@@ -8105,6 +8117,7 @@ mod tests {
             .await
             .expect_err("data the server couldn't persist must not read as written");
 
+        let err = kept(err);
         assert!(
             matches!(
                 err,
@@ -8187,6 +8200,7 @@ mod tests {
             .await
             .expect_err("a refused WRITE must not read as written");
 
+        let err = kept(err);
         assert!(
             matches!(
                 err,
@@ -8227,6 +8241,7 @@ mod tests {
             .await
             .expect_err("a refused FLUSH must not read as written");
 
+        let err = kept(err);
         assert!(
             matches!(
                 err,

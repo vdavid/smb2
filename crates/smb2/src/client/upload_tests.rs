@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::client::connection::Connection;
-use crate::client::stream::{FileWriter, WriteBehind};
+use crate::client::stream::{FileUpload, FileWriter, WriteBehind};
 use crate::client::test_helpers::{
     build_close_response, build_create_response, build_flush_response, build_write_response,
     setup_connection,
@@ -538,4 +538,35 @@ async fn a_step_by_step_upload_paces_like_a_writer() {
     drop(upload);
     assert_eq!(sent_writes(&mock).len(), 4);
     assert!(conn.upload_rate_hint().is_some());
+}
+
+/// A WRITE cut short ends the upload, and its handle with it.
+#[tokio::test]
+async fn an_upload_the_server_cut_short_closes_its_handle() {
+    let mock = Arc::new(MockTransport::new());
+    mock.queue_response(build_write_response(60));
+    mock.queue_response(build_close_response());
+    let data = [0u8; 100];
+    let tree = std::borrow::Cow::Owned((*test_tree()).clone());
+    let conn = setup_connection(&mock);
+    let mut upload = FileUpload::new(tree, conn, test_file_id(), &data, 65536);
+
+    let err = upload.write_next_chunk().await.unwrap_err();
+
+    assert!(
+        matches!(
+            err,
+            crate::Error::ShortWrite {
+                written: 60,
+                sent: 100
+            }
+        ),
+        "{err:?}"
+    );
+    let commands: Vec<Command> = mock
+        .sent_messages()
+        .iter()
+        .map(|frame| Header::unpack(&mut ReadCursor::new(frame)).unwrap().command)
+        .collect();
+    assert_eq!(commands, [Command::Write, Command::Close]);
 }

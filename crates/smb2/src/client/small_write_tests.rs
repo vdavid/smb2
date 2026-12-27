@@ -11,6 +11,8 @@ use std::time::Duration;
 use super::*;
 use crate::client::connection::pack_message;
 use crate::client::test_helpers::*;
+use crate::client::tree::FILE_DISPOSITION_INFORMATION;
+use crate::error::Leftover;
 use crate::msg::header::{ErrorResponse, Header};
 use crate::transport::MockTransport;
 use crate::types::TreeId;
@@ -154,8 +156,8 @@ async fn a_file_is_written_flushed_and_then_renamed_through_its_own_handle() {
     }
 }
 
-/// The rename may only go out once the bytes are safe, and each failure
-/// before it leaves no handle open.
+/// The rename may only go out once the bytes are safe: what follows a failure
+/// is the removal.
 #[tokio::test]
 async fn nothing_is_renamed_unless_the_data_was_written_and_flushed() {
     let create = || build_create_response(FID, 0);
@@ -190,16 +192,19 @@ async fn nothing_is_renamed_unless_the_data_was_written_and_flushed() {
         let mock = Arc::new(MockTransport::new());
         let mut conn = setup_connection(&mock);
         mock.queue_response(build_compound_response_frame(&[create(), write, flush]));
-        mock.queue_response(build_close_response());
+        mock.queue_response(removal(build_set_info_response(), build_close_response()));
 
         let (outcome, source) = failure(write_then_rename(&mut conn).await);
 
         assert_eq!(outcome, WriteThenRenameOutcome::BeforeRename, "{what}");
+        let info = &sent(&mock)[1][0].1;
+        let info = SetInfoRequest::unpack(&mut ReadCursor::new(info)).unwrap();
+        assert_eq!(info.file_info_class, FILE_DISPOSITION_INFORMATION, "{what}");
         assert_eq!(source.kind(), kind, "{what}: {source}");
         assert_eq!(
             commands(&mock),
-            [&FIRST[..], &[Command::Close]],
-            "{what}: the handle closes and nothing is renamed"
+            [&FIRST[..], &SECOND[..]],
+            "{what}: the file is removed, so nothing is renamed"
         );
     }
 }
@@ -397,4 +402,326 @@ async fn a_dropped_write_then_rename_closes_its_handle_once() {
     assert!(dropped.is_err());
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(commands(&mock), [&FIRST[..], &SECOND[..]]);
+}
+
+// ── What a failed small write leaves behind ───────────────────────────
+
+/// The two calls: the one that may replace a file, and the one that can't.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Call {
+    Replacing,
+    Exclusive,
+}
+
+impl Call {
+    async fn run(self, conn: &mut Connection) -> Result<u64> {
+        match self {
+            Call::Replacing => tree().write_file_compound(conn, "f", b"abc").await,
+            Call::Exclusive => {
+                tree()
+                    .write_file_compound_exclusive(conn, "f", b"abc")
+                    .await
+            }
+        }
+    }
+}
+
+fn leftover(result: Result<u64>) -> (Leftover, Error) {
+    match result {
+        Err(Error::CompoundWriteFailed { leftover, source }) => (leftover, *source),
+        other => panic!("expected CompoundWriteFailed, got {other:?}"),
+    }
+}
+
+/// The answers to CREATE + WRITE + FLUSH when the disk was full.
+fn disk_full() -> Vec<u8> {
+    build_compound_response_frame(&[
+        build_create_response(FID, 0),
+        build_write_error_response(NtStatus::DISK_FULL),
+        refused(Command::Flush, NtStatus::DISK_FULL),
+    ])
+}
+
+/// SET_INFO + CLOSE, answered.
+fn removal(set_info: Vec<u8>, close: Vec<u8>) -> Vec<u8> {
+    build_compound_response_frame(&[set_info, close])
+}
+
+fn asked_for_delete(mock: &MockTransport, frame: usize) -> bool {
+    CreateRequest::unpack(&mut ReadCursor::new(&sent(mock)[frame][0].1))
+        .unwrap()
+        .desired_access
+        .contains(FileAccessMask::DELETE)
+}
+
+/// Every way to fail after the CREATE: a file only this call can have made
+/// goes, through its handle, and one it may have replaced stays.
+#[tokio::test]
+async fn a_failed_write_removes_only_a_file_it_must_have_created() {
+    let full = NtStatus::DISK_FULL;
+    let cases = [
+        (
+            "a refused WRITE",
+            build_write_error_response(full),
+            refused(Command::Flush, full),
+            ErrorKind::DiskFull,
+        ),
+        (
+            "a refused FLUSH",
+            build_write_response(3),
+            refused(Command::Flush, full),
+            ErrorKind::DiskFull,
+        ),
+        (
+            "a short WRITE",
+            build_write_response(2),
+            build_flush_response(),
+            ErrorKind::InvalidData,
+        ),
+        (
+            "an unreadable WRITE answer",
+            unreadable_write(),
+            build_flush_response(),
+            ErrorKind::InvalidData,
+        ),
+    ];
+    for (what, write, flush, kind) in cases {
+        for call in [Call::Replacing, Call::Exclusive] {
+            let mock = Arc::new(MockTransport::new());
+            let mut conn = setup_connection(&mock);
+            mock.queue_response(build_compound_response_frame(&[
+                build_create_response(FID, 0),
+                write.clone(),
+                flush.clone(),
+            ]));
+            mock.queue_response(match call {
+                Call::Replacing => build_close_response(),
+                Call::Exclusive => removal(build_set_info_response(), build_close_response()),
+            });
+
+            let error = call.run(&mut conn).await.unwrap_err();
+
+            assert_eq!(error.kind(), kind, "{what}, {call:?}: {error}");
+            let (left, source) = leftover(Err(error));
+            if what == "a short WRITE" {
+                assert!(
+                    matches!(
+                        source,
+                        Error::ShortWrite {
+                            written: 2,
+                            sent: 3
+                        }
+                    ),
+                    "{source:?}"
+                );
+            }
+            assert_eq!(asked_for_delete(&mock, 0), call == Call::Exclusive);
+            match call {
+                Call::Replacing => {
+                    assert_eq!(left, Leftover::Kept, "{what}");
+                    assert_eq!(commands(&mock), [&FIRST[..], &[Command::Close]], "{what}");
+                }
+                Call::Exclusive => {
+                    assert_eq!(left, Leftover::Removed, "{what}");
+                    assert_eq!(commands(&mock), [&FIRST[..], &SECOND[..]], "{what}");
+                    let sent = sent(&mock);
+                    let set = SetInfoRequest::unpack(&mut ReadCursor::new(&sent[1][0].1)).unwrap();
+                    assert_eq!(set.file_id, FID);
+                    assert_eq!(set.file_info_class, FILE_DISPOSITION_INFORMATION);
+                    assert_eq!(set.buffer, [1]);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refused_removal_says_the_file_is_kept_and_closes_the_handle() {
+    let denied = NtStatus::ACCESS_DENIED;
+    for (what, answer, closes_again) in [
+        (
+            "a refused SET_INFO that took the CLOSE down",
+            removal(
+                refused(Command::SetInfo, denied),
+                build_close_error_response(denied),
+            ),
+            true,
+        ),
+        (
+            "a refused SET_INFO",
+            removal(refused(Command::SetInfo, denied), build_close_response()),
+            false,
+        ),
+        // What a QNAP with its recycle bin on can answer, keeping the file.
+        (
+            "a refused CLOSE",
+            removal(
+                build_set_info_response(),
+                build_close_error_response(NtStatus::UNSUCCESSFUL),
+            ),
+            true,
+        ),
+    ] {
+        let mock = Arc::new(MockTransport::new());
+        let mut conn = setup_connection(&mock);
+        mock.queue_response(disk_full());
+        mock.queue_response(answer);
+        mock.queue_response(build_close_response());
+
+        let error = Call::Exclusive.run(&mut conn).await.unwrap_err();
+
+        assert_eq!(error.status(), Some(NtStatus::DISK_FULL), "{what}");
+        assert_eq!(leftover(Err(error)).0, Leftover::Kept, "{what}");
+        let mut expected = vec![FIRST.to_vec(), SECOND.to_vec()];
+        if closes_again {
+            expected.push(vec![Command::Close]);
+        }
+        assert_eq!(commands(&mock), expected, "{what}");
+    }
+}
+
+/// A folder may let people add files and not delete them, and a small write
+/// that worked there has to go on working.
+#[tokio::test]
+async fn a_folder_that_refuses_delete_access_still_takes_a_new_file() {
+    let denied = build_compound_response_frame(&[
+        build_create_error_response(NtStatus::ACCESS_DENIED),
+        build_write_error_response(NtStatus::ACCESS_DENIED),
+        refused(Command::Flush, NtStatus::ACCESS_DENIED),
+    ]);
+
+    let mock = Arc::new(MockTransport::new());
+    let mut conn = setup_connection(&mock);
+    mock.queue_response(denied.clone());
+    mock.queue_response(written());
+    mock.queue_response(build_close_response());
+    assert_eq!(Call::Exclusive.run(&mut conn).await.unwrap(), 3);
+    assert_eq!(commands(&mock), [&FIRST[..], &FIRST[..], &[Command::Close]]);
+    assert!(asked_for_delete(&mock, 0));
+    assert!(!asked_for_delete(&mock, 1));
+
+    // Then there's no right to remove what a failure leaves.
+    let mock = Arc::new(MockTransport::new());
+    let mut conn = setup_connection(&mock);
+    mock.queue_response(denied.clone());
+    mock.queue_response(disk_full());
+    mock.queue_response(build_close_response());
+    let (left, source) = leftover(Call::Exclusive.run(&mut conn).await);
+    assert_eq!(left, Leftover::Kept);
+    assert_eq!(source.kind(), ErrorKind::DiskFull);
+    assert_eq!(commands(&mock), [&FIRST[..], &FIRST[..], &[Command::Close]]);
+
+    // No right to write there at all: asked twice, never a third time.
+    let mock = Arc::new(MockTransport::new());
+    let mut conn = setup_connection(&mock);
+    mock.queue_response(denied.clone());
+    mock.queue_response(denied);
+    let error = Call::Exclusive.run(&mut conn).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::Protocol {
+                status: NtStatus::ACCESS_DENIED,
+                command: Command::Create,
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(commands(&mock), [&FIRST[..], &FIRST[..]]);
+}
+
+/// The chain's own CLOSE can beat the failure. There's no handle left to
+/// delete through then, and a delete by name could take someone else's file.
+#[tokio::test]
+async fn a_handle_the_one_frame_write_already_closed_deletes_nothing() {
+    let mock = Arc::new(MockTransport::new());
+    let mut conn = setup_connection(&mock);
+    conn.set_one_frame_small_writes(true);
+    mock.queue_response(build_compound_response_frame(&[
+        build_create_response(FID, 0),
+        build_write_response(2),
+        build_flush_response(),
+        build_close_response(),
+    ]));
+
+    assert_eq!(
+        leftover(Call::Exclusive.run(&mut conn).await).0,
+        Leftover::Kept
+    );
+    assert_eq!(mock.sent_count(), 1);
+}
+
+/// Nobody knows then whether the file is there, so nothing claims to.
+#[tokio::test]
+async fn a_connection_lost_under_the_removal_is_reported_as_that() {
+    let mock = Arc::new(MockTransport::new());
+    let mut conn = setup_connection(&mock);
+    mock.queue_response(disk_full());
+    let write = Call::Exclusive.run(&mut conn);
+    let hang_up = async {
+        wait_until(|| mock.sent_count() == 2).await;
+        mock.close();
+    };
+    let (result, ()) = tokio::join!(write, hang_up);
+    assert!(matches!(result, Err(Error::Disconnected)), "{result:?}");
+}
+
+/// Dropped while the removal waits for credits, it hasn't gone out, so the
+/// handle still needs its CLOSE. Dropped after, the CLOSE is in that frame.
+#[tokio::test]
+async fn a_write_dropped_during_its_removal_leaves_no_handle_open() {
+    let mock = Arc::new(MockTransport::new());
+    let mut conn = setup_connection(&mock);
+    mock.queue_response(disk_full());
+    let dropped =
+        tokio::time::timeout(Duration::from_millis(50), Call::Exclusive.run(&mut conn)).await;
+    assert!(dropped.is_err());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(commands(&mock), [&FIRST[..], &SECOND[..]]);
+
+    let mock = Arc::new(MockTransport::new());
+    let mut conn = setup_connection(&mock);
+    conn.set_credits(4);
+    let mut answers = [
+        build_create_response(FID, 0),
+        build_write_error_response(NtStatus::DISK_FULL),
+        refused(Command::Flush, NtStatus::DISK_FULL),
+    ];
+    for (answer, credits) in answers.iter_mut().zip([1u16, 0, 0]) {
+        answer[14..16].copy_from_slice(&credits.to_le_bytes());
+    }
+    let other = conn.clone();
+    let answer = async {
+        wait_until(|| mock.sent_count() == 1).await;
+        // Takes the last credit and is never answered, so the removal's two
+        // credits are worth waiting for once the first frame brings one back.
+        let flush = FlushRequest { file_id: FID };
+        let _unanswered = other
+            .dispatch(Command::Flush, &flush, Some(TreeId(10)))
+            .await
+            .unwrap();
+        mock.queue_response(build_compound_response_frame(&answers));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    tokio::select! {
+        result = Call::Exclusive.run(&mut conn) => panic!("it had to wait: {result:?}"),
+        () = answer => {}
+    }
+    wait_until(|| commands(&mock) == [&FIRST[..], &[Command::Flush], &[Command::Close]]).await;
+}
+
+/// The same frame, the same cleanup: a temporary file that failed goes too.
+#[tokio::test]
+async fn a_failed_temporary_file_is_removed_as_well() {
+    let mock = Arc::new(MockTransport::new());
+    let mut conn = setup_connection(&mock);
+    mock.queue_response(disk_full());
+    mock.queue_response(removal(build_set_info_response(), build_close_response()));
+
+    let (outcome, source) = failure(write_then_rename(&mut conn).await);
+
+    assert_eq!(outcome, WriteThenRenameOutcome::BeforeRename);
+    let (left, source) = leftover(Err(source));
+    assert_eq!(left, Leftover::Removed);
+    assert_eq!(source.kind(), ErrorKind::DiskFull);
 }

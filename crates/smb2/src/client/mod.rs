@@ -1653,11 +1653,15 @@ impl SmbClient {
     /// connection go, so the next call through the link dials afresh.
     fn link_loss(&mut self, tree: &Tree, path: &str, moved_to: Option<&Link>, err: Error) -> Error {
         use crate::ErrorKind;
-        // How far it got stays the first thing the error says.
+        // How far it got, and what it left, stay the first thing the error says.
         let err = match err {
             Error::WriteThenRenameFailed { outcome, source } => {
                 let source = Box::new(self.link_loss(tree, path, moved_to, *source));
                 return Error::WriteThenRenameFailed { outcome, source };
+            }
+            Error::CompoundWriteFailed { leftover, source } => {
+                let source = Box::new(self.link_loss(tree, path, moved_to, *source));
+                return Error::CompoundWriteFailed { leftover, source };
             }
             err => err,
         };
@@ -2035,7 +2039,8 @@ impl SmbClient {
     /// Like [`write_file_compound`](Self::write_file_compound), but the name
     /// must be free: if it exists, the write is refused with
     /// [`crate::ErrorKind::AlreadyExists`] and the existing file is left
-    /// untouched. See [`Tree::write_file_compound_exclusive`].
+    /// untouched. If the write fails halfway, the new file is removed again. See
+    /// [`Tree::write_file_compound_exclusive`].
     pub async fn write_file_compound_exclusive(
         &mut self,
         tree: &Tree,

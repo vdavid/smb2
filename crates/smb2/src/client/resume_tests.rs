@@ -323,6 +323,16 @@ async fn a_write_the_server_answered_short_is_an_error() {
     writer.write_chunk(&[0u8; 100]).await.unwrap();
     let err = writer.flush_checkpoint().await.unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidData, "{err}");
+    assert!(
+        matches!(
+            err,
+            crate::Error::ShortWrite {
+                written: 60,
+                sent: 100
+            }
+        ),
+        "{err:?}"
+    );
     assert_eq!(writer.durable_offset(), None);
     assert_eq!(
         sent_commands(&mock),

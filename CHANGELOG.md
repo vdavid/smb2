@@ -7,7 +7,17 @@ The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+Small writes get safer: a failed one says what it left behind, and a new file that couldn't be written is removed again. Some failures come back as a different `Error` variant now, so read **Breaking** if you match on them.
+
+### Breaking
+
+- **A small write that fails halfway returns `Error::CompoundWriteFailed { leftover, source }`** ([#75](https://github.com/vdavid/smb2/issues/75)). Before, you got the `Error::Protocol` naming the refused WRITE or FLUSH, or an `Error::InvalidData`; that's the `source` now. It concerns `write_file_compound` and `write_file_compound_exclusive`, and `write_file` and `upload` for data that fits in one frame. A refused CREATE (a taken name, say) and a lost connection come back as before. Code that looks at `kind()`, `status()`, or `is_retryable()` keeps working; code that matches on `Error::Protocol` needs a look.
+- **`write_file_compound_exclusive` removes the new file itself when the write fails.** If your code deletes it by name, stop doing that when `leftover` is `Leftover::Removed`: whatever is at the path by then is someone else's.
+- **A WRITE the server cut short is `Error::ShortWrite { written, sent }`**, where it was `Error::InvalidData`, for small writes (as the `source`) and for every streamed or pipelined one. Its `kind()` is still `InvalidData`.
+
 ### Added
+
+- **`Leftover` says whether a failed small write left a file at the path**: `Removed` or `Kept`. A new file is removed through the handle that created it, so the removal can never hit a file someone else put there meanwhile. A write that may have replaced a file never deletes anything. Where you may add files but not delete them, small writes go on working, and a failed one leaves its file.
 
 - **`write_file_then_rename` writes a small file under a temporary name, then renames it to its final one** ([#66](https://github.com/vdavid/smb2/issues/66)), on `SmbClient` and on `Tree`. The final name never holds part of a file, and it takes two round trips, as many as a plain small write. The data is flushed before the rename. Both names must be free: it never replaces a file, and you pick the temporary name.
 - **`Error::WriteThenRenameFailed` says how far that call got**, in a `WriteThenRenameOutcome`: it failed before the rename, the final name is taken, the server refused the rename for another reason, or the rename went unanswered, so you have to look which name the file has. `kind()`, `status()`, and `is_retryable()` answer for the error underneath.

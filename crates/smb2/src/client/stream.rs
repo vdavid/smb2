@@ -1235,7 +1235,7 @@ impl<'a> FileUpload<'a> {
 
     /// The upload can't go on: close the handle without a flush
     /// (best-effort) and hand the error back. Only when the server refused a
-    /// WRITE, answered one short, or sent an answer that failed its signature
+    /// WRITE, answered one short or unreadably, or sent an answer that failed its signature
     /// check (so nobody knows what was written); any other error may be the
     /// connection.
     async fn failed(&mut self, e: Error) -> Error {
@@ -1245,7 +1245,8 @@ impl<'a> FileUpload<'a> {
             Error::Protocol {
                 command: Command::Write,
                 ..
-            } | Error::InvalidData { .. }
+            } | Error::ShortWrite { .. }
+                | Error::InvalidData { .. }
                 | Error::SignatureInvalid { .. }
         ) {
             let _ = self.tree.close_handle(&mut self.conn, self.file_id).await;
@@ -1857,7 +1858,7 @@ impl FileWriter {
     ///
     /// - The offset moves only once the FLUSH succeeded, after every WRITE
     ///   before it was confirmed in full. A WRITE the server answered short
-    ///   is an error ([`ErrorKind::InvalidData`](crate::ErrorKind::InvalidData)),
+    ///   is an error ([`Error::ShortWrite`]),
     ///   never a confirmed byte, and closes the handle.
     /// - Dropping this future loses nothing. Bytes not yet sent stay buffered
     ///   and WRITEs already out stay tracked; the next call (or
@@ -1984,7 +1985,8 @@ impl FileWriter {
             Error::Protocol {
                 command: Command::Write,
                 ..
-            } | Error::InvalidData { .. }
+            } | Error::ShortWrite { .. }
+                | Error::InvalidData { .. }
                 | Error::SignatureInvalid { .. }
         ) {
             self.done = true;

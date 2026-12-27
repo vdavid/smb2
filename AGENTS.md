@@ -378,6 +378,8 @@ discover a new pitfall that involves 2+ modules, add it to this list.
 
 45. **A DACL that landed isn't the DACL that was sent, and success doesn't say so** ✅ -- `Tree::set_dacl` puts one file's DACL on another, for a consumer that must not make a private file public by replacing it. Three traps: ❌ `DI` (auto-inherited) never goes out alone, since a server drops it unless `DC` comes along (MS-DTYP § 2.4.6), and the file would stop following its folder. ❌ A descriptor without a DACL must never be set, because it means "everyone may do everything"; `SecurityDescriptor::dacl` is an `Option` so that it can't be. And a server answers success for what it didn't keep (Samba with `nt acl support = no`), or repeats entries it did (a Samba with Unix modes only, so most NAS devices), so `grants_same_access_as` skips a repeat of an earlier entry and the caller reads back. The SET_INFO ends its compound, because it can break a handle lease and wait (pitfall 33). Spans `client/security.rs` + `client/streams.rs` (`query_compound`); see `docs/notes/security-descriptors.md`.
 
+46. **A failed write's file is removed through its handle, or not at all** ✅ -- A delete by name after a failed write can take a file somebody else put there in between, so only smb2 can clean up safely, while the handle is open, and only when the CREATE was `FileCreate`, the one disposition that proves the file is this call's own. `write_file_compound_exclusive` and `write_file_then_rename` do; `write_file_compound` never deletes. `Error::CompoundWriteFailed` carries the `Leftover`. ❌ A caller told `Removed` must not delete by name, so ❌ never report it without the server's yes to both the SET_INFO and the CLOSE. And a new `Error` variant for a WRITE's failure has to go into `FileUpload::failed` and `FileWriter::failed`, or the handle stays open until the writer is dropped. Spans `client/small_write.rs` + `client/stream.rs` + `client/write_pipe.rs` + `error.rs`; see `client/CLAUDE.md` § Compound requests.
+
 ## Testing
 
 See `tests/CLAUDE.md` for the full testing guide. Quick reference:
@@ -427,7 +429,7 @@ starts one container rather than 16.
 | smb-dfs-failover      | 10461 | Two root targets, the first unreachable: multi-target failover and the `TargetHint` that remembers which one worked |
 | smb-smallcredits      | 10462 | `smb2 max credits = 64`: the credit ceiling, fail-fast on unfundable charges, chunks sized to the window |
 | smb-fruit             | 10464 | `catia fruit streams_xattr`: named streams, macOS xattrs, FinderInfo in `AFP_AfpInfo` |
-| smb-acl               | 10475 | Permissions three ways, one share each: whole Windows ACLs (`acl_xattr`), Unix modes only (Samba's default), and none; two accounts |
+| smb-acl               | 10475 | Permissions three ways, one share each: whole Windows ACLs (`acl_xattr`), Unix modes only (Samba's default), and none; two accounts. Plus `tiny`, a 1 MiB disk that a test can fill |
 | smb-samba415          | 10463 | Samba 4.15.13, whose smbd crashes on a FLUSH anywhere but last in a compound (pitfall 33): small-file writes keep the connection |
 
 ### Consumer test containers

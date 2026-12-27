@@ -96,7 +96,7 @@ pub mod __bench {
 
 // Error types
 pub use error::{
-    DurableLoss, Error, ErrorKind, FileChange, Result, ResumeRefusal, SignatureFailure,
+    DurableLoss, Error, ErrorKind, FileChange, Leftover, Result, ResumeRefusal, SignatureFailure,
     WriteThenRenameOutcome,
 };
 

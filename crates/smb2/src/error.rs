@@ -164,6 +164,30 @@ impl std::fmt::Display for SignatureFailure {
     }
 }
 
+/// Whether a failed small write left its file on the share.
+///
+/// Returned inside [`Error::CompoundWriteFailed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Leftover {
+    /// The file this call created is gone again: the server took its delete,
+    /// through the handle that created it. ❌ Don't delete by name after this.
+    /// Whatever is at the path now is someone else's.
+    Removed,
+    /// A file this call created or emptied was still at the path when its
+    /// handle closed. It can be empty, short, or whole but not flushed.
+    Kept,
+}
+
+impl std::fmt::Display for Leftover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Removed => "the new file was removed again",
+            Self::Kept => "an incomplete file may still be there",
+        })
+    }
+}
+
 /// How far a failed write-then-rename got.
 ///
 /// Returned inside [`Error::WriteThenRenameFailed`] by
@@ -175,9 +199,13 @@ pub enum WriteThenRenameOutcome {
     /// The rename didn't happen: the server never got it. This call put
     /// nothing under the final name.
     ///
-    /// The temporary file may be there. The error's `source` says more: an
-    /// [`Error::Protocol`] naming [`Command::Create`] means this call never
-    /// made one, so a file at the temporary name is someone else's.
+    /// The error's `source` says whether the temporary file is there:
+    ///
+    /// - [`Error::Protocol`] naming [`Command::Create`]: this call never made
+    ///   one, so a file at that name is someone else's.
+    /// - [`Error::CompoundWriteFailed`]: its `leftover` says.
+    /// - Anything else, a lost connection for example: it may be there, whole
+    ///   or not.
     BeforeRename,
     /// The server refused the rename because the final name is taken, and left
     /// what holds it alone. The temporary file is there, with all of the data,
@@ -234,6 +262,42 @@ pub enum Error {
     NamedStreamsUnsupported {
         /// The path whose stream the server refused, as the caller gave it.
         path: String,
+    },
+
+    /// The server wrote only part of a WRITE and called it a success, so the
+    /// file isn't what the caller sent.
+    ///
+    /// The counts are for that one WRITE, which can be a small part of the
+    /// file. Kind [`ErrorKind::InvalidData`]. Not retryable.
+    #[error("the server wrote {written} of the {sent} bytes a WRITE sent")]
+    ShortWrite {
+        /// Bytes the server says it wrote.
+        written: u64,
+        /// Bytes the WRITE carried.
+        sent: u64,
+    },
+
+    /// A small write failed after the server had opened its file: it refused
+    /// the WRITE or the FLUSH, wrote only part of the data
+    /// ([`ShortWrite`](Self::ShortWrite)), or answered the WRITE with
+    /// something unreadable.
+    ///
+    /// `leftover` says whether a file is left behind. Only a write that had to
+    /// create its file
+    /// ([`write_file_compound_exclusive`](crate::Tree::write_file_compound_exclusive),
+    /// [`write_file_then_rename`](crate::Tree::write_file_then_rename)) removes
+    /// it. One that may have replaced a file never deletes.
+    ///
+    /// [`kind`](Self::kind), [`status`](Self::status), and
+    /// [`is_retryable`](Self::is_retryable) answer for `source`. A refused
+    /// CREATE stays an [`Error::Protocol`], since nothing was opened, and a
+    /// lost connection stays what it is, since nobody knows then what's there.
+    #[error("the write failed, and {leftover}: {source}")]
+    CompoundWriteFailed {
+        /// Whether a file is left at the path.
+        leftover: Leftover,
+        /// What went wrong.
+        source: Box<Error>,
     },
 
     /// [`Tree::write_file_then_rename`](crate::Tree::write_file_then_rename)
@@ -911,7 +975,9 @@ impl Error {
     /// whole of that request, so it can't have run. A call that sends several
     /// requests may have had earlier ones run, though.
     pub fn is_retryable(&self) -> bool {
-        if let Error::WriteThenRenameFailed { source, .. } = self {
+        if let Error::WriteThenRenameFailed { source, .. }
+        | Error::CompoundWriteFailed { source, .. } = self
+        {
             return source.is_retryable();
         }
         matches!(
@@ -940,11 +1006,12 @@ impl Error {
     }
 
     /// Returns the NTSTATUS code if this is a protocol error, or wraps one the
-    /// way [`Error::WriteThenRenameFailed`] does.
+    /// way [`Error::CompoundWriteFailed`] does.
     pub fn status(&self) -> Option<NtStatus> {
         match self {
             Error::Protocol { status, .. } => Some(*status),
-            Error::WriteThenRenameFailed { source, .. } => source.status(),
+            Error::WriteThenRenameFailed { source, .. }
+            | Error::CompoundWriteFailed { source, .. } => source.status(),
             _ => None,
         }
     }
@@ -1125,8 +1192,9 @@ impl Error {
             Error::NamedStreamsUnsupported { .. } | Error::StreamDeleteIgnored { .. } => {
                 ErrorKind::Unsupported
             }
-            Error::WriteThenRenameFailed { source, .. } => source.kind(),
-            Error::InvalidData { .. } => ErrorKind::InvalidData,
+            Error::WriteThenRenameFailed { source, .. }
+            | Error::CompoundWriteFailed { source, .. } => source.kind(),
+            Error::InvalidData { .. } | Error::ShortWrite { .. } => ErrorKind::InvalidData,
             Error::Auth { .. } => ErrorKind::AuthRequired,
             Error::SignatureInvalid { .. } => ErrorKind::SignatureInvalid,
             Error::GuestSessionRefused { .. } => ErrorKind::GuestSessionRefused,

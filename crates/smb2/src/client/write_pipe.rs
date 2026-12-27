@@ -316,10 +316,10 @@ impl WritePipe {
         // caller pushed. ❌ Don't count the part that landed: a checkpoint
         // built on it would vouch for bytes that were never written.
         if resp.count < landed.len {
-            return Err(Error::invalid_data(format!(
-                "the server wrote {} of the {} bytes a WRITE sent",
-                resp.count, landed.len
-            )));
+            return Err(Error::ShortWrite {
+                written: u64::from(resp.count),
+                sent: u64::from(landed.len),
+            });
         }
         self.confirmed += u64::from(resp.count);
 

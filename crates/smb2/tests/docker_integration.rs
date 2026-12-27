@@ -10163,6 +10163,142 @@ async fn write_then_rename_says_which_name_was_taken_and_touches_neither() {
     }
 }
 
+/// On a disk that's really full: a new file goes, and one that was there
+/// before stays the file it was, only without its contents.
+#[tokio::test]
+#[ignore]
+async fn a_full_disk_removes_a_new_file_and_keeps_an_overwritten_one() {
+    use smb2::{Error, Leftover, WriteThenRenameOutcome as Outcome};
+    let _ = env_logger::try_init();
+    let server = ("tiny", ACL_ADDR, "testuser", "tiny");
+    let (mut client, mut tree, dir) = small_write_scratch(server, "full").await;
+    let path = |name: &str| format!("{dir}/{name}");
+    // More than the disk has left, in one WRITE.
+    let big = vec![7u8; 900_000];
+    let kept_or_removed = |result: smb2::Result<u64>| match result {
+        Err(Error::CompoundWriteFailed { leftover, source }) => {
+            // Samba writes what fits and answers with that count, or refuses.
+            assert!(
+                matches!(*source, Error::ShortWrite { .. }) || source.kind() == ErrorKind::DiskFull,
+                "{source:?}"
+            );
+            leftover
+        }
+        other => panic!("{other:?}"),
+    };
+
+    client
+        .write_file(&tree, &path("old"), b"old")
+        .await
+        .unwrap();
+    let permissions = client
+        .get_security_descriptor(&mut tree, &path("old"))
+        .await
+        .unwrap();
+    let before = client
+        .stat_with_identity(&mut tree, &path("old"))
+        .await
+        .unwrap();
+    client
+        .write_file(&tree, &path("filler"), &vec![1u8; 300_000])
+        .await
+        .unwrap();
+
+    let result = client
+        .write_file_compound_exclusive(&tree, &path("new"), &big)
+        .await;
+    assert_eq!(kept_or_removed(result), Leftover::Removed);
+    assert_eq!(
+        names_in(&mut client, &mut tree, &dir).await,
+        ["filler", "old"]
+    );
+
+    match client
+        .write_file_then_rename(&tree, &path("tmp"), &path("new"), &big)
+        .await
+    {
+        Err(Error::WriteThenRenameFailed { outcome, source }) => {
+            assert_eq!(outcome, Outcome::BeforeRename);
+            assert_eq!(kept_or_removed(Err(*source)), Leftover::Removed);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        names_in(&mut client, &mut tree, &dir).await,
+        ["filler", "old"]
+    );
+
+    let result = client.write_file_compound(&tree, &path("old"), &big).await;
+    assert_eq!(kept_or_removed(result), Leftover::Kept);
+    let after = client
+        .stat_with_identity(&mut tree, &path("old"))
+        .await
+        .unwrap();
+    assert_eq!(after.0.created, before.0.created);
+    assert_eq!(after.1, before.1, "still the same file");
+    let now = client
+        .get_security_descriptor(&mut tree, &path("old"))
+        .await
+        .unwrap();
+    assert_eq!(now.as_bytes(), permissions.as_bytes());
+
+    for name in ["old", "filler"] {
+        client.delete_file(&tree, &path(name)).await.unwrap();
+    }
+    client.delete_directory(&tree, &dir).await.unwrap();
+}
+
+/// A folder where people may add files but not delete them goes on taking
+/// small new files, although the CREATE now asks for `DELETE` too.
+#[tokio::test]
+#[ignore]
+async fn a_folder_without_delete_rights_takes_a_new_small_file() {
+    let _ = env_logger::try_init();
+    let (mut owner, mut owned, dir) =
+        small_write_scratch(("acls", ACL_ADDR, "testuser", "acls"), "add_only").await;
+    let (mut other, mut others) = acl_client("otheruser", "acls").await;
+    let everything_but_delete = FULL & !(0x0001_0000 | 0x40);
+    let add_only = descriptor(
+        PROTECTED,
+        &[(
+            ALLOW,
+            OBJECT_AND_CONTAINER_INHERIT,
+            everything_but_delete,
+            &EVERYONE,
+        )],
+    );
+    let theirs = format!("{dir}/theirs");
+    // The scratch helper's own cleanup needs the rights back, so keep them.
+    let original = owner
+        .get_security_descriptor(&mut owned, &dir)
+        .await
+        .unwrap();
+    owner
+        .set_dacl(&owned, &dir, add_only.dacl().as_ref().unwrap())
+        .await
+        .unwrap();
+    owner.write_file(&owned, &theirs, b"theirs").await.unwrap();
+    let refused = other.delete_file(&others, &theirs).await.unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::AccessDenied, "no delete here");
+
+    let mine = format!("{dir}/mine");
+    let written = other
+        .write_file_compound_exclusive(&others, &mine, b"mine")
+        .await
+        .expect("adding a file is allowed");
+    assert_eq!(written, 4);
+    assert_eq!(other.read_file(&mut others, &mine).await.unwrap(), b"mine");
+
+    owner
+        .set_dacl(&owned, &dir, original.dacl().as_ref().unwrap())
+        .await
+        .unwrap();
+    for file in [&theirs, &mine] {
+        owner.delete_file(&owned, file).await.unwrap();
+    }
+    owner.delete_directory(&owned, &dir).await.unwrap();
+}
+
 #[tokio::test]
 #[ignore]
 async fn dfs_link_write_then_rename_lands_on_the_target() {

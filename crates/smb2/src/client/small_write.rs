@@ -14,10 +14,10 @@ use log::{debug, trace};
 use crate::client::connection::{CompoundOp, Connection, Frame};
 use crate::client::credits;
 use crate::client::tree::{
-    build_rename_info_buffer, normalize_path, OpenHandle, Tree, FILE_NON_DIRECTORY_FILE,
-    FILE_RENAME_INFORMATION,
+    build_rename_info_buffer, normalize_path, OpenHandle, Tree, FILE_DISPOSITION_INFORMATION,
+    FILE_NON_DIRECTORY_FILE, FILE_RENAME_INFORMATION,
 };
-use crate::error::{Result, WriteThenRenameOutcome};
+use crate::error::{Leftover, Result, WriteThenRenameOutcome};
 use crate::msg::close::CloseRequest;
 use crate::msg::create::{
     CreateDisposition, CreateRequest, CreateResponse, ImpersonationLevel, ShareAccess,
@@ -49,8 +49,8 @@ enum FollowUp {
     Unanswered(Error),
     /// The server refused the SET_INFO.
     Refused(Error),
-    /// The server did the SET_INFO.
-    Done,
+    /// The server did the SET_INFO, and this is what became of the CLOSE.
+    Done(Result<()>),
 }
 
 impl Tree {
@@ -65,8 +65,14 @@ impl Tree {
     /// is the one that does, and on Samba up to 4.15 that refusal also crashes
     /// the server's connection process. The data is flushed when this
     /// returns, and a refused FLUSH is an error (after the handle is closed).
-    /// So is a server that writes only part of `data` ([`Error::InvalidData`]),
-    /// which leaves a short file behind.
+    /// So is a server that writes only part of `data`.
+    ///
+    /// Such a failure after the CREATE is an [`Error::CompoundWriteFailed`],
+    /// and the file stays at the path, empty, short, or whole but not flushed
+    /// ([`Leftover::Kept`]). This call never deletes it, since it may have been
+    /// there before, and what's left of it (its permissions, its creation date)
+    /// isn't this call's to throw away. A refused CREATE is an
+    /// [`Error::Protocol`] naming [`Command::Create`], and changed nothing.
     ///
     /// With [`Connection::set_one_frame_small_writes`] the CLOSE rides in the
     /// same frame after the FLUSH (1 round trip), for a server known to take
@@ -87,14 +93,22 @@ impl Tree {
         path: &str,
         data: &[u8],
     ) -> Result<u64> {
-        let conn = &mut self.pinned_conn(conn);
-        self.write_file_compound_with_disposition(
-            conn,
-            path,
-            data,
-            CreateDisposition::FileOverwriteIf,
-        )
-        .await
+        // The CLOSE carries the handle the CREATE opens, so both go out pinned
+        // to the session it opens in (pinned before the CREATE).
+        let conn = &mut self.pinned_conn(conn).pinned_to_session();
+        let close_in_chain = conn.one_frame_small_writes();
+        let replace = CreateDisposition::FileOverwriteIf;
+        let SmallWrite { open, written } = self
+            .send_small_write(conn, path, data, replace, 0, close_in_chain)
+            .await?;
+        self.close_if_open(conn, open).await;
+        // ❌ Never deleted, whatever the server says about having created it.
+        // If the file was there before, it still has its permissions, creation
+        // date, and other hard links, and after a refused FLUSH maybe all of
+        // the new bytes, and a delete would lose those.
+        let bytes_written = written.map_err(|e| failed_write(Leftover::Kept, e))?;
+        debug!("tree: write_file_compound done, wrote {bytes_written} bytes");
+        Ok(bytes_written)
     }
 
     /// Write a small NEW file: CREATE + WRITE + FLUSH in one compound frame,
@@ -112,38 +126,71 @@ impl Tree {
     /// The refusal is an [`Error::Protocol`] naming [`Command::Create`], so a
     /// caller can tell that nothing was opened or written, and there is nothing
     /// of its own to clean up at that name.
+    ///
+    /// If the write fails after that, the file can only be this call's own, so
+    /// it's removed again, through the handle that's still open. The error is
+    /// an [`Error::CompoundWriteFailed`], and its `leftover` says whether that
+    /// worked:
+    ///
+    /// ```no_run
+    /// # async fn example(tree: &smb2::Tree, conn: &mut smb2::client::Connection) -> Result<(), smb2::Error> {
+    /// use smb2::{Error, Leftover};
+    ///
+    /// match tree.write_file_compound_exclusive(conn, "new.txt", b"hi").await {
+    ///     Err(Error::CompoundWriteFailed { leftover: Leftover::Kept, source }) => {
+    ///         println!("{source}, and new.txt is incomplete");
+    ///     }
+    ///     other => println!("wrote {} bytes", other?),
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// A lost connection comes back as that, and then nobody knows whether the
+    /// file is there. Dropping the future closes the handle, and doesn't promise
+    /// to remove the file.
+    ///
+    /// Removing it takes the right to delete, so the CREATE asks for that too.
+    /// Where the server refuses it (a folder you may only add files to), the
+    /// write goes out once more without, and a failure then leaves the file.
     pub async fn write_file_compound_exclusive(
         &self,
         conn: &mut Connection,
         path: &str,
         data: &[u8],
     ) -> Result<u64> {
-        let conn = &mut self.pinned_conn(conn);
-        self.write_file_compound_with_disposition(conn, path, data, CreateDisposition::FileCreate)
-            .await
-    }
-
-    /// Shared body of [`write_file_compound`](Self::write_file_compound)
-    /// (`FileOverwriteIf`) and
-    /// [`write_file_compound_exclusive`](Self::write_file_compound_exclusive)
-    /// (`FileCreate`). Private so the disposition stays a strict allow-list.
-    async fn write_file_compound_with_disposition(
-        &self,
-        conn: &mut Connection,
-        path: &str,
-        data: &[u8],
-        create_disposition: CreateDisposition,
-    ) -> Result<u64> {
-        // The CLOSE carries the handle the CREATE opens, so both go out pinned
-        // to the session it opens in (pinned before the CREATE).
         let conn = &mut self.pinned_conn(conn).pinned_to_session();
         let close_in_chain = conn.one_frame_small_writes();
-        let SmallWrite { open, written } = self
-            .send_small_write(conn, path, data, create_disposition, 0, close_in_chain)
-            .await?;
-        self.close_if_open(conn, open).await;
-        let bytes_written = written?;
-        debug!("tree: write_file_compound done, wrote {bytes_written} bytes");
+        let create = CreateDisposition::FileCreate;
+        let delete = FileAccessMask::DELETE;
+        let (sent, may_delete) = match self
+            .send_small_write(conn, path, data, create, delete, close_in_chain)
+            .await
+        {
+            // A folder may let people add files and not delete them.
+            Err(Error::Protocol {
+                status: NtStatus::ACCESS_DENIED,
+                command: Command::Create,
+            }) => {
+                debug!("tree: small write refused, retrying without DELETE access path={path:?}");
+                let again = self.send_small_write(conn, path, data, create, 0, close_in_chain);
+                (again.await?, false)
+            }
+            sent => (sent?, true),
+        };
+        let SmallWrite { open, written } = sent;
+        let bytes_written = match written {
+            Ok(bytes_written) => {
+                self.close_if_open(conn, open).await;
+                bytes_written
+            }
+            Err(e) if may_delete => return Err(self.remove_new_file(conn, open, e).await),
+            Err(e) => {
+                self.close_if_open(conn, open).await;
+                return Err(failed_write(Leftover::Kept, e));
+            }
+        };
+        debug!("tree: write_file_compound_exclusive done, wrote {bytes_written} bytes");
         Ok(bytes_written)
     }
 
@@ -189,6 +236,10 @@ impl Tree {
     /// # }
     /// ```
     ///
+    /// A temporary file that couldn't be written is removed again, as in
+    /// [`write_file_compound_exclusive`](Self::write_file_compound_exclusive).
+    /// One that's whole stays when the rename is refused.
+    ///
     /// Dropping the future closes the handle. The file may then be under either
     /// name, or not there at all.
     pub async fn write_file_then_rename(
@@ -219,10 +270,7 @@ impl Tree {
             .map_err(before)?;
         let bytes_written = match written {
             Ok(bytes_written) => bytes_written,
-            Err(e) => {
-                self.close_if_open(conn, open).await;
-                return Err(before(e));
-            }
+            Err(e) => return Err(before(self.remove_new_file(conn, open, e).await)),
         };
 
         // Share-relative, without the DFS prefix a CREATE needs, like `rename`.
@@ -231,7 +279,8 @@ impl Tree {
             .set_info_and_close(conn, open, FILE_RENAME_INFORMATION, rename)
             .await
         {
-            FollowUp::Done => {
+            // The rename is done, whatever became of the CLOSE.
+            FollowUp::Done(_) => {
                 debug!("tree: wrote {bytes_written} bytes and renamed temp={temp:?} to={to:?}");
                 Ok(bytes_written)
             }
@@ -406,23 +455,58 @@ impl Tree {
             Err(e) => return FollowUp::Unanswered(e),
         };
         let set_info = answers.next().unwrap_or(Err(Error::Disconnected));
+        let close = answers.next().unwrap_or(Err(Error::Disconnected));
+        let closed = close.and_then(|frame| accepted(&frame, Command::Close));
         // Refused, so the handle is still open. An unanswered CLOSE gets no
         // second one: the server may have run it (AGENTS.md pitfall 37).
-        if let Some(Ok(close)) = answers.next() {
-            if let Err(e) = accepted(&close, Command::Close) {
-                debug!("tree: CLOSE after a SET_INFO refused, sending one on its own: {e}");
-                let open = OpenHandle::new(self, conn, open.id(), "a small write");
-                self.close_if_open(conn, open).await;
-            }
+        if let Err(e @ Error::Protocol { .. }) = &closed {
+            debug!("tree: CLOSE after a SET_INFO refused, sending one on its own: {e}");
+            let open = OpenHandle::new(self, conn, open.id(), "a small write");
+            self.close_if_open(conn, open).await;
         }
         match set_info {
             Ok(frame) => match accepted(&frame, Command::SetInfo) {
-                Ok(()) => FollowUp::Done,
+                Ok(()) => FollowUp::Done(closed),
                 Err(e) => FollowUp::Refused(e),
             },
             // The server's own (verified) refusal, only routed as an error.
             Err(e @ Error::SessionExpired) => FollowUp::Refused(e),
             Err(e) => FollowUp::Unanswered(e),
+        }
+    }
+
+    /// Take back the file a small write created and then failed to fill, and
+    /// make the error to return out of `why`.
+    ///
+    /// ❌ Only for a file from a `FileCreate` CREATE, opened with `DELETE`:
+    /// that CREATE succeeds for a new file only, so nothing but this call's own
+    /// bytes can go. And only through the handle. It shares nothing, so no
+    /// other client can have put a file of theirs at the name, which a delete
+    /// by name can't know.
+    async fn remove_new_file(&self, conn: &mut Connection, open: OpenHandle, why: Error) -> Error {
+        let kept = |source| failed_write(Leftover::Kept, source);
+        // The chain's own CLOSE worked although the write didn't.
+        if !open.is_open() {
+            return kept(why);
+        }
+        // DeletePending = true (MS-FSCC § 2.4.11); the CLOSE makes it happen.
+        match self
+            .set_info_and_close(conn, open, FILE_DISPOSITION_INFORMATION, vec![1])
+            .await
+        {
+            FollowUp::Done(Ok(())) => failed_write(Leftover::Removed, why),
+            // The delete was refused, or never asked for. A refused CLOSE too:
+            // a QNAP with its recycle bin on answers that and keeps the file.
+            FollowUp::Refused(_)
+            | FollowUp::NotSent(_)
+            | FollowUp::Done(Err(Error::Protocol { .. })) => kept(why),
+            // Nobody knows if the file is still there, so nothing says so.
+            FollowUp::Unanswered(lost) | FollowUp::Done(Err(lost)) => {
+                debug!(
+                    "tree: no answer to removing a failed write's file, which failed with: {why}"
+                );
+                lost
+            }
         }
     }
 
@@ -435,6 +519,13 @@ impl Tree {
         if let Err(e) = open.close(self, conn).await {
             debug!("tree: CLOSE after a small write failed: {e}");
         }
+    }
+}
+
+fn failed_write(leftover: Leftover, source: Error) -> Error {
+    Error::CompoundWriteFailed {
+        leftover,
+        source: Box::new(source),
     }
 }
 
@@ -454,9 +545,10 @@ fn written_and_flushed(write: &Frame, flush: &Frame, sent: usize) -> Result<u64>
     // A server that wrote less than it was sent leaves a short file, so it's
     // refused like `WritePipe::land` does, whatever the FLUSH says.
     if u64::from(count) < sent as u64 {
-        return Err(Error::invalid_data(format!(
-            "the server wrote {count} of the {sent} bytes a WRITE sent"
-        )));
+        return Err(Error::ShortWrite {
+            written: u64::from(count),
+            sent: sent as u64,
+        });
     }
     // Without the FLUSH, nothing vouches for the data.
     accepted(flush, Command::Flush)?;

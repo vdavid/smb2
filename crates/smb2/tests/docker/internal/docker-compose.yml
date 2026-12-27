@@ -178,6 +178,9 @@ services:
       context: smb-acl
     ports:
       - "${SMB_BIND_ADDR:-127.0.0.1}:10475:445"
+    # A disk small enough to fill, behind the `tiny` share.
+    tmpfs:
+      - /shares/tiny:size=1m,mode=777
 
   smb-weirdnames:
     build:
