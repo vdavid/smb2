@@ -5,6 +5,21 @@ All notable changes to smb2 will be documented in this file.
 The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/), and we use
 [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
+## [0.45.4] - 2026-12-27
+
+If your app replaces files (uploads a temp file, then renames it over the original), the new file can now keep the original's permissions. The CLI is unchanged.
+
+### Added
+
+- **`SmbClient::get_security_descriptor` and `set_dacl` read a file's permissions and put them on another file** ([#87](https://github.com/vdavid/smb2/issues/87)), and so do the same methods on `Tree`. Without them, a file you replace gets the folder's default permissions, so a private one can become readable by everyone who can read the folder. Entries keep their order, inherited ones stay inherited, and a file that's protected from inheritance stays so. The owner and group aren't copied.
+- **`SecurityDescriptor` and `Dacl`** hold the permissions as an opaque block, with the questions you need when replacing a file: is there a list at all (`dacl`), is it protected from inheritance (`is_protected`), was any of it set on this file itself (`has_explicit_entries`), and do two files grant the same access (`grants_same_access_as`). You can keep one as bytes (`as_bytes`, `from_bytes`). There's no way to edit entries yet.
+
+### Notes
+
+- **Read the permissions back after you set them.** A server can answer success and keep something else: a Samba share with `nt acl support = no` changes nothing. The docs of `Tree::get_security_descriptor` have a full example.
+- **On a Samba share with Unix permissions only, the copied file gets a POSIX ACL.** Exactly the same people can read it as before, but `ls` shows other group bits than on the original. If the new file already grants the same access, leave it as it is.
+- **We tested against Samba 4.20 only.** The Windows side follows Microsoft's specs, and no Windows server has confirmed it yet.
+
 ## [0.45.3] - 2026-12-26
 
 Two fixes for telling a lost connection from a tampered one while a share is connecting. They only concern connections below SMB 3.1.1. The CLI gets both in 0.9.6.
