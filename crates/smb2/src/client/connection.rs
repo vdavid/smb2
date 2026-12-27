@@ -6729,6 +6729,14 @@ impl Connection {
     /// When it fires, the connection is torn down: a write abandoned partway
     /// leaves a partial frame on the wire, so the stream can't be resynced.
     /// `None` restores the old unbounded behavior.
+    ///
+    /// It also bounds how long the socket can outlive the connection. If you
+    /// drop the last clone while a write is stuck, that write still gets its
+    /// time, because it may be a healthy last frame on a slow link. So the
+    /// socket, and the session on the server, stay until the write finishes or
+    /// runs out of time as above. With `None`, they stay until the operating
+    /// system gives up on the TCP connection, which can take many minutes. To
+    /// let go at once, call [`mark_dead`](Self::mark_dead) before you drop it.
     pub fn set_send_timeout(&self, after: Option<Duration>) {
         *self.inner.send_timeout.lock().unwrap() = after;
     }

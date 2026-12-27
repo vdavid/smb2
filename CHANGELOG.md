@@ -26,6 +26,7 @@ Small writes get safer: a failed one says what it left behind, and a new file th
 ### Changed
 
 - **The docs of `Connection::set_write_budget` no longer tell you not to use it for pacing.** They now say what it does to an upload's speed, and how to choose a value while transfers run.
+- **The docs of `Connection::set_send_timeout` say that a stuck write can keep the socket open after you drop the connection** ([#79](https://github.com/vdavid/smb2/issues/79)), until that timeout, and how to let go at once with `Connection::mark_dead`. Nothing about it changed.
 
 ### Notes
 
