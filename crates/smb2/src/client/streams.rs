@@ -898,9 +898,10 @@ fn whole_write(frame: &Frame, sent: usize) -> Result<()> {
     }
     let written = WriteResponse::unpack(&mut ReadCursor::new(&frame.body))?.count;
     if written as usize != sent {
-        return Err(Error::invalid_data(format!(
-            "the server wrote {written} of the {sent} bytes a stream WRITE sent"
-        )));
+        return Err(Error::ShortWrite {
+            written: u64::from(written),
+            sent: sent as u64,
+        });
     }
     Ok(())
 }
@@ -1354,6 +1355,16 @@ mod tests {
             .write_stream(&mut conn, "f.txt", "s", b"abc")
             .await
             .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::ShortWrite {
+                    written: 1,
+                    sent: 3
+                }
+            ),
+            "{err:?}"
+        );
         assert_eq!(err.kind(), ErrorKind::InvalidData);
         assert_deletes_the_stream(&mock, 4);
     }
@@ -1393,7 +1404,16 @@ mod tests {
             .write_stream(&mut conn, "f.txt", "s", &data)
             .await
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(
+            matches!(
+                err,
+                Error::ShortWrite {
+                    written: 99,
+                    sent: 100
+                }
+            ),
+            "{err:?}"
+        );
         assert_eq!(sent(&mock, 5).0, [Command::Close]);
         assert_deletes_the_stream(&mock, 12);
     }
