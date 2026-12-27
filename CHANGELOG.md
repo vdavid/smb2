@@ -17,10 +17,15 @@ Small writes get safer: a failed one says what it left behind, and a new file th
 
 ### Added
 
+- **`Connection::on_request` tells you how each request went** ([#68](https://github.com/vdavid/smb2/issues/68)): the command, its size and the answer's, how long it waited to go out, how long the answer took, and whether it was answered, timed out, or failed. Use it to draw a graph, or to find out what a server can take and set `Connection::set_write_budget` to match. It only reports; nothing in this crate changes its pace because of it. Without an observer it costs about a nanosecond per request. The new types are `RequestSample`, `RequestOutcome`, and `RequestObserver`, in `smb2::client`.
 - **`Leftover` says whether a failed small write left a file at the path**: `Removed` or `Kept`. A new file is removed through the handle that created it, so the removal can never hit a file someone else put there meanwhile. A write that may have replaced a file never deletes anything. Where you may add files but not delete them, small writes go on working, and a failed one leaves its file.
 
 - **`write_file_then_rename` writes a small file under a temporary name, then renames it to its final one** ([#66](https://github.com/vdavid/smb2/issues/66)), on `SmbClient` and on `Tree`. The final name never holds part of a file, and it takes two round trips, as many as a plain small write. The data is flushed before the rename. Both names must be free: it never replaces a file, and you pick the temporary name.
 - **`Error::WriteThenRenameFailed` says how far that call got**, in a `WriteThenRenameOutcome`: it failed before the rename, the final name is taken, the server refused the rename for another reason, or the rename went unanswered, so you have to look which name the file has. `kind()`, `status()`, and `is_retryable()` answer for the error underneath.
+
+### Changed
+
+- **The docs of `Connection::set_write_budget` no longer tell you not to use it for pacing.** They now say what it does to an upload's speed, and how to choose a value while transfers run.
 
 ### Notes
 

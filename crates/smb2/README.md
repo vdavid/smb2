@@ -269,7 +269,8 @@ primitives. See the runnable `server_side_copy` example.
 
 ## Diagnostics
 
-`SmbClient::diagnostics()` captures a snapshot of the client's state for dashboards, MCP tools, log dumps, and tests
+`Connection::on_request` reports each request as it ends: its size, how long it waited, and how it went. For everything at
+once, `SmbClient::diagnostics()` captures a snapshot of the client's state for dashboards, MCP tools, log dumps, and tests
 that want to assert on counter ticks rather than scrape logs.
 
 The state captured:

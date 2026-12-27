@@ -23,6 +23,9 @@ mod download_tests;
 pub mod durable;
 #[cfg(test)]
 mod fault_injection_tests;
+pub mod observer;
+#[cfg(test)]
+mod observer_tests;
 pub mod pipeline;
 pub mod read_ahead;
 pub(crate) mod reopen;
@@ -71,6 +74,7 @@ pub use diagnostics::{
 };
 pub use directory::{DirectoryReader, ListOptions};
 pub use durable::{DurableHandle, DurableOpen, FileIdentity};
+pub use observer::{RequestObserver, RequestOutcome, RequestSample};
 pub use pipeline::{Op, OpResult, Pipeline};
 pub use resolve::Resolved;
 pub use security::{Dacl, SecurityDescriptor};

@@ -48,8 +48,7 @@ pub(crate) type Instant = tokio::time::Instant;
 pub(crate) type Instant = std::time::Instant;
 
 /// `instant` as std's clock, for an API that wants one.
-#[cfg(feature = "smol")]
-fn to_std(instant: Instant) -> std::time::Instant {
+pub(crate) fn to_std(instant: Instant) -> std::time::Instant {
     #[cfg(feature = "tokio")]
     {
         instant.into_std()

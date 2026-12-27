@@ -31,6 +31,7 @@ Entry point for most users. `SmbClient` wraps `Connection` + `Session` and provi
 | `socket_lifecycle_tests.rs` | When the socket closes, over real loopback sockets: last clone dropped, server hang-up, `mark_dead`. And which frames the server has whole by then |
 | `smol_runtime_tests.rs` | The same connection on smol with no tokio runtime (`--features smol`): a NEGOTIATE + ECHO round trip against a `std::net` fake server, the response deadline, and the socket-lifetime cases. Every spawn, timer, and socket here goes through `crate::rt`; see `src/rt/CLAUDE.md` |
 | `watcher.rs` | `Watcher` -- directory change notifications via CHANGE_NOTIFY long-poll |
+| `observer.rs` | `Connection::on_request`: one `RequestSample` per finished request (§ The request observer). Tests, and the cost measurement, in `observer_tests.rs` |
 | `pipeline.rs` | `Pipeline` / `Op` / `OpResult` -- batched concurrent operations (the core feature) |
 | `shares.rs` | Share enumeration via IPC$ + srvsvc RPC |
 | `dfs.rs` | DFS referral IOCTL helper, `DfsResolver` with TTL-based referral cache |
@@ -196,6 +197,16 @@ Before that, only the response deadline removed a waiter, which inflated the dia
 - Dropping a guard records the id in a bounded ring so a late response still counts as `responses_late_after_drop`
   rather than `responses_stray`; without it, routine cancellation would drown the "we got a frame we never asked for"
   signal.
+
+## The request observer (`observer.rs`)
+
+`Connection::on_request` hands a consumer one `RequestSample` per finished request: sizes, the wait to go out, the wait for the answer, the outcome. ❌ Numbers only, no conclusions: nothing in this crate paces itself by them (issue #68). The consumer's knob is `set_write_budget`.
+
+- **`RequestTiming` travels with the request**, shared by its `Waiter`, its `WaiterGuard`, and the frame's `WriteJob`. It exists only while somebody watches, so with no observer a request pays for one relaxed load (1.2 ns; a round trip through the mock is ~13 µs either way, Apple silicon, release build, 2026-12-27: `what_the_observer_costs`) and allocates nothing.
+- **The writer task stamps "sent"**, ❌ not `mark_sent`, which runs in the caller once it's woken: that can be long after, and even after the answer.
+- **Where a request ends**: the receiver task as it routes an answer (before the caller hears), the response deadline, `tear_down` for every waiter it drains, and a failed send. `finish` reports only the first, since a dying connection can end a request from two sides. A dropped request isn't reported.
+- ❌ **Never call `finish` under a lock.** It runs the consumer's code, which may call `set_write_budget` or `outstanding_requests`, and would wait for itself. Pinned by `the_observer_may_call_back_into_the_connection_however_a_request_ends`.
+- **A panic in it is caught, and removes it.** It runs on the connection's own tasks, and in `EndsSocketLife::drop` while one unwinds, where a second panic aborts the process.
 
 ## Response deadline
 

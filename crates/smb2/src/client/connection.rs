@@ -63,6 +63,8 @@ struct Waiter {
     /// what interim responses are for), so without this a retired
     /// subscription could never actually be retired.
     async_id: Option<u64>,
+    /// Set while somebody watches the requests. See `observer.rs`.
+    timing: Option<Arc<RequestTiming>>,
 }
 
 /// What the receiver task hands a waiter: the response, and when its frame
@@ -117,6 +119,8 @@ pub(crate) struct WaiterGuard {
     /// put it there), so `Drop` mustn't note it again: the receiver task may
     /// have taken and closed it in between, and a second note would outlive it.
     orphan_noted: bool,
+    /// The [`Waiter`]'s own.
+    timing: Option<Arc<RequestTiming>>,
 }
 
 /// A CREATE whose caller may go away before it learns the file id.
@@ -147,6 +151,17 @@ pub(crate) struct OrphanedOpen {
 }
 
 impl WaiterGuard {
+    /// What the writer task and the sample need, once the request is packed:
+    /// `bytes` is its size before encryption or compression. Empty, and no
+    /// allocation, with nobody watching.
+    fn timings(&self, bytes: usize) -> Vec<Arc<RequestTiming>> {
+        self.timing
+            .iter()
+            .inspect(|timing| timing.note_size(bytes))
+            .cloned()
+            .collect()
+    }
+
     /// When the response's frame came off the wire: stamped by the receiver
     /// task as it read the frame, however long the caller took to look.
     /// `None` until a response has been claimed or seen by
@@ -207,6 +222,14 @@ impl WaiterGuard {
             None => {}
         }
         self.deregister();
+    }
+
+    /// Tell the observer, if there is one, that nobody waits for the answer
+    /// any more. A no-op when the answer was reported first.
+    fn report_timeout(&self) {
+        if let Some(timing) = &self.timing {
+            timing.finish(rt::now(), 0, RequestOutcome::TimedOut);
+        }
     }
 
     /// Take this request out of the waiters map, if it's still there. `true`
@@ -641,6 +664,8 @@ struct WriteJob {
     /// command for a compound.
     command: Command,
     queued_at: std::time::Instant,
+    /// The observed requests in the frame. See `observer.rs`.
+    timings: Vec<Arc<RequestTiming>>,
     done: oneshot::Sender<Result<()>>,
 }
 
@@ -786,6 +811,7 @@ struct PreparedRequest {
     queue: WriteQueue,
     wire: Vec<u8>,
     shape: WireShape,
+    timings: Vec<Arc<RequestTiming>>,
 }
 
 /// What happened to a request's bytes on the way to the wire, for the
@@ -843,7 +869,12 @@ impl QueuedRequest {
             mut guard,
             frame,
         } = self;
-        frame.settle().await?;
+        if let Err(e) = frame.settle().await {
+            if let Some(timing) = &guard.timing {
+                timing.finish(rt::now(), 0, RequestOutcome::Failed);
+            }
+            return Err(e);
+        }
         conn.inner.mark_sent([&guard]);
         conn.await_response_in_place(&mut guard, command).await
     }
@@ -1067,6 +1098,10 @@ async fn write_frames(
             Either::Right(_) => return,
         };
 
+        if result.is_ok() && !job.timings.is_empty() {
+            let sent_at = rt::now();
+            job.timings.iter().for_each(|t| t.note_sent(sent_at));
+        }
         outbound.end_frame(len, result.is_ok());
         drop(job.unsent);
 
@@ -1841,6 +1876,7 @@ fn sweep_connection(inner: &Inner) {
 
 use crate::client::credits::{self, CreditPool, CreditReservation};
 use crate::client::diagnostics::{ProbeEvidence, UnresponsiveEvidence};
+use crate::client::observer::{ObserverSlot, RequestObserver, RequestOutcome, RequestTiming};
 use crate::client::read_ahead;
 use crate::client::write_behind;
 use crate::crypto::compression::{compress_message, decompress_message, CompressedMessage};
@@ -2521,6 +2557,8 @@ struct Inner {
     /// Called on every reconnect lifecycle event, if a consumer asked to be
     /// told. See [`Connection::on_reconnect`].
     reconnect_observer: StdMutex<Option<ReconnectObserver>>,
+    /// Who hears how each request went. See [`Connection::on_request`].
+    request_observer: Arc<ObserverSlot>,
     /// The session the next SESSION_SETUP replaces, or `0`: the one this
     /// connection had before it was revived, or one a consumer named with
     /// [`Connection::set_previous_session_id`].
@@ -2796,6 +2834,7 @@ impl Inner {
             revivals: AtomicU64::new(0),
             last_revive_failure: StdMutex::new(None),
             reconnect_observer: StdMutex::new(None),
+            request_observer: Arc::default(),
             previous_session_id: AtomicU64::new(0),
             session: StdMutex::new(None),
             client_guid: random_guid(),
@@ -2839,8 +2878,9 @@ impl Inner {
         bytes: Vec<u8>,
         command: Command,
         credits: CreditReservation,
+        timings: Vec<Arc<RequestTiming>>,
     ) -> Result<()> {
-        self.send_and_count_then(queue, bytes, command, credits, || ())
+        self.send_and_count_then(queue, bytes, command, credits, timings, || ())
             .await
     }
 
@@ -2852,11 +2892,19 @@ impl Inner {
         bytes: Vec<u8>,
         command: Command,
         credits: CreditReservation,
+        timings: Vec<Arc<RequestTiming>>,
         on_queued: impl FnOnce() + Send,
     ) -> Result<()> {
-        let (job, frame) = self.write_job(queue, bytes, command);
+        let (job, frame) = self.write_job(queue, bytes, command, timings.clone());
+        let unsent = || {
+            let now = rt::now();
+            for timing in &timings {
+                timing.finish(now, 0, RequestOutcome::Failed);
+            }
+        };
         if queue.send(job).await.is_err() {
             // The writer task is gone, so the connection is dead.
+            unsent();
             return Err(Error::Disconnected);
         }
         on_queued();
@@ -2864,6 +2912,7 @@ impl Inner {
         let sent = frame.settle().await;
         if sent.is_err() {
             spent.refund();
+            unsent();
         }
         sent
     }
@@ -2876,6 +2925,7 @@ impl Inner {
         queue: &WriteQueue,
         bytes: Vec<u8>,
         command: Command,
+        timings: Vec<Arc<RequestTiming>>,
     ) -> (WriteJob, QueuedFrame) {
         let (done_tx, done_rx) = oneshot::channel();
         let queued_at = rt::now();
@@ -2893,6 +2943,7 @@ impl Inner {
             bytes,
             command,
             queued_at,
+            timings,
             done: done_tx,
         };
         (job, frame)
@@ -4006,9 +4057,10 @@ impl Connection {
         // Update preauth hash with request bytes.
         self.inner.preauth_hasher.lock().unwrap().update(&req_bytes);
 
+        let timings = guard.timings(req_bytes.len());
         let rtt_start = rt::now();
         self.inner
-            .send_and_count(&queue, req_bytes, Command::Negotiate, reservation)
+            .send_and_count(&queue, req_bytes, Command::Negotiate, reservation, timings)
             .await?;
         self.inner.mark_sent([&guard]);
 
@@ -4905,6 +4957,7 @@ impl Connection {
         let headroom = encryption_headroom(should_encrypt);
         let mut msg_bytes = pack_message_with_headroom(&header, body, headroom);
         let captured = msg_bytes[headroom..].to_vec();
+        let timings = guard.timings(captured.len());
 
         let wire_bytes = if should_encrypt {
             match self.encrypt_frame(msg_bytes) {
@@ -4927,7 +4980,7 @@ impl Connection {
         };
 
         self.inner
-            .send_and_count(&queue, wire_bytes, command, reservation)
+            .send_and_count(&queue, wire_bytes, command, reservation, timings)
             .await?;
         self.inner.mark_sent([&guard]);
         // TRACE, not DEBUG: per-request frame plumbing. Fires for every request, so at
@@ -5015,8 +5068,9 @@ impl Connection {
             header.flags |= HeaderFlags::new(HeaderFlags::DFS_OPERATIONS);
         }
 
-        let mut msg_bytes =
-            pack_message_with_headroom(&header, body, encryption_headroom(should_encrypt));
+        let headroom = encryption_headroom(should_encrypt);
+        let mut msg_bytes = pack_message_with_headroom(&header, body, headroom);
+        let timings = guard.timings(msg_bytes.len() - headroom);
 
         // Build the wire bytes with encryption / signing / compression.
         let wire_bytes = if should_encrypt {
@@ -5042,7 +5096,7 @@ impl Connection {
                     let framed_len = framed.len();
                     match self
                         .inner
-                        .send_and_count(&queue, framed, command, reservation)
+                        .send_and_count(&queue, framed, command, reservation, timings)
                         .await
                     {
                         Ok(()) => {
@@ -5068,7 +5122,7 @@ impl Connection {
         let wire_len = wire_bytes.len();
         if let Err(e) = self
             .inner
-            .send_and_count(&queue, wire_bytes, command, reservation)
+            .send_and_count(&queue, wire_bytes, command, reservation, timings)
             .await
         {
             guard.deregister();
@@ -5153,7 +5207,13 @@ impl Connection {
         let request =
             self.prepare_request(None, command, body, tree_id, charge, &mut reservation)?;
         self.inner
-            .send_and_count(&request.queue, request.wire, command, reservation)
+            .send_and_count(
+                &request.queue,
+                request.wire,
+                command,
+                reservation,
+                request.timings,
+            )
             .await?;
         self.inner.mark_sent([&request.guard]);
         trace!(
@@ -5222,7 +5282,9 @@ impl Connection {
         if let Some(hook) = self.inner.before_queueing.lock().unwrap().take() {
             hook();
         }
-        let (job, frame) = self.inner.write_job(write_tx, request.wire, command);
+        let (job, frame) = self
+            .inner
+            .write_job(write_tx, request.wire, command, request.timings);
         // Lands behind every frame already handed over and ahead of every
         // one handed over after. The slot works even if the writer has gone
         // since it was reserved; nobody may read the frame then, and
@@ -5390,8 +5452,9 @@ impl Connection {
             header.flags |= HeaderFlags::new(HeaderFlags::DFS_OPERATIONS);
         }
 
-        let mut msg_bytes =
-            pack_message_with_headroom(&header, body, encryption_headroom(should_encrypt));
+        let headroom = encryption_headroom(should_encrypt);
+        let mut msg_bytes = pack_message_with_headroom(&header, body, headroom);
+        let timings = guard.timings(msg_bytes.len() - headroom);
 
         if should_encrypt {
             let wire = self.encrypt_frame(msg_bytes)?;
@@ -5402,6 +5465,7 @@ impl Connection {
                 queue,
                 wire,
                 shape,
+                timings,
             });
         }
         if should_sign {
@@ -5424,6 +5488,7 @@ impl Connection {
                     queue,
                     wire,
                     shape,
+                    timings,
                 });
             }
         }
@@ -5437,6 +5502,7 @@ impl Connection {
             queue,
             wire: msg_bytes,
             shape,
+            timings,
         })
     }
 
@@ -5719,18 +5785,37 @@ impl Connection {
         }
 
         let total_len = compound_buf.len() - headroom;
+        let timings: Vec<_> = guards
+            .iter()
+            .zip(starts.windows(2))
+            .flat_map(|(guard, pair)| guard.timings(pair[1] - pair[0]))
+            .collect();
         let send_result = if should_encrypt {
             match self.encrypt_frame(compound_buf) {
                 Ok(enc) => {
                     self.inner
-                        .send_and_count_then(&queue, enc, ops[0].command, reservation, on_queued)
+                        .send_and_count_then(
+                            &queue,
+                            enc,
+                            ops[0].command,
+                            reservation,
+                            timings,
+                            on_queued,
+                        )
                         .await
                 }
                 Err(e) => return Err(e),
             }
         } else {
             self.inner
-                .send_and_count_then(&queue, compound_buf, ops[0].command, reservation, on_queued)
+                .send_and_count_then(
+                    &queue,
+                    compound_buf,
+                    ops[0].command,
+                    reservation,
+                    timings,
+                    on_queued,
+                )
                 .await
         };
         send_result?;
@@ -5886,7 +5971,7 @@ impl Connection {
         if should_encrypt {
             let encrypted = self.encrypt_frame(msg_bytes)?;
             self.inner
-                .send_and_count(&queue, encrypted, Command::Cancel, credits)
+                .send_and_count(&queue, encrypted, Command::Cancel, credits, Vec::new())
                 .await?;
             trace!(
                 "send_cancel: msg_id={}, async_id={:?}, encrypted",
@@ -5906,7 +5991,7 @@ impl Connection {
                 }
             }
             self.inner
-                .send_and_count(&queue, msg_bytes, Command::Cancel, credits)
+                .send_and_count(&queue, msg_bytes, Command::Cancel, credits, Vec::new())
                 .await?;
             trace!(
                 "send_cancel: msg_id={}, async_id={:?}, signed={}",
@@ -6104,6 +6189,7 @@ impl Connection {
     ) -> WaiterGuard {
         let (tx, rx) = oneshot::channel();
         let now = rt::now();
+        let timing = self.inner.request_observer.start(command);
         let serial = self
             .inner
             .next_waiter_serial
@@ -6118,6 +6204,7 @@ impl Connection {
                 sent_at: None,
                 last_activity: now,
                 async_id: None,
+                timing: timing.clone(),
             },
         );
         trace!("insert_waiter: msg_id={}", msg_id.0);
@@ -6131,6 +6218,7 @@ impl Connection {
             arrived_at: None,
             orphan: None,
             orphan_noted: false,
+            timing,
         }
     }
 
@@ -6388,6 +6476,7 @@ impl Connection {
                 // Ends the wait's borrow of the guard.
                 drop(receiving);
                 guard.give_up();
+                guard.report_timeout();
                 self.inner
                     .metrics
                     .response_timeouts
@@ -6498,6 +6587,7 @@ impl Connection {
                 verdict.filter(|e| budget.is_some_and(|budget| e.silent_for >= budget))
             {
                 guard.deregister();
+                guard.report_timeout();
                 self.inner
                     .metrics
                     .response_timeouts
@@ -6681,10 +6771,16 @@ impl Connection {
     /// already outstanding complete, because the budget those hold has already
     /// been spent.
     ///
-    /// ❌ Don't reach for this to throttle a transfer's SPEED. It bounds
-    /// buffering, not bandwidth; a link that can carry the bytes still will,
-    /// and a budget set low enough to slow one down mostly costs you the
-    /// pipelining that makes this crate worth using.
+    /// You can also move it while transfers run, to match what the server can
+    /// take: [`on_request`](Self::on_request) reports how long each WRITE takes.
+    /// When answers get slow because the server has more than it can handle,
+    /// a lower budget leaves less waiting there, so everything else on the
+    /// connection is answered sooner.
+    ///
+    /// It isn't a speed limit in bytes per second. The most a connection can
+    /// write is one budget per round trip (the server's own time included). A
+    /// budget above what the link and the server can hold in that time changes
+    /// nothing about the speed, and one below it slows the upload down.
     pub fn set_write_budget(&self, bytes: u64) {
         self.inner.write_budget_units.lock().unwrap().target = budget_units(bytes);
         self.inner.settle_write_budget();
@@ -6943,6 +7039,53 @@ impl Connection {
     /// deadlocks against the revival lock. Forward to a channel and return.
     pub fn on_reconnect(&self, observer: Option<ReconnectObserver>) {
         *self.inner.reconnect_observer.lock().unwrap() = observer;
+    }
+
+    /// Hear how each request on this connection went, as it ends: what it was,
+    /// how big, how long it waited to go out, how long the answer took, and how
+    /// it ended. `None` stops it.
+    ///
+    /// The crate only reports. What the numbers mean is up to you: draw them,
+    /// log them, or use them to choose how much to upload at once with
+    /// [`set_write_budget`](Self::set_write_budget).
+    ///
+    /// ```no_run
+    /// # fn example(conn: &smb2::client::Connection) {
+    /// use std::sync::{mpsc, Arc};
+    /// use smb2::types::Command;
+    ///
+    /// let (tx, rx) = mpsc::channel();
+    /// conn.on_request(Some(Arc::new(move |sample| {
+    ///     if sample.command == Command::Write {
+    ///         let _ = tx.send(sample);
+    ///     }
+    /// })));
+    ///
+    /// // On a thread of your own:
+    /// for sample in rx {
+    ///     println!("{} bytes answered in {:?}", sample.request_bytes, sample.response_time);
+    /// }
+    /// # }
+    /// ```
+    ///
+    /// - **Every request on every clone of this connection counts**, and each
+    ///   part of a compound frame gets its own
+    ///   [`RequestSample`](crate::client::RequestSample). A server
+    ///   behind a DFS link has a connection of its own, which isn't covered.
+    /// - **A request whose caller went away isn't reported.** Dropping a
+    ///   transfer drops the samples of what it had on the way.
+    /// - **Return quickly.** It mostly runs on the task that reads the
+    ///   connection's answers, so everything on the connection waits for it. No
+    ///   lock is held around it, so it may call the connection's setters, this
+    ///   one included. One that panics is removed.
+    /// - ❗ **Don't let it own a clone of this connection**, or the connection
+    ///   keeps itself open until you pass `None`.
+    ///
+    /// There's one observer at a time, and it survives a reconnect. Requests
+    /// already on their way when you set it aren't reported, and ones on their
+    /// way when you replace it go to the old one.
+    pub fn on_request(&self, observer: Option<RequestObserver>) {
+        self.inner.request_observer.set(observer);
     }
 
     /// Whether the connection is currently torn down.
@@ -7653,6 +7796,22 @@ async fn receiver_loop(
             if let (Some(w), Ok(frame)) = (&waiter, &result) {
                 inner.note_round_trip(w, frame.raw.len());
             }
+            // Before the caller hears, so it finds its own sample reported.
+            if let Some(timing) = waiter.as_ref().and_then(|w| w.timing.as_ref()) {
+                let (bytes, outcome) = match &result {
+                    Ok(frame) => (
+                        frame.raw.len(),
+                        RequestOutcome::Answered(frame.header.status),
+                    ),
+                    // Routed as an error, but the server did answer.
+                    Err(Error::SessionExpired) => (
+                        Header::SIZE,
+                        RequestOutcome::Answered(NtStatus::NETWORK_SESSION_EXPIRED),
+                    ),
+                    Err(_) => (0, RequestOutcome::Failed),
+                };
+                timing.finish(rt::to_std(arrived_at), bytes, outcome);
+            }
             let maybe_tx = waiter.map(|w| w.tx);
             match maybe_tx {
                 Some(tx) => {
@@ -8042,7 +8201,11 @@ fn tear_down(inner: &Inner, only_if_on: Option<&SocketLife>, by: EndedBy, e: &Er
         inner.credits.close();
         waiters.drain().collect()
     };
+    let now = rt::now();
     for (_id, waiter) in drained {
+        if let Some(timing) = &waiter.timing {
+            timing.finish(now, 0, RequestOutcome::Failed);
+        }
         let _ = waiter.tx.send(Routed {
             result: Err(clone_err_for_waiters(e)),
             arrived_at: None,
@@ -11809,6 +11972,7 @@ mod tests {
                 b"\x00\x00\x00\x10ignore-me".to_vec(),
                 Command::Echo,
                 CreditReservation::exempt(),
+                Vec::new(),
             )
             .await
             .unwrap();
@@ -13030,7 +13194,9 @@ mod send_path_liveness_tests {
         let conn = connection_with_a_session(&Arc::new(MockTransport::new()));
         for round in 0..20_000u64 {
             let (queue, mut rx) = mpsc::channel(1);
-            let (job, frame) = conn.inner.write_job(&queue, vec![0; 10], Command::Echo);
+            let (job, frame) = conn
+                .inner
+                .write_job(&queue, vec![0; 10], Command::Echo, Vec::new());
             queue.try_send(job).expect("there is room");
             let settling = tokio::spawn(frame.settle());
             // Vary where in its wait the frame is when the answer comes.

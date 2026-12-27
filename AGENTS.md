@@ -127,6 +127,8 @@ src/
     read_ahead.rs         # ReadAhead + the adaptive pacing controller (`Window`) behind downloads AND uploads, its learned headroom
     tuning.rs             # The controller's tunables; `smb2::__bench` under the unstable `__bench-tuning` feature
     write_behind.rs       # WriteBehind (the upload knob), UPLOAD_CHUNK_SIZE, the one-frame write cut-off
+    observer.rs           # Connection::on_request: one sample per finished request (sizes, times, outcome)
+    observer_tests.rs     # What a sample says and when one comes, and what the observer costs
     write_pipe.rs         # WritePipe: the one engine every pipelined upload runs on
     streams.rs            # Named streams on Tree, and fs_attributes
     security.rs           # A file's permissions: read its security descriptor, put the DACL on another file
@@ -523,6 +525,8 @@ blaming a burst of `response_timeouts` on the network), `reconnect_attempts` / `
 reconnect too (which revives the connection in place rather than replacing it), so the numbers describe the whole life
 of the link. `OutstandingRequest::sent_age` says which side of the wire a request is on: `None` means
 it is still queued for the transport, so the server has not been asked and nothing about the server follows from it. `OutstandingRequest::async_id` is what a `Connection::send_cancel` for that request has to carry. `Display` impl for terminal output; optional `serde` feature for JSON.
+
+For how each request went as it ends (size, wait to go out, time to the answer, outcome), `Connection::on_request` takes a callback; see `client/CLAUDE.md` § The request observer.
 
 Design rationale (why a snapshot and no event stream, what it leaves out): the `src/client/diagnostics.rs` module docs.
 Quick smoke test:

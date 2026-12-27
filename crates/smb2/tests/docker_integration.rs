@@ -10325,3 +10325,37 @@ async fn dfs_link_write_then_rename_lands_on_the_target() {
     );
     client.delete_file(&tree, to).await.unwrap();
 }
+
+/// Against a real server: every WRITE of an upload is in there, whole, with a
+/// time on it.
+#[tokio::test]
+#[ignore]
+async fn the_request_observer_sees_every_write_of_an_upload() {
+    use smb2::client::{RequestOutcome, RequestSample};
+    use smb2::types::{status::NtStatus, Command};
+    let _ = env_logger::try_init();
+    let (mut conn, tree) = connect_guest().await;
+    let path = "docker_test_observer.tmp";
+    let data = vec![5u8; 5_000_000];
+    let (tx, rx) = std::sync::mpsc::channel::<RequestSample>();
+    conn.on_request(Some(std::sync::Arc::new(move |sample| {
+        let _ = tx.send(sample);
+    })));
+
+    tree.write_file_pipelined(&mut conn, path, &data)
+        .await
+        .unwrap();
+    conn.on_request(None);
+
+    let writes: Vec<RequestSample> = rx.iter().filter(|s| s.command == Command::Write).collect();
+    let payload: u64 = writes.iter().map(|s| s.request_bytes - 112).sum();
+    assert_eq!(payload, data.len() as u64);
+    for write in &writes {
+        assert_eq!(write.outcome, RequestOutcome::Answered(NtStatus::SUCCESS));
+        assert!(
+            write.response_time.is_some_and(|t| !t.is_zero()),
+            "{write:?}"
+        );
+    }
+    tree.delete_file(&mut conn, path).await.unwrap();
+}
