@@ -7083,9 +7083,12 @@ impl Connection {
     /// - **A request whose caller went away isn't reported.** Dropping a
     ///   transfer drops the samples of what it had on the way.
     /// - **Return quickly.** It mostly runs on the task that reads the
-    ///   connection's answers, so everything on the connection waits for it. No
-    ///   lock is held around it, so it may call the connection's setters, this
-    ///   one included. One that panics is removed.
+    ///   connection's answers, so everything on the connection waits for it. It
+    ///   can also run inside a call of yours, like
+    ///   [`mark_dead`](Self::mark_dead), so don't hold a lock it takes there.
+    ///   This crate holds none around it, so it may call the connection's
+    ///   setters, this one included.
+    /// - **One that panics is removed**, and the connection goes on.
     /// - ❗ **Don't let it own a clone of this connection**, or the connection
     ///   keeps itself open until you pass `None`.
     ///
@@ -7778,22 +7781,23 @@ async fn receiver_loop(
         // `shared` ends with this block, before any waiter is told: the yield
         // below runs the caller we woke, and only as the buffer's last holder
         // can it turn a chunk into a `Vec` without copying it.
-        let routable: Vec<(MessageId, Result<Frame>)> = {
+        let routable: Vec<(MessageId, Result<Frame>, usize)> = {
             let shared = Bytes::from(decoded);
             verdicts
                 .into_iter()
                 .map(|(msg_id, result, sub)| {
+                    let len = sub.len();
                     let frame = result.map(|header| Frame {
                         header,
                         body: shared.slice(sub.start + Header::SIZE..sub.end),
                         raw: shared.slice(sub),
                     });
-                    (msg_id, frame)
+                    (msg_id, frame, len)
                 })
                 .collect()
         };
 
-        for (msg_id, result) in routable {
+        for (msg_id, result, len) in routable {
             // The connection died while this frame was being worked on, and
             // may be back by now: nobody left in the map asked this socket.
             let Some(mut waiters) = inner.waiters_of(&life) else {
@@ -7807,13 +7811,10 @@ async fn receiver_loop(
             // Before the caller hears, so it finds its own sample reported.
             if let Some(timing) = waiter.as_ref().and_then(|w| w.timing.as_ref()) {
                 let (bytes, outcome) = match &result {
-                    Ok(frame) => (
-                        frame.raw.len(),
-                        RequestOutcome::Answered(frame.header.status),
-                    ),
+                    Ok(frame) => (len, RequestOutcome::Answered(frame.header.status)),
                     // Routed as an error, but the server did answer.
                     Err(Error::SessionExpired) => (
-                        Header::SIZE,
+                        len,
                         RequestOutcome::Answered(NtStatus::NETWORK_SESSION_EXPIRED),
                     ),
                     Err(_) => (0, RequestOutcome::Failed),

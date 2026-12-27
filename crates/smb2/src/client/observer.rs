@@ -5,6 +5,7 @@
 //! them. With no observer set, a request pays for one relaxed atomic load, and
 //! allocates nothing.
 
+use std::mem;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -69,24 +70,92 @@ pub enum RequestOutcome {
     Failed,
 }
 
+/// The consumer's observer, with its panics kept to itself.
+///
+/// It's called, and let go of, on the connection's own tasks, also while one
+/// of them unwinds, where a second panic would end the process.
+struct Guarded {
+    /// `Some` until it's dropped.
+    call: Option<RequestObserver>,
+    /// Set by its first panic. The requests already under way hold on to it,
+    /// and must not call it again.
+    panicked: AtomicBool,
+}
+
+impl Guarded {
+    /// `false` if it panicked just now.
+    fn hear(&self, sample: RequestSample) -> bool {
+        let Some(call) = &self.call else { return true };
+        if self.panicked.load(Ordering::Relaxed) {
+            return true;
+        }
+        let fine = quietly(|| call(sample));
+        if !fine {
+            self.panicked.store(true, Ordering::Relaxed);
+        }
+        fine
+    }
+}
+
+impl Drop for Guarded {
+    fn drop(&mut self) {
+        let call = self.call.take();
+        if !quietly(|| drop(call)) {
+            error!("the request observer panicked while it was dropped");
+        }
+    }
+}
+
+/// Run the consumer's code, and say whether it got through without a panic.
+fn quietly(run: impl FnOnce()) -> bool {
+    match catch_unwind(AssertUnwindSafe(run)) {
+        Ok(()) => true,
+        Err(payload) => {
+            // Leaked, because dropping it can panic as well.
+            mem::forget(payload);
+            false
+        }
+    }
+}
+
 /// The connection's observer, if it has one.
 #[derive(Default)]
 pub(crate) struct ObserverSlot {
     /// Whether `observer` is set, so a request finds out without the lock.
     on: AtomicBool,
-    observer: Mutex<Option<RequestObserver>>,
+    observer: Mutex<Option<Arc<Guarded>>>,
 }
 
 impl ObserverSlot {
     pub(crate) fn set(&self, observer: Option<RequestObserver>) {
-        let on = observer.is_some();
+        let observer = observer.map(|call| {
+            Arc::new(Guarded {
+                call: Some(call),
+                panicked: AtomicBool::new(false),
+            })
+        });
         let old = {
             let mut slot = self.observer.lock().unwrap();
-            self.on.store(on, Ordering::Relaxed);
-            std::mem::replace(&mut *slot, observer)
+            self.on.store(observer.is_some(), Ordering::Relaxed);
+            mem::replace(&mut *slot, observer)
         };
         // Not under the lock: what the consumer captured can do anything when
         // it's dropped.
+        drop(old);
+    }
+
+    /// Take `observer` out, unless the consumer has already set another.
+    fn remove(&self, observer: &Arc<Guarded>) {
+        let old = {
+            let mut slot = self.observer.lock().unwrap();
+            let current = slot.as_ref().is_some_and(|now| Arc::ptr_eq(now, observer));
+            if !current {
+                return;
+            }
+            self.on.store(false, Ordering::Relaxed);
+            slot.take()
+        };
+        // Not under the lock, as in `set`.
         drop(old);
     }
 
@@ -113,7 +182,7 @@ impl ObserverSlot {
 /// task's job share it.
 pub(crate) struct RequestTiming {
     slot: Arc<ObserverSlot>,
-    observer: RequestObserver,
+    observer: Arc<Guarded>,
     command: Command,
     queued_at: Instant,
     /// Set by the writer task, not by the caller it wakes: that one can run
@@ -152,11 +221,9 @@ impl RequestTiming {
             response_time: sent_at.map(|sent| at.saturating_duration_since(sent)),
             outcome,
         };
-        // This runs on the connection's own tasks, also while one of them
-        // unwinds, where a second panic would end the process.
-        if catch_unwind(AssertUnwindSafe(|| (self.observer)(sample))).is_err() {
+        if !self.observer.hear(sample) {
             error!("the request observer panicked, so it was removed from the connection");
-            self.slot.set(None);
+            self.slot.remove(&self.observer);
         }
     }
 }

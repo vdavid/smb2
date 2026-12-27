@@ -206,7 +206,7 @@ Before that, only the response deadline removed a waiter, which inflated the dia
 - **The writer task stamps "sent"**, ❌ not `mark_sent`, which runs in the caller once it's woken: that can be long after, and even after the answer.
 - **Where a request ends**: the receiver task as it routes an answer (before the caller hears), the response deadline, `tear_down` for every waiter it drains, and a failed send. `finish` reports only the first, since a dying connection can end a request from two sides. A dropped request isn't reported.
 - ❌ **Never call `finish` under a lock.** It runs the consumer's code, which may call `set_write_budget` or `outstanding_requests`, and would wait for itself. Pinned by `the_observer_may_call_back_into_the_connection_however_a_request_ends`.
-- **A panic in it is caught, and removes it.** It runs on the connection's own tasks, and in `EndsSocketLife::drop` while one unwinds, where a second panic aborts the process.
+- **A panic in it is caught, and removes it** (`Guarded`): only that observer, ❌ not one the consumer has set since, and it's never called again for requests already under way. It runs on the connection's own tasks, and in `EndsSocketLife::drop` while one unwinds, where a second panic aborts the process. ❌ Dropping it, or what it panicked with, runs the consumer's code too, so both go through `quietly`. Pinned by `an_observer_that_panics_as_it_goes_harms_nobody` (without it, the test process aborts).
 
 ## Response deadline
 

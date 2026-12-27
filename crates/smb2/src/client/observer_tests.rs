@@ -1,5 +1,6 @@
 //! What a [`RequestSample`] says, when one comes, and what the observer costs.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -242,6 +243,104 @@ async fn an_observer_that_panics_is_removed_and_the_connection_goes_on() {
     }
     assert!(calls.is_poisoned() || *calls.lock().unwrap() == 1);
     assert_eq!(Arc::strong_count(&calls), 1, "it was removed");
+}
+
+/// Two requests under way, each heard by the observer that was set when it
+/// started, and only then answered.
+async fn answer_two(conn: &Connection, mock: &MockTransport, meanwhile: impl FnOnce()) {
+    let answers = async {
+        while mock.sent_count() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        meanwhile();
+        mock.queue_responses(vec![echo_answer(), echo_answer()]);
+    };
+    let (a, b, ()) = tokio::join!(echo(conn), echo(conn), answers);
+    a.unwrap();
+    b.unwrap();
+}
+
+/// The panic is the old one's, so it can't cost the consumer the new one.
+#[tokio::test]
+async fn an_observer_that_panics_after_it_was_replaced_leaves_the_new_one() {
+    let mock = Arc::new(MockTransport::new());
+    let conn = setup_connection(&mock);
+    conn.on_request(Some(Arc::new(|_| panic!("a bug in the consumer's code"))));
+    let mut samples = Samples::default();
+    answer_two(&conn, &mock, || samples = watch(&conn)).await;
+    assert!(samples.lock().unwrap().is_empty());
+
+    mock.queue_response(echo_answer());
+    echo(&conn).await.unwrap();
+    assert_eq!(heard(&samples), [(Command::Echo, OK)]);
+}
+
+/// Removed means it isn't called again, for what was already under way too.
+#[tokio::test]
+async fn an_observer_that_panicked_is_never_called_again() {
+    let mock = Arc::new(MockTransport::new());
+    let conn = setup_connection(&mock);
+    let calls = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&calls);
+    conn.on_request(Some(Arc::new(move |_| {
+        counted.fetch_add(1, Ordering::Relaxed);
+        panic!("a bug in the consumer's code");
+    })));
+    answer_two(&conn, &mock, || ()).await;
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+struct PanicsOnDrop;
+
+impl Drop for PanicsOnDrop {
+    fn drop(&mut self) {
+        panic!("a bug in the consumer's destructor");
+    }
+}
+
+/// Letting go of an observer runs the consumer's code as well, on whatever
+/// task had it last, and so does letting go of what it panicked with.
+#[tokio::test]
+async fn an_observer_that_panics_as_it_goes_harms_nobody() {
+    let mock = Arc::new(MockTransport::new());
+    let conn = setup_connection(&mock);
+    let captured = PanicsOnDrop;
+    conn.on_request(Some(Arc::new(move |_| {
+        let _ = &captured;
+        std::panic::panic_any(PanicsOnDrop);
+    })));
+    answer_two(&conn, &mock, || ()).await;
+
+    let captured = PanicsOnDrop;
+    conn.on_request(Some(Arc::new(move |_| {
+        let _ = &captured;
+    })));
+    answer_two_more(&conn, &mock).await;
+    assert!(!conn.is_disconnected());
+}
+
+/// Replaced while its last request is out, so a task of ours lets go of it.
+async fn answer_two_more(conn: &Connection, mock: &MockTransport) {
+    mock.clear_sent();
+    answer_two(conn, mock, || conn.on_request(None)).await;
+}
+
+/// An expired session's refusal is an answer like any other, with its size.
+#[tokio::test]
+async fn an_expired_session_is_an_answer_with_its_own_size() {
+    let mock = Arc::new(MockTransport::new());
+    let conn = setup_connection(&mock);
+    let samples = watch(&conn);
+    let expired = build_write_error_response(NtStatus::NETWORK_SESSION_EXPIRED);
+    let size = expired.len() as u64;
+    mock.queue_response(expired);
+    assert!(matches!(echo(&conn).await, Err(Error::SessionExpired)));
+    let sample = samples.lock().unwrap()[0];
+    assert_eq!(
+        sample.outcome,
+        RequestOutcome::Answered(NtStatus::NETWORK_SESSION_EXPIRED)
+    );
+    assert_eq!(sample.response_bytes, size);
 }
 
 /// The time one round trip through the mock takes, the best of many rounds.
