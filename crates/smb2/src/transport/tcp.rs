@@ -162,7 +162,7 @@ impl TcpTransport {
     /// the caller's control.
     pub async fn connect_with(addr: impl fmt::Display, opts: ConnectOptions) -> Result<Self> {
         let host = addr.to_string();
-        let deadline = Instant::now() + opts.timeout;
+        let deadline = rt::deadline_after(opts.timeout);
 
         // Resolution is inside the budget, because it is part of the wait the
         // caller is bounding.
@@ -494,6 +494,21 @@ mod tests {
     // one for `TcpTransport`.
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpStream;
+
+    /// "However long it takes" is a time a caller may give. It used to overflow
+    /// the clock and panic.
+    #[tokio::test]
+    async fn connecting_without_a_time_limit_does_not_panic() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let err = TcpTransport::connect(addr, Duration::MAX)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, Error::ConnectFailed { .. }), "{err:?}");
+    }
 
     /// Build a framed message (4-byte header + payload).
     fn frame_message(payload: &[u8]) -> Vec<u8> {

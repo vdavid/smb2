@@ -24,9 +24,10 @@ use crate::rt;
 ///   promise that your quiet connection will recover, only that the server
 ///   behind it runs and is reachable.
 /// - **[`Error::Timeout`]**: something took the connection and didn't answer in
-///   time.
+///   time, or looking up the name took all of it.
 /// - **[`Error::ConnectFailed`]** or **[`Error::HostLookupFailed`]**: nothing
 ///   there could be reached. Within `timeout` too.
+/// - **[`Error::Io`]**: `addr` isn't a `host:port`, so nobody was asked.
 /// - **Any other error**: it hung up, or what it sent isn't SMB2. A server that
 ///   only speaks SMB1 ends here as well.
 ///

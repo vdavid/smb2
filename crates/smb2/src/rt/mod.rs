@@ -334,7 +334,7 @@ pub(crate) async fn timeout_at<F: Future>(
 /// `now + duration`, saturating to a deadline that never comes in practice.
 /// Tokio does the same (about 30 years out) so `Duration::MAX` means "no
 /// deadline" rather than an overflow panic.
-fn deadline_after(duration: Duration) -> Instant {
+pub(crate) fn deadline_after(duration: Duration) -> Instant {
     let now = Instant::now();
     now.checked_add(duration)
         .unwrap_or_else(|| now + Duration::from_secs(86_400 * 365 * 30))
