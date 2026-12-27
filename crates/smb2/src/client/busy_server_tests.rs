@@ -27,17 +27,17 @@ use crate::pack::{ReadCursor, Unpack};
 use crate::transport::{SendProgress, TransportReceive, TransportSend};
 use crate::types::{Command, FileId, MessageId, TreeId};
 
-const KIB: usize = 1024;
+pub(super) const KIB: usize = 1024;
 /// How often the socket takes a piece of a frame.
 const PIECE_EVERY: Duration = Duration::from_millis(500);
 
 /// A wire with nobody answering on the far end, unless a test says so.
-struct Socket {
+pub(super) struct Socket {
     /// Bytes per second it takes, `None` for "all at once", 0 for stuck.
     rate: Mutex<Option<usize>>,
     /// A transport that can't see inside a frame doesn't publish this.
     progress: Option<Arc<SendProgress>>,
-    answers_echo: AtomicBool,
+    pub(super) answers_echo: AtomicBool,
     /// Get stuck once the frame going out is taken.
     stick_next: AtomicBool,
     inbox: Mutex<Vec<Vec<u8>>>,
@@ -47,7 +47,7 @@ struct Socket {
 }
 
 impl Socket {
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Self::build(Some(Arc::new(SendProgress::new())))
     }
 
@@ -63,7 +63,7 @@ impl Socket {
         })
     }
 
-    fn connect(self: &Arc<Self>) -> Connection {
+    pub(super) fn connect(self: &Arc<Self>) -> Connection {
         let conn = Connection::from_transport(
             Box::new(Arc::clone(self)),
             Box::new(Arc::clone(self)),
@@ -74,7 +74,7 @@ impl Socket {
     }
 
     /// From now on, take `rate` bytes a second.
-    fn slow_to(&self, rate: usize) {
+    pub(super) fn slow_to(&self, rate: usize) {
         *self.rate.lock().unwrap() = Some(rate);
     }
 
@@ -84,16 +84,16 @@ impl Socket {
         self.slow_to(100 * KIB);
     }
 
-    fn stick(&self) {
+    pub(super) fn stick(&self) {
         self.slow_to(0);
     }
 
-    fn answer(&self, command: Command, id: MessageId) {
+    pub(super) fn answer(&self, command: Command, id: MessageId) {
         let mut header = Header::new_request(command);
         header.flags.set_response();
         header.credits = 1;
         header.message_id = id;
-        let frame = match command {
+        self.deliver(match command {
             Command::Echo => pack_message(&header, &EchoResponse),
             _ => pack_message(
                 &header,
@@ -104,12 +104,21 @@ impl Socket {
                     write_channel_info_length: 0,
                 },
             ),
-        };
+        });
+    }
+
+    /// Put a frame on the wire to the client.
+    pub(super) fn deliver(&self, frame: Vec<u8>) {
         self.inbox.lock().unwrap().push(frame);
         self.arrived.notify_one();
     }
 
-    fn taken(&self, command: Command) -> Vec<(MessageId, Instant)> {
+    /// How many frames it took, of any command.
+    pub(super) fn all_taken(&self) -> usize {
+        self.taken.lock().unwrap().len()
+    }
+
+    pub(super) fn taken(&self, command: Command) -> Vec<(MessageId, Instant)> {
         let taken = self.taken.lock().unwrap();
         let of = taken.iter().filter(|(c, ..)| *c == command);
         of.map(|&(_, id, at)| (id, at)).collect()
@@ -169,7 +178,7 @@ impl TransportReceive for Socket {
 }
 
 /// Brings a connection back on this socket.
-struct Dials(Arc<Socket>);
+pub(super) struct Dials(pub(super) Arc<Socket>);
 
 #[async_trait]
 impl SessionReviver for Dials {
@@ -183,9 +192,9 @@ impl SessionReviver for Dials {
 }
 
 /// How a request ended, and how long after it was started.
-type Ended = (Result<()>, Duration);
+pub(super) type Ended = (Result<()>, Duration);
 
-fn write_of(conn: &Connection, len: usize) -> JoinHandle<Ended> {
+pub(super) fn write_of(conn: &Connection, len: usize) -> JoinHandle<Ended> {
     let conn = conn.clone();
     tokio::spawn(async move {
         let body = WriteRequest {
@@ -209,7 +218,7 @@ fn write_of(conn: &Connection, len: usize) -> JoinHandle<Ended> {
 }
 
 /// Wait for a request, for at most an hour of the paused clock.
-async fn end_of(request: JoinHandle<Ended>) -> Ended {
+pub(super) async fn end_of(request: JoinHandle<Ended>) -> Ended {
     timeout(Duration::from_secs(3600), request)
         .await
         .expect("a request must not hang")
@@ -217,13 +226,13 @@ async fn end_of(request: JoinHandle<Ended>) -> Ended {
 }
 
 #[track_caller]
-fn assert_took(took: Duration, from: u64, to: u64) {
+pub(super) fn assert_took(took: Duration, from: u64, to: u64) {
     let range = Duration::from_secs(from)..=Duration::from_secs(to);
     assert!(range.contains(&took), "took {took:?}, expected {range:?}");
 }
 
 #[track_caller]
-fn assert_unresponsive(result: &Result<()>) {
+pub(super) fn assert_unresponsive(result: &Result<()>) {
     assert!(
         matches!(result, Err(Error::ServerUnresponsive { .. })),
         "expected the server to be declared unresponsive, got {result:?}"

@@ -134,12 +134,12 @@ Two traps when several sessions share the machine:
 
 | Container | Port | Focus |
 |-----------|------|-------|
-| smb-guest | 10445 | Guest auth, a named login mapped to guest is refused, CRUD, compound, pipelined, streamed write, streaming, progress, cancel, fs_info, reconnect, durable handles (a durable reader reclaimed across a reconnect, its oplock break, and a refused reopen of a rewritten file), a download resumed from its checkpoint across a reconnect (and refused once the file is rewritten), file watching |
+| smb-guest | 10445 | Guest auth, a named login mapped to guest is refused, CRUD, compound, pipelined, streamed write, streaming, progress, cancel, fs_info, reconnect, durable handles (a durable reader reclaimed across a reconnect, its oplock break, and a refused reopen of a rewritten file), a download resumed from its checkpoint across a reconnect (and refused once the file is rewritten), file watching, `probe_server` during an upload |
 | smb-auth | 10446 | NTLM auth, wrong-password rejection |
 | smb-signing | 10447 | Mandatory signing: write/read, compound, pipelined 512 KB, streamed write |
 | smb-signing-hmac | 10468 | SMB 3.1.1 only, mandatory signing, `server smb3 signing algorithms = HMAC-SHA256`: the server picks HMAC-SHA256 from the signing context and the session signs with it (issue #33). Connect, write, read |
 | smb-readonly | 10448 | Read-only share: list/read/stat succeed, write/delete/mkdir/streamed-write fail cleanly |
-| smb-ancient | 10449 | SMB1-only server: negotiate fails cleanly (not hang) |
+| smb-ancient | 10449 | SMB1-only server: negotiate and `probe_server` fail cleanly (not hang) |
 | smb-flaky | 10450 | 5s up / 5s down: connect during up, get clean error when down |
 | smb-slow | 10451 | 200ms latency: operations still work, pipelining under delay |
 | smb-encryption | 10452 | Mandatory encryption (AES-128-GCM, SMB 3.1.1): write/read, pipelined, streamed write, share listing |

@@ -22,7 +22,7 @@
 //! across an `.await`: `crypto → waiters → dfs_trees → estimated_rtt`,
 //! then, for the `inbound` and `liveness` readings, `inbound →
 //! last_frame_at` and `keepalive_after → waiters → inbound → last_frame_at →
-//! probes → outbound → response_timeout`, and last `last_unresponsive`.
+//! waiters → silence_limit → waiters → probes → outbound → response_timeout`, and last `last_unresponsive`.
 //! Each is held only as long as it takes to copy primitives out and
 //! release, and none is held while another is taken. `params` is an `OnceLock` (wait-free read). `preauth_hasher`
 //! and `receiver_task` are not touched by the snapshot.
@@ -250,7 +250,9 @@ pub enum Liveness {
     /// Work is outstanding and the wire has been quiet for `silent_for`,
     /// which proves nothing either way: not for long enough yet, or the
     /// probe is still in line behind data that keeps leaving, or it only just
-    /// went out, or the keepalive is off, and without probes a quiet
+    /// went out, or the silence limit
+    /// ([`Connection::set_silence_limit`](crate::client::Connection::set_silence_limit))
+    /// isn't up, or the keepalive is off, and without probes a quiet
     /// connection is only quiet. It never becomes [`Unresponsive`](Self::Unresponsive) with the
     /// keepalive off.
     Quiet {

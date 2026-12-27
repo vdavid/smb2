@@ -939,7 +939,11 @@ pub enum Error {
     /// disk looks the same from here.
     /// [`Connection::last_unresponsive`](crate::client::connection::Connection::last_unresponsive)
     /// has what the verdict rests on: whether a probe went out and when, how
-    /// much was still unsent, and how many requests were waiting.
+    /// much was still unsent, and how many requests were waiting. To wait
+    /// longer for such a server, use
+    /// [`Connection::set_silence_limit`](crate::client::connection::Connection::set_silence_limit),
+    /// and to ask whether it's still there,
+    /// [`probe_server`](crate::probe_server).
     ///
     /// The distinction from the other three is what it lets you conclude:
     ///

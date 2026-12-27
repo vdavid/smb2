@@ -2934,6 +2934,41 @@ async fn ancient_smb1_rejected_cleanly() {
     );
 }
 
+// ── Asking whether a server is still there (smb-guest, smb-ancient) ──
+
+/// `probe_server` needs no credentials, and leaves a running upload alone.
+#[tokio::test]
+#[ignore]
+async fn probing_a_server_during_an_upload_answers_and_disturbs_nothing() {
+    let _ = env_logger::try_init();
+    let (mut conn, tree) = connect_guest().await;
+    let path = "_test_probe_during_upload.bin";
+    let data: Vec<u8> = (0..=250u8).cycle().take(64 * 1024 * 1024).collect();
+
+    let mut probes = 0;
+    {
+        let upload = tree.write_file_pipelined(&mut conn, path, &data);
+        tokio::pin!(upload);
+        let written = loop {
+            tokio::select! {
+                written = &mut upload => break written,
+                answer = smb2::probe_server(GUEST_ADDR, TIMEOUT) => {
+                    answer.expect("the server is there");
+                    probes += 1;
+                }
+            }
+        };
+        assert_eq!(written.expect("upload"), data.len() as u64);
+    }
+    assert!(probes > 0, "the upload was over before the first answer");
+    let read = tree.read_file_pipelined(&mut conn, path).await;
+    assert!(read.expect("read back") == data);
+    tree.delete_file(&mut conn, path).await.expect("cleanup");
+
+    // One that only speaks SMB1 isn't a server this crate can use.
+    assert!(smb2::probe_server(ANCIENT_ADDR, TIMEOUT).await.is_err());
+}
+
 // ── Mandatory encryption (smb-encryption, share-level, SMB 3.1.1) ────
 
 /// Helper: SmbClient connected to the encryption server.

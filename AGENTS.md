@@ -151,6 +151,8 @@ src/
     times.rs              # FileTimes + Tree::set_times / set_handle_times (SET_INFO class 4); dates a read's CREATE already got
     busy_server_tests.rs  # Busy or dead: every case in LIVENESS.md, at the default timings on a paused clock
     LIVENESS.md           # When a silent server is declared dead, case by case, with times
+    silence_limit_tests.rs # Waiting longer for a silent server (`set_silence_limit`), and asking whether it's there
+    probe.rs              # probe_server: one NEGOTIATE on a connection of its own, to tell a busy server from a dead one
     fault_injection_tests.rs # Hostile-but-plausible servers: one that goes silent, one that goes away and comes back
     socket_lifecycle_tests.rs # The socket closes when the connection is finished with, over real loopback sockets
     stale_handle_tests.rs # A handle opened before a reconnect sends nothing into the new session

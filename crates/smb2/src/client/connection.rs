@@ -52,6 +52,10 @@ struct Waiter {
     /// said anything", and a request still in the send queue has not asked
     /// it anything yet.
     last_activity: std::time::Instant,
+    /// How much of the time since then the server spent in silences that are
+    /// over. A silence limit takes it off the request's own time; see
+    /// [`Inner::note_silence`].
+    in_silence: Duration,
     /// The `AsyncId` the server assigned in its interim STATUS_PENDING, if it
     /// sent one.
     ///
@@ -386,6 +390,11 @@ fn recent<T: Copy>(noted: &StdMutex<Option<(rt::Instant, T)>>) -> Option<T> {
 /// surfaces quickly, long enough to cost nothing.
 const CREDIT_STARVATION_RECHECK: Duration = Duration::from_millis(250);
 
+/// How often a wait with no deadline of its own, or a silence limit on top of
+/// it, looks at the clocks. The limit can change at any moment, so nothing may
+/// sleep until it's up.
+const SILENCE_RECHECK: Duration = Duration::from_secs(1);
+
 /// How long a request may go without any sign of life from the server before
 /// the caller gives up with [`Error::Timeout`].
 ///
@@ -677,6 +686,8 @@ enum Silence {
     /// It's long, but the server hasn't been asked for a sign of life, or not
     /// long enough ago, so waiting will tell.
     NotAskedYet,
+    /// It counts, and the consumer's silence limit isn't up yet.
+    WithinLimit,
     /// The server had every chance to say something.
     Unresponsive(UnresponsiveEvidence),
 }
@@ -749,6 +760,12 @@ struct OutboundClocks {
 #[derive(Clone, Copy)]
 struct FrameGoingOut {
     started_at: Instant,
+    /// The last sign that the link works: the socket took a byte, or the
+    /// server said something. The start, if there was none since.
+    last_sign_at: Instant,
+    /// How much of the time since the start went by in silences that are over,
+    /// like [`Waiter::in_silence`]. Kept only while a silence limit is set.
+    in_silence: Duration,
     /// `progress`'s count when the frame started.
     bytes_before: u64,
 }
@@ -763,8 +780,11 @@ impl Outbound {
     }
 
     fn begin_frame(&self) {
+        let now = rt::now();
         self.clocks.lock().unwrap().writing = Some(FrameGoingOut {
-            started_at: rt::now(),
+            started_at: now,
+            last_sign_at: now,
+            in_silence: Duration::ZERO,
             bytes_before: self.progress.snapshot().bytes,
         });
     }
@@ -1075,16 +1095,13 @@ async fn write_frames(
 
         let sending = async {
             let sending = pin!(sender.send(&job.bytes));
-            match deadline {
-                Some(d) => match send_in_time(&strong, &outbound, d, sending).await {
-                    Some(r) => r,
-                    None => Err(Error::SendTimeout {
-                        command: job.command,
-                        bytes: len,
-                        waited: rt::since(job.queued_at),
-                    }),
-                },
-                None => sending.await,
+            match send_in_time(&strong, &outbound, deadline, sending).await {
+                Some(r) => r,
+                None => Err(Error::SendTimeout {
+                    command: job.command,
+                    bytes: len,
+                    waited: rt::since(job.queued_at),
+                }),
             }
         };
         // The write first: one that finished counts as sent, and one that
@@ -1162,12 +1179,14 @@ async fn write_frames(
     }
 }
 
-/// Run one frame's write under the send timeout `limit`, or `None` when it's
-/// time to give up on the socket.
+/// Run one frame's write under the send timeout `limit` (`None` for no
+/// timeout), or give `None` when it's time to give up on the socket.
 ///
-/// A frame gets `limit` whatever happens. Past that it gets more only while
-/// the link shows it works: the socket took a byte lately
-/// ([`Inner::drain_window`]), or the server said something. And
+/// While nothing moves, a longer [silence limit](Inner::silence_limit) comes
+/// first: a server that reads nothing for a while looks like a stuck socket.
+/// Without one, a frame gets `limit` whatever happens. Past that it gets more
+/// only while the link shows it works: the socket took a byte lately
+/// ([`Inner::liveness_window`]), or the server said something. And
 /// [`ALIVE_DEADLINE_FACTOR`] times `limit` in all: a socket taking a byte now
 /// and then would otherwise hold its caller for good.
 ///
@@ -1177,28 +1196,56 @@ async fn write_frames(
 async fn send_in_time(
     inner: &Inner,
     outbound: &Outbound,
-    limit: Duration,
+    limit: Option<Duration>,
     mut sending: Pin<&mut (impl Future<Output = Result<()>> + Send)>,
 ) -> Option<Result<()>> {
-    let patience = limit.min(inner.drain_window());
-    let mut left = limit;
+    let mut left = limit.unwrap_or(SILENCE_RECHECK);
     loop {
         // Tries the write before it looks at the time, so a frame the socket
         // takes at once goes out however short the limit is.
-        if let Ok(result) = rt::timeout(left, sending.as_mut()).await {
+        let nap = match inner.silence_limit() {
+            Some(_) => left.min(SILENCE_RECHECK),
+            None => left,
+        };
+        if let Ok(result) = rt::timeout(nap, sending.as_mut()).await {
             return Some(result);
         }
         // Before the clocks are read: time this process spent asleep isn't
         // the socket's.
         inner.forgive_scheduling_stall();
+        let silence_limit = inner.silence_limit();
+        let window = inner.liveness_window();
         let heard = inner.last_heard();
-        let clocks = outbound.clocks();
-        let age = rt::since(clocks.writing?.started_at);
+        let mut clocks = outbound.clocks();
+        let last_byte_at = clocks.last_byte_at;
+        let frame = clocks.writing.as_mut()?;
+
+        let sign_at = last_byte_at.max(heard).max(Some(frame.last_sign_at))?;
+        let gap = sign_at.saturating_duration_since(frame.last_sign_at);
+        if silence_limit.is_some() && gap >= window {
+            frame.in_silence += gap;
+        }
+        frame.last_sign_at = sign_at;
+        let silent_for = rt::since(sign_at);
+        let patience = limit.map_or(window, |limit| limit.min(window));
+        if silence_limit.is_some_and(|most| patience <= silent_for && silent_for < most) {
+            left = SILENCE_RECHECK;
+            continue;
+        }
+
+        let Some(limit) = limit else {
+            if silence_limit.is_some_and(|most| silent_for >= most.max(window)) {
+                return None;
+            }
+            left = SILENCE_RECHECK;
+            continue;
+        };
+        let excused = silence_limit.map_or(Duration::ZERO, |most| frame.in_silence.min(most));
+        let age = rt::since(frame.started_at).saturating_sub(excused);
         let by_frame = limit.saturating_sub(age);
         // A transport without byte counts keeps its plain timeout per frame.
         let heard = heard.filter(|_| !outbound.whole_frames_only);
-        let by_link = clocks
-            .last_byte_at
+        let by_link = last_byte_at
             .max(heard)
             .map_or(Duration::ZERO, |at| patience.saturating_sub(rt::since(at)));
         let ceiling = limit.saturating_mul(ALIVE_DEADLINE_FACTOR);
@@ -2403,6 +2450,10 @@ struct Inner {
     /// How long a request may go unanswered before its caller gives up, or
     /// `None` to wait indefinitely. See `Connection::set_response_timeout`.
     response_timeout: StdMutex<Option<std::time::Duration>>,
+    /// How long the server may be silent before the connection ends, where
+    /// that's longer than the other limits allow, or `None` to add nothing.
+    /// See `Connection::set_silence_limit`.
+    silence_limit: StdMutex<Option<Duration>>,
     /// When the server last put a frame on the wire for us, or `None` if it
     /// never has.
     ///
@@ -2792,6 +2843,7 @@ impl Inner {
             }),
             send_tally: SendTally::default(),
             response_timeout: StdMutex::new(Some(RESPONSE_TIMEOUT)),
+            silence_limit: StdMutex::new(None),
             last_frame_at: StdMutex::new(None),
             inbound: StdMutex::new(Inbound {
                 progress: Arc::new(ReceiveProgress::new()),
@@ -3218,7 +3270,8 @@ impl Inner {
         );
 
         let started = rt::now();
-        let deadline = started + self.credits.wait_timeout();
+        let mut deadline = started + self.credits.wait_timeout();
+        let mut last_look = started;
         let mut reserving = Box::pin(self.credits.reserve(charge));
         loop {
             // `select` polls the reservation first, so credits that land in
@@ -3243,9 +3296,18 @@ impl Inner {
                 Either::Right((_, still_reserving)) => {
                     #[cfg(test)]
                     self.run_before_judging_credits();
+                    // A silent server grants nothing, so a silence the limit
+                    // allows doesn't count.
+                    let now = rt::now();
+                    if self.silence_limit().is_some()
+                        && matches!(self.judge_silence(), Silence::WithinLimit)
+                    {
+                        deadline += now.saturating_duration_since(last_look);
+                    }
+                    last_look = now;
                     if self.starved(charge)
                         || self.credits.can_never_fund(charge)
-                        || rt::now() >= deadline
+                        || now >= deadline
                     {
                         self.metrics
                             .credit_starvations
@@ -3320,7 +3382,38 @@ impl Inner {
 
     /// Record that the server put a frame on the wire just now.
     fn note_server_spoke(&self) {
-        *self.last_frame_at.lock().unwrap() = Some(rt::now());
+        let now = rt::now();
+        let before = self.last_frame_at.lock().unwrap().replace(now);
+        self.note_silence(before, now);
+    }
+
+    /// The server just broke a silence that ran from `before` (`None` if it
+    /// never spoke) to `now`. Note it on the requests that sat through it.
+    ///
+    /// With a silence limit, the server may take that long, so it can't count
+    /// against the requests: they went out together, it gets to them one by
+    /// one, and without this the last ones would be past every deadline the
+    /// moment it's back. Only silences past the
+    /// [liveness window](Self::liveness_window) count. ❌ Not shorter ones, or
+    /// a server that answers nothing but probes would never be done with a
+    /// request it forgot.
+    fn note_silence(&self, before: Option<Instant>, now: Instant) {
+        let window = self.liveness_window();
+        if before.is_some_and(|before| now.saturating_duration_since(before) < window) {
+            return;
+        }
+        for waiter in self.waiters.lock().unwrap().values_mut() {
+            let Some(sent_at) = waiter.sent_at else {
+                continue;
+            };
+            let from = sent_at
+                .max(waiter.last_activity)
+                .max(before.unwrap_or(sent_at));
+            let gap = now.saturating_duration_since(from);
+            if gap >= window {
+                waiter.in_silence += gap;
+            }
+        }
     }
 
     /// Start reading inbound counts from a new transport's counter, retiring
@@ -3363,13 +3456,16 @@ impl Inner {
     fn last_heard(&self) -> Option<std::time::Instant> {
         let progress = Arc::clone(&self.inbound.lock().unwrap().progress);
         let byte_at = progress.snapshot().last_byte_at;
-        let mut last = self.last_frame_at.lock().unwrap();
-        if let Some(byte_at) = byte_at {
-            if last.is_none_or(|t| byte_at > t) {
-                *last = Some(byte_at);
-            }
+        let (before, last) = {
+            let mut last = self.last_frame_at.lock().unwrap();
+            let before = *last;
+            *last = before.max(byte_at);
+            (before, *last)
+        };
+        if let Some(now) = last.filter(|_| last != before) {
+            self.note_silence(before, now);
         }
-        *last
+        last
     }
 
     /// How long since the server last said anything, or `None` if it never
@@ -3489,6 +3585,7 @@ impl Inner {
             clocks.last_byte_at.iter_mut().for_each(shift);
             if let Some(frame) = clocks.writing.as_mut() {
                 shift(&mut frame.started_at);
+                shift(&mut frame.last_sign_at);
             }
         }
         self.metrics
@@ -3554,6 +3651,31 @@ impl Inner {
         }
     }
 
+    /// The consumer's silence limit, if it applies. With the keepalive off it
+    /// doesn't: nobody asks the server anything, so silence means nothing.
+    ///
+    /// Nor does it while all we wait for is a handshake: there's no work yet
+    /// for the server to be busy with, and a reconnect that waited here would
+    /// spend its whole budget on the first attempt.
+    ///
+    /// ❌ Read it anew on every look, never once per wait: it may change while
+    /// a transfer runs, and has to count for the requests under way.
+    fn silence_limit(&self) -> Option<Duration> {
+        (*self.keepalive_after.lock().unwrap())?;
+        let limit = (*self.silence_limit.lock().unwrap())?;
+        let waiters = self.waiters.lock().unwrap();
+        // The probe may go out next to it.
+        let not_a_probe = |c: &Command| *c != Command::Echo;
+        let mut commands = waiters
+            .values()
+            .map(|w| w.command)
+            .filter(not_a_probe)
+            .peekable();
+        let handshake_only = commands.peek().is_some()
+            && commands.all(|c| matches!(c, Command::Negotiate | Command::SessionSetup));
+        (!handshake_only).then_some(limit)
+    }
+
     /// What the server's silence says about it right now.
     ///
     /// The one place that decides busy or dead, for the response deadline, the
@@ -3578,6 +3700,9 @@ impl Inner {
     ///   have is with the server and it answers none of it, which is the wedge
     ///   itself.
     ///
+    /// A [silence limit](Self::silence_limit) comes before all of that: until
+    /// it's up, nothing is concluded.
+    ///
     /// ❌ Keep the ceiling. A long poll has no deadline of its own, so on a
     /// connection that drains forever and hears nothing it would never end.
     fn judge_silence(&self) -> Silence {
@@ -3590,13 +3715,18 @@ impl Inner {
         if quiet < after.saturating_mul(LIVENESS_WINDOW_PROBES) {
             return Silence::NoEvidence;
         }
+        let limit = self.silence_limit();
+        if limit.is_some_and(|limit| quiet < limit) {
+            return Silence::WithinLimit;
+        }
         let evidence = self.unresponsive_evidence(quiet);
         let undecided = match evidence.probe {
             ProbeEvidence::Unanswered { sent_ago } => sent_ago < after,
             _ => self.still_draining(&evidence),
         };
         let ceiling = (*self.response_timeout.lock().unwrap())
-            .map(|timeout| timeout.saturating_mul(ALIVE_DEADLINE_FACTOR));
+            .map(|timeout| timeout.saturating_mul(ALIVE_DEADLINE_FACTOR))
+            .or(limit);
         if undecided && ceiling.is_none_or(|ceiling| quiet < ceiling) {
             Silence::NotAskedYet
         } else {
@@ -3604,12 +3734,13 @@ impl Inner {
         }
     }
 
-    /// How recently the socket must have taken a byte to count as draining.
+    /// How long silence has to last before it means anything, and how recently
+    /// the socket must have taken a byte to count as draining.
     ///
-    /// The liveness window, because a socket takes bytes in bursts: Linux
+    /// The same for the socket, because it takes bytes in bursts: Linux
     /// reports room again only once a third of the send buffer is free, which
     /// on a slow link is many seconds of nothing.
-    fn drain_window(&self) -> Duration {
+    fn liveness_window(&self) -> Duration {
         let after = *self.keepalive_after.lock().unwrap();
         after
             .unwrap_or(KEEPALIVE_AFTER)
@@ -3623,7 +3754,7 @@ impl Inner {
     /// nothing waiting, a byte it took says nothing: it buffers for a dead
     /// host too.
     fn still_draining(&self, evidence: &UnresponsiveEvidence) -> bool {
-        let recent = |ago| ago < self.drain_window();
+        let recent = |ago| ago < self.liveness_window();
         evidence.unsent_bytes > 0 && evidence.since_last_byte_sent.is_some_and(recent)
     }
 
@@ -3660,6 +3791,18 @@ impl Inner {
             .unwrap()
             .get(&msg_id)
             .map(|w| now.saturating_duration_since(w.last_activity))
+    }
+
+    /// How much of [`waiter_idle_for`](Self::waiter_idle_for) the silence
+    /// limit excuses: what went by in silences that are over, up to the limit,
+    /// so every wait still ends. Nothing without a limit.
+    fn excused(&self, msg_id: MessageId) -> Duration {
+        let Some(limit) = self.silence_limit() else {
+            return Duration::ZERO;
+        };
+        let waiters = self.waiters.lock().unwrap();
+        let in_silence = waiters.get(&msg_id).map(|w| w.in_silence);
+        in_silence.unwrap_or_default().min(limit)
     }
 
     fn starvation(&self, charge: u16, waited: Duration) -> Error {
@@ -6221,6 +6364,7 @@ impl Connection {
                 registered_at: now,
                 sent_at: None,
                 last_activity: now,
+                in_silence: Duration::ZERO,
                 async_id: None,
                 timing: timing.clone(),
             },
@@ -6339,9 +6483,7 @@ impl Connection {
                 };
             }
         }
-        let window = (*self.inner.keepalive_after.lock().unwrap())
-            .unwrap_or(KEEPALIVE_AFTER)
-            .saturating_mul(LIVENESS_WINDOW_PROBES);
+        let window = self.inner.liveness_window();
         match self.inner.server_silent_for() {
             Some(heard) if heard < window => Liveness::Alive,
             _ => Liveness::Quiet { silent_for },
@@ -6388,20 +6530,14 @@ impl Connection {
         mut guard: WaiterGuard,
         command: Command,
     ) -> Result<Frame> {
-        let timeout = *self.inner.response_timeout.lock().unwrap();
-        let Some(timeout) = timeout else {
-            return guard.recv().await;
-        };
         if is_long_poll(command) {
+            let timeout = *self.inner.response_timeout.lock().unwrap();
             // No refresh on this path. Retiring a subscription is only useful
             // to whoever can issue its replacement, and a caller who reached a
             // long poll through `execute` has already handed us the only
             // handle to it. `Watcher` owns that loop and takes
             // `await_long_poll_refreshable` instead.
-            return match self
-                .await_long_poll(guard, command, Some(timeout), None)
-                .await?
-            {
+            return match self.await_long_poll(guard, command, timeout, None).await? {
                 LongPollOutcome::Answered(frame) => Ok(frame),
                 LongPollOutcome::RefreshDue { .. } => unreachable!(
                     "the refresh is switched off on this path, so nothing can ask for one"
@@ -6428,10 +6564,8 @@ impl Connection {
         command: Command,
     ) -> Result<Frame> {
         let msg_id = guard.msg_id();
+        // `None` waits for good, unless a silence limit says otherwise.
         let timeout = *self.inner.response_timeout.lock().unwrap();
-        let Some(timeout) = timeout else {
-            return guard.recv().await;
-        };
         debug_assert!(
             !is_long_poll(command),
             "long polls wait through await_long_poll"
@@ -6440,11 +6574,13 @@ impl Connection {
         // more patience, never for unlimited patience. A server answering ECHO
         // that still has not answered THIS is stalled in a way waiting cannot
         // fix, and reconnecting beats waiting.
-        let alive_ceiling = timeout.saturating_mul(ALIVE_DEADLINE_FACTOR);
+        let alive_ceiling = timeout.map(|t| t.saturating_mul(ALIVE_DEADLINE_FACTOR));
 
         // Check often enough that a short timeout is honored promptly, rarely
         // enough that the default costs one wakeup a second per request.
-        let tick = (timeout / 4).clamp(Duration::from_millis(25), Duration::from_secs(1));
+        let tick = timeout.map_or(SILENCE_RECHECK, |t| {
+            (t / 4).clamp(Duration::from_millis(25), Duration::from_secs(1))
+        });
         let mut receiving = Box::pin(guard.recv());
         let mut extended = false;
         loop {
@@ -6463,7 +6599,7 @@ impl Connection {
             // `None` means the response has been routed and the next
             // poll will produce it — never a timeout.
             if let Some(idle) = self.inner.waiter_idle_for(msg_id) {
-                if idle < timeout {
+                if timeout.is_some_and(|timeout| idle < timeout) {
                     continue;
                 }
                 // Before dropping out of the waiters map: `quiet_for` measures
@@ -6471,7 +6607,29 @@ impl Connection {
                 // deregisters first takes the evidence with it.
                 let silence = self.inner.judge_silence();
                 let alive = self.inner.liveness_is_proven();
-                if idle < alive_ceiling && (alive || matches!(silence, Silence::NotAskedYet)) {
+                let within_limit = matches!(silence, Silence::WithinLimit);
+                let Some(alive_ceiling) = alive_ceiling else {
+                    // Without a timeout, only a silence limit that's up ends
+                    // it. Compared, not only looked for: one set since the
+                    // verdict was reached had no part in it.
+                    match silence {
+                        Silence::Unresponsive(evidence)
+                            if self
+                                .inner
+                                .silence_limit()
+                                .is_some_and(|limit| evidence.silent_for >= limit) =>
+                        {
+                            drop(receiving);
+                            return Err(self.give_up_on_server(guard, evidence, command));
+                        }
+                        _ => continue,
+                    }
+                };
+                // Read after `judge_silence`, which notes a silence that just
+                // ended.
+                let own_time = idle.saturating_sub(self.inner.excused(msg_id));
+                let undecided = alive || matches!(silence, Silence::NotAskedYet);
+                if within_limit || (undecided && own_time < alive_ceiling) {
                     if !extended {
                         extended = true;
                         self.inner
@@ -6480,32 +6638,28 @@ impl Connection {
                             .fetch_add(1, Ordering::Relaxed);
                         let why = if alive {
                             "the server is answering on this connection"
+                        } else if within_limit {
+                            "the silence limit isn't up"
                         } else {
                             "our own data is still on its way out, ahead of the probe"
                         };
                         debug!(
-                            "slow but alive: cmd={:?}, msg_id={}, silent for {:?}, but {why}; \
-                             waiting up to {:?}",
-                            command, msg_id.0, idle, alive_ceiling
+                            "waiting on: cmd={:?}, msg_id={}, silent for {:?}, but {why}",
+                            command, msg_id.0, idle
                         );
                     }
                     continue;
                 }
                 // Ends the wait's borrow of the guard.
                 drop(receiving);
-                guard.give_up();
-                guard.report_timeout();
-                self.inner
-                    .metrics
-                    .response_timeouts
-                    .fetch_add(1, Ordering::Relaxed);
                 // Two different diagnoses, and the error has to say
                 // which: a connection that went quiet is a network or
                 // server death, while one that kept answering has a
                 // single stalled operation on it.
                 if let Silence::Unresponsive(evidence) = silence {
-                    return Err(self.declare_unresponsive(evidence, command, msg_id));
+                    return Err(self.give_up_on_server(guard, evidence, command));
                 }
+                self.give_up_waiting(guard);
                 warn!(
                     "no response: cmd={:?}, msg_id={}, silent for {:?}; giving up — \
                              nothing here says the connection itself is gone, so this is one \
@@ -6515,6 +6669,28 @@ impl Connection {
                 return Err(Error::Timeout);
             }
         }
+    }
+
+    /// End one wait that ran out of time.
+    fn give_up_waiting(&self, guard: &mut WaiterGuard) {
+        guard.give_up();
+        guard.report_timeout();
+        self.inner
+            .metrics
+            .response_timeouts
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// End one wait that ran out of time, and the connection with it.
+    fn give_up_on_server(
+        &self,
+        guard: &mut WaiterGuard,
+        evidence: UnresponsiveEvidence,
+        command: Command,
+    ) -> Error {
+        let msg_id = guard.msg_id();
+        self.give_up_waiting(guard);
+        self.declare_unresponsive(evidence, command, msg_id)
     }
 
     /// Wait for a long-poll command, with a refresh cycle underneath it.
@@ -6569,12 +6745,12 @@ impl Connection {
         refresh: Option<Duration>,
     ) -> Result<LongPollOutcome> {
         let msg_id = guard.msg_id();
-        // Nothing to wake up for: no death bound and no refresh means the wait
-        // is unbounded.
-        let Some(shortest) = [budget, refresh].into_iter().flatten().min() else {
-            return guard.recv().await.map(LongPollOutcome::Answered);
-        };
-        let tick = (shortest / 4).clamp(Duration::from_millis(25), Duration::from_secs(1));
+        // Wakes up even with neither: a silence limit may be set, now or
+        // later.
+        let shortest = [budget, refresh].into_iter().flatten().min();
+        let tick = shortest.map_or(SILENCE_RECHECK, |shortest| {
+            (shortest / 4).clamp(Duration::from_millis(25), Duration::from_secs(1))
+        });
         loop {
             // A fresh `recv()` future per tick rather than one long-lived one.
             // Cancelling it loses nothing — the `oneshot` holds the value until
@@ -6601,6 +6777,8 @@ impl Connection {
                 Silence::Unresponsive(evidence) => Some(evidence),
                 _ => None,
             };
+            // Without a budget, only a silence limit ends it.
+            let budget = budget.or_else(|| self.inner.silence_limit());
             if let Some(evidence) =
                 verdict.filter(|e| budget.is_some_and(|budget| e.silent_for >= budget))
             {
@@ -6713,8 +6891,86 @@ impl Connection {
     /// times this value (three minutes) in two cases: the server still answers
     /// on this connection, or nobody could ask it yet, because the probe waits
     /// behind an upload that's still going out.
+    ///
+    /// For a server that can go silent for longer than this and come back,
+    /// there's [`set_silence_limit`](Self::set_silence_limit).
     pub fn set_response_timeout(&self, after: Option<Duration>) {
         *self.inner.response_timeout.lock().unwrap() = after;
+    }
+
+    /// Wait longer for a server that says nothing at all, or `None` (the
+    /// default) for the usual time, about 30 seconds.
+    ///
+    /// Set it when your server can be busy for longer than that. Some servers
+    /// handle one connection's requests one at a time, and while one waits for
+    /// a slow disk, they answer nothing on that connection, and don't read
+    /// from it either. From here that looks just like a server that's gone, so
+    /// the crate gives the connection up. The transfer fails, though the
+    /// server might have been back a minute later.
+    ///
+    /// **What it bounds**: how long the server may go without sending a single
+    /// byte while a request is on its way or waits for an answer. Any byte
+    /// starts the count over, so a transfer that moves can take as long as it
+    /// likes, and so can an idle connection.
+    ///
+    /// **When it runs out**, the connection ends, and every request on it
+    /// fails: with [`Error::ServerUnresponsive`], or with
+    /// [`Error::SendTimeout`] or [`Error::Disconnected`] if it hadn't been sent
+    /// yet. With [`auto_reconnect`](crate::client::ClientConfig::auto_reconnect)
+    /// on, the connection can be brought back as after any other loss.
+    ///
+    /// **The price**: a server that's really gone is noticed that much later
+    /// too. To find out sooner, ask it with
+    /// [`probe_server`](crate::probe_server) while you wait, and call
+    /// [`mark_dead`](Self::mark_dead) if nobody answers. There's an example.
+    ///
+    /// Next to the other settings:
+    ///
+    /// - It only adds time. A value below what the timeouts allow anyway
+    ///   changes nothing. To give up sooner, lower
+    ///   [`set_response_timeout`](Self::set_response_timeout).
+    /// - [`set_response_timeout`](Self::set_response_timeout) is about one
+    ///   request, this about the whole server. A server that answers others but
+    ///   not this one still gets the response timeout's time, and the silences
+    ///   it had meanwhile don't count against the request (up to this limit in
+    ///   total).
+    /// - [`set_send_timeout`](Self::set_send_timeout) doesn't end a silence
+    ///   this allows, so an upload stuck halfway waits as well.
+    /// - [`set_credit_wait_timeout`](Self::set_credit_wait_timeout) stops
+    ///   counting once the server has been silent for three
+    ///   [keepalive](Self::set_keepalive) intervals (15 s), so leave it above
+    ///   that.
+    /// - With the response timeout or the send timeout off (`None`), this is
+    ///   the only limit on a silence.
+    /// - The [keepalive](Self::set_keepalive) has to be on, as it is by
+    ///   default. Without it this does nothing.
+    /// - [`set_write_budget`](Self::set_write_budget) limits how much is on its
+    ///   way, not for how long. If your uploads are what keeps the server busy,
+    ///   a smaller budget makes the silences shorter, and this gets you through
+    ///   the ones that remain.
+    /// - Connecting and reconnecting keep their own limits.
+    ///
+    /// It's for this connection and its clones, stays set when it reconnects,
+    /// and a connection to a DFS target opened later starts with the same
+    /// value. You can change it at any time, and it counts at once (within
+    /// about a second) for the requests already waiting.
+    ///
+    /// ```no_run
+    /// # fn example(client: &smb2::SmbClient) {
+    /// use std::time::Duration;
+    ///
+    /// // This NAS can be busy with its disks for minutes.
+    /// client.connection().set_silence_limit(Some(Duration::from_secs(600)));
+    /// # }
+    /// ```
+    pub fn set_silence_limit(&self, limit: Option<Duration>) {
+        *self.inner.silence_limit.lock().unwrap() = limit;
+    }
+
+    /// The silence limit set right now, or `None` if there is none. See
+    /// [`set_silence_limit`](Self::set_silence_limit).
+    pub fn silence_limit(&self) -> Option<Duration> {
+        *self.inner.silence_limit.lock().unwrap()
     }
 
     /// The response deadline currently in force. See
@@ -6740,6 +6996,9 @@ impl Connection {
     /// accepting writes while TCP stays `ESTABLISHED` is invisible to every
     /// other deadline in the crate, and produced a permanent, silent wedge
     /// before this existed.
+    ///
+    /// A longer [silence limit](Self::set_silence_limit) comes first while
+    /// neither the socket nor the server gives a sign of life.
     ///
     /// Raise it for a link so slow that a `MaxWriteSize` frame legitimately
     /// takes longer than six times this value.
@@ -8109,6 +8368,7 @@ fn inspect_sub_frame(
         let mut waiters = inner.waiters_of(life);
         if let Some(waiter) = waiters.as_mut().and_then(|w| w.get_mut(&header.message_id)) {
             waiter.last_activity = rt::now();
+            waiter.in_silence = Duration::ZERO;
             // Remember the id a CANCEL for this request will have to carry
             // (MS-SMB2 § 3.2.4.24). The interim response is the only place the
             // server ever states it.

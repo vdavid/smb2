@@ -163,6 +163,9 @@ pub use client::connection::{
 };
 pub use client::session::Session;
 
+// Is the server still there? Asked over a connection of its own.
+pub use client::probe_server;
+
 // Diagnostics: snapshot tree returned by `SmbClient::diagnostics()` /
 // `Connection::diagnostics()`.
 pub use client::diagnostics::{

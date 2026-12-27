@@ -27,6 +27,7 @@ pub mod observer;
 #[cfg(test)]
 mod observer_tests;
 pub mod pipeline;
+mod probe;
 pub mod read_ahead;
 pub(crate) mod reopen;
 #[cfg(test)]
@@ -37,6 +38,8 @@ mod resume_tests;
 pub mod security;
 pub mod session;
 pub mod shares;
+#[cfg(test)]
+mod silence_limit_tests;
 pub(crate) mod small_write;
 #[cfg(all(test, feature = "smol"))]
 mod smol_runtime_tests;
@@ -76,6 +79,7 @@ pub use directory::{DirectoryReader, ListOptions};
 pub use durable::{DurableHandle, DurableOpen, FileIdentity};
 pub use observer::{RequestObserver, RequestOutcome, RequestSample};
 pub use pipeline::{Op, OpResult, Pipeline};
+pub use probe::probe_server;
 pub use resolve::Resolved;
 pub use security::{Dacl, SecurityDescriptor};
 pub use session::Session;
@@ -1785,6 +1789,7 @@ impl SmbClient {
         // And it inherits the bounds the consumer set on the primary, rather
         // than silently falling back to the defaults.
         conn.set_reconnect_policy(self.connections.primary().reconnect_policy());
+        conn.set_silence_limit(self.connections.primary().silence_limit());
 
         self.connections.insert_extra(
             target_addr.to_string(),
@@ -3279,7 +3284,7 @@ mod tests {
     use std::sync::Arc;
 
     /// Build a negotiate response.
-    fn build_negotiate_response() -> Vec<u8> {
+    pub(super) fn build_negotiate_response() -> Vec<u8> {
         let mut h = Header::new_request(Command::Negotiate);
         h.flags.set_response();
         h.credits = 32;

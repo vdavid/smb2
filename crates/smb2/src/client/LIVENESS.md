@@ -1,6 +1,6 @@
 # Busy or dead: what the server's silence means
 
-How a connection decides that a silent server is gone. The code is `Inner::judge_silence` and `send_in_time` in `connection.rs`; each case below is pinned in `busy_server_tests.rs`, at the default settings on a paused clock. The probe itself is in `CLAUDE.md` § Liveness.
+How a connection decides that a silent server is gone. The code is `Inner::judge_silence` and `send_in_time` in `connection.rs`; each case below is pinned in `busy_server_tests.rs`, and the silence limit in `silence_limit_tests.rs`, at the default settings on a paused clock. The probe itself is in `CLAUDE.md` § Liveness.
 
 A silent server is either gone or busy, and the connection can't see which. It can see two things on its own side: whether it asked for a sign of life, and whether its own data still leaves. Those decide.
 
@@ -20,7 +20,7 @@ Times are at the defaults: 30 s response timeout, 20 s send timeout, 5 s keepali
 - **A probe stuck in our own queue, bytes still leaving.** Nobody asked the server yet, so the request waits on. It ends when the probe has been out for 5 s without an answer, or when bytes stop leaving, and after 3 minutes of silence at the latest.
 - **A probe stuck in our own queue, nothing leaving.** The frame ahead of it ends the connection with `SendTimeout`, 20 s after it started, or 15 s after the socket's last byte or the server's last word if that's later. With the send timeout off, `ServerUnresponsive` after 30 s.
 - **No credit for a probe.** With nothing of ours waiting, everything is with the server and it answers none of it: `ServerUnresponsive` after 30 s. With a backlog, once that is out or stops moving, and after 3 minutes at the latest.
-- **A server that reads nothing for minutes, waiting for its disk.** From here it looks exactly like a dead one, and it ends the same way: after 30 s if everything was sent, after at most 20 s if a frame is stuck. Nothing the socket says can tell the two apart; only a second connection could.
+- **A server that reads nothing for minutes, waiting for its disk.** From here it looks exactly like a dead one, and it ends the same way: after 30 s if everything was sent, after at most 20 s if a frame is stuck. Nothing the socket says can tell the two apart; only a second connection could. That's what the silence limit and `probe_server` below are for.
 - **A dead server, or a cable pulled.** The same: 30 s, or at most 20 s after its last byte in the middle of an upload.
 - **A server that restarted.** Its reset or hang-up ends the connection with `Disconnected` at once. If none arrives, it's a dead server.
 - **A laptop back from sleep.** The time asleep is taken off every clock here, the frame going out and the probe included (`forgive_scheduling_stall`). If the connection didn't survive, it ends within what was left of the 30 s, or of the 20 s for a frame half sent (15 s if less was left).
@@ -28,11 +28,29 @@ Times are at the defaults: 30 s response timeout, 20 s send timeout, 5 s keepali
 - **A server that answers while our socket takes nothing.** 2 minutes, then `SendTimeout`: it's alive, but this connection doesn't work.
 - **A request waiting for a credit.** It hasn't been sent, so it has its own limit: `CreditStarvation` after 30 s (`set_credit_wait_timeout`), and the connection stays. Sooner if the connection ends first (`Disconnected`), or once no answer is on its way and the credits left can't cover it (`CreditStarvation`, within 250 ms).
 
-Every wait has an end while the timeouts and the keepalive are on: a request 3 minutes after the last sign of life for it, a frame 2 minutes after it started. ❌ Don't drop either ceiling: a CHANGE_NOTIFY has no deadline of its own, and a socket can take a byte now and then forever.
+Every wait has an end while the timeouts and the keepalive are on: a request 3 minutes after the last sign of life for it, a frame 2 minutes after it started, both later with a silence limit. ❌ Don't drop either ceiling: a CHANGE_NOTIFY has no deadline of its own, and a socket can take a byte now and then forever.
 
 With the keepalive off there's no probe and no verdict: a request ends with `Timeout`, and the connection stays. A CHANGE_NOTIFY then waits for as long as it takes, which was always so.
 
 **Waiting isn't sleeping.** The sleep correction goes by whether the connection's loops still tick, so the keepalive loop ticks on while its probe is stuck, at the pace `set_keepalive` asks for right now. ❌ Without that, one stuck frame made the connection take its own waits for sleep and put the send timeout off again and again. A `set_keepalive` call made while a probe was stuck did the same, since the loop kept its old pace. And a correction never moves a clock past now.
+
+## The silence limit
+
+`Connection::set_silence_limit` is the consumer's word that this server may be silent for that long. `None` by default, and then none of this applies.
+
+- **It only adds time.** `judge_silence` answers `WithinLimit` until the limit is up, and from then on what it says above. So a verdict comes at the limit, or at the usual time if that's later.
+- **A stuck frame and a wait for a credit wait along**, or the limit would hold for downloads and not for the uploads it's meant for. `send_in_time` looks at the same limit, with the later of the socket's last byte and the server's last word as the last sign of life. The credit wait stands still while the answer is `WithinLimit`.
+- **A silence that's over doesn't count against the requests in it** (`Waiter::in_silence`, `FrameGoingOut::in_silence`). They went out together and the server gets to them one by one, so without this the last ones would be past the 3 minutes the moment it's back. Capped at the limit in all, so every wait still ends. ❌ Only silences past 15 s count, or a server that answers nothing but probes would never be done with a request it forgot.
+- **It's read anew every second** by every wait, since it may change during a transfer. ❌ Never sleep until it's up.
+- **A handshake ignores it** (`Inner::silence_limit`): a reconnect to a dead server would spend its whole budget on the first attempt.
+- **With the keepalive off it does nothing**, like every verdict here.
+- **With a timeout off, it's the only limit on a silence**: a request without a response timeout ends with `ServerUnresponsive` at the limit, a frame without a send timeout with `SendTimeout`.
+
+**`probe_server`** (`probe.rs`) is the second connection: one NEGOTIATE on a socket of its own. It shares nothing with the quiet connection, so it can't disturb it or count as a sign of life there. Any SMB2 answer is a yes, a refusal too.
+
+**Decision (David, 2026-12-27)**: one number and a question to ask, and no callback that decides each time. **Why**: it's less to learn, and nothing of the consumer's runs inside the liveness check.
+
+**It works on a real server**: with the one `smbd` process serving an upload suspended for 50 s, Samba 4.20 answered `probe_server` meanwhile. The upload died after 30 s without a limit, and finished with one (2026-12-27, `docker exec … kill -STOP`).
 
 ## The evidence
 

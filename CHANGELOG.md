@@ -5,6 +5,13 @@ All notable changes to smb2 will be documented in this file.
 The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/), and we use
 [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`Connection::set_silence_limit` waits longer for a server that says nothing** ([#67](https://github.com/vdavid/smb2/issues/67)). A NAS that's busy with its disks can stay silent for minutes, and after about 30 seconds the crate gives the connection up, along with every transfer on it. Set the limit to 10 minutes, say, and downloads, uploads, and watches sit out a silence that long. You can change it while transfers run. Without it, everything behaves as before.
+- **`probe_server` asks whether a server is still there** ([#67](https://github.com/vdavid/smb2/issues/67)), over a connection of its own and without signing in. A busy server usually answers that at once, so you can tell it from one that's gone, and stop waiting with `Connection::mark_dead`. It's safe while transfers run.
+
 ## [0.46.0] - 2026-12-27
 
 A new small file that can't be written is removed again, safely, and you can write one under a temporary name and rename it in two round trips. You can also watch how each request goes. And two failures on Windows servers are gone: files of about 8 MiB, and renames to a one-character name. The CLI gets those two in 0.9.7. If you match on `Error` variants, read **Breaking**.
