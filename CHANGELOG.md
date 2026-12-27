@@ -5,9 +5,9 @@ All notable changes to smb2 will be documented in this file.
 The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/), and we use
 [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.46.0] - 2026-12-27
 
-A new small file that can't be written is removed again, safely, and you can write one under a temporary name and rename it in two round trips. You can also watch how each request goes. If you match on `Error` variants, read **Breaking**.
+A new small file that can't be written is removed again, safely, and you can write one under a temporary name and rename it in two round trips. You can also watch how each request goes. And two failures on Windows servers are gone: files of about 8 MiB, and renames to a one-character name. The CLI gets those two in 0.9.7. If you match on `Error` variants, read **Breaking**.
 
 ### Breaking
 

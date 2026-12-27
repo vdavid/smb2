@@ -327,7 +327,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-smb2 = "0.45"
+smb2 = "0.46"
 ```
 
 You'll also need an async runtime. smb2 runs on [tokio](https://github.com/tokio-rs/tokio) out of the box:
@@ -343,7 +343,7 @@ own reactor and executor threads, so this also works under any other executor (`
 
 ```toml
 [dependencies]
-smb2 = { version = "0.45", default-features = false, features = ["smol"] }
+smb2 = { version = "0.46", default-features = false, features = ["smol"] }
 smol = "2"
 ```
 
