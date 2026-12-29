@@ -117,7 +117,7 @@ that shouldn't ship, or an `include_str!`/`include_bytes!` that reaches outside 
 9. **Push** the commit to `main`, then the tags (`smb2-cli-vA.B.C` starts the binary builds), and delete the release
    branch:
    ```bash
-   git push origin HEAD:main && git push --tags
+   git push origin HEAD:main && git push origin vX.Y.Z smb2-cli-vA.B.C
    git push origin --delete release-X.Y.Z
    ```
 10. **Verify** the published artifacts:
