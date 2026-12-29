@@ -8376,7 +8376,7 @@ fn inspect_sub_frame(
         return Ok(SubFrameVerdict::Route(header.message_id, Err(e)));
     }
 
-    // Bank the grant off every frame, orphans included: the server has
+    // Bank the grant off every response, orphans included: the server has
     // released those credits regardless of whether anyone is still waiting for
     // the response that carried them. Interim STATUS_PENDING frames count too.
     //
@@ -11591,6 +11591,95 @@ mod tests {
         assert!(matches!(action, SubFrameAction::Skip), "got {action:?}");
 
         assert_eq!(conn.metrics().signature_failures, 0);
+    }
+
+    /// Anything answering one of our requests has to say it's a response,
+    /// whatever the session protects its messages with, and nothing in a frame
+    /// that doesn't counts: not its status, and not its credits.
+    #[tokio::test]
+    async fn a_frame_that_is_no_response_answers_nothing() {
+        for (signing, was_encrypted) in [(true, false), (false, true), (false, false)] {
+            for (command, status) in [
+                (Command::Write, NtStatus::SUCCESS),
+                // Our own CANCEL, which has the MessageId of what it cancels.
+                (Command::Cancel, NtStatus::SUCCESS),
+                (Command::Write, NtStatus::PENDING),
+                (Command::Write, NtStatus::NETWORK_SESSION_EXPIRED),
+            ] {
+                let mock = Arc::new(MockTransport::new());
+                let mut conn = Connection::from_transport(
+                    Box::new(mock.clone()),
+                    Box::new(mock.clone()),
+                    "test-server",
+                );
+                let key = [0xAB; 16];
+                if signing {
+                    conn.activate_signing(key.to_vec(), SigningAlgorithm::AesCmac);
+                }
+                conn.set_credits(5);
+                let _guard = conn.register_waiter(MessageId(7), Command::Write).unwrap();
+
+                let mut h = Header::new_request(command);
+                h.message_id = MessageId(7);
+                h.status = status;
+                h.credits = 100;
+                let mut frame = pack_message(&h, &crate::msg::cancel::CancelRequest);
+                if signing {
+                    let cancel = command == Command::Cancel;
+                    signing::sign_message(&mut frame, &key, SigningAlgorithm::AesCmac, 7, cancel)
+                        .unwrap();
+                }
+
+                let action = prepare_sub_frame(&frame, was_encrypted, &conn.inner).unwrap();
+                assert!(
+                    matches!(
+                        action,
+                        SubFrameAction::Route(
+                            MessageId(7),
+                            Err(Error::SignatureInvalid {
+                                reason: SignatureFailure::NotAResponse,
+                                ..
+                            })
+                        )
+                    ),
+                    "{command:?} with {status:?} must be refused, got {action:?}"
+                );
+                assert_eq!(conn.credits(), 5);
+                let metrics = conn.metrics();
+                assert_eq!(metrics.signature_failures, 1);
+                assert_eq!(metrics.status_pending_loops, 0);
+                assert_eq!(metrics.session_expired_events, 0);
+            }
+        }
+    }
+
+    /// NEGOTIATE goes out before there's a key, and its answer is held to the
+    /// same rule.
+    #[tokio::test]
+    async fn a_reflected_negotiate_is_refused() {
+        let mock = Arc::new(MockTransport::new());
+        let mut conn = Connection::from_transport(
+            Box::new(mock.clone()),
+            Box::new(mock.clone()),
+            "test-server",
+        );
+        let (result, ()) = tokio::join!(conn.negotiate(), async {
+            while mock.sent_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+            mock.queue_response(mock.sent_message(0).unwrap());
+        });
+        assert!(
+            matches!(
+                result,
+                Err(Error::SignatureInvalid {
+                    command: Command::Negotiate,
+                    reason: SignatureFailure::NotAResponse,
+                    ..
+                })
+            ),
+            "got {result:?}"
+        );
     }
 
     // ── Encryption tests ─────────────────────────────────────────────

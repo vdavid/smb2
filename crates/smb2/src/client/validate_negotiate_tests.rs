@@ -134,6 +134,21 @@ fn assert_refused(result: crate::Result<Tree>, conn: &Connection, what: &str) {
     assert!(conn.is_disconnected(), "{what}: the connection must go");
 }
 
+/// Our own request sent back is signed with the right key, and proves nothing.
+#[tokio::test]
+async fn a_reflected_request_tears_the_connection_down() {
+    let (mock, mut conn) = connection(Dialect::Smb3_0_2, true);
+    mock.queue_response(tree_connected(0));
+    let (result, ()) = tokio::join!(connect(&mut conn), async {
+        while mock.sent_count() < 2 {
+            tokio::task::yield_now().await;
+        }
+        mock.queue_response(mock.sent_message(1).unwrap());
+    });
+    assert_refused(result, &conn, "a reflected request");
+    assert_eq!(conn.metrics().signature_failures, 1, "refused unread");
+}
+
 #[tokio::test]
 async fn a_matching_answer_validates_and_is_asked_for_once() {
     let (mock, mut conn) = connection(Dialect::Smb3_0_2, true);

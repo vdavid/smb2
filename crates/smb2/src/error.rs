@@ -1461,7 +1461,11 @@ mod tests {
     /// is retried.
     #[test]
     fn security_refusals_classify_apart_and_are_not_retryable() {
-        for reason in [SignatureFailure::Missing, SignatureFailure::Mismatch] {
+        for reason in [
+            SignatureFailure::Missing,
+            SignatureFailure::Mismatch,
+            SignatureFailure::NotAResponse,
+        ] {
             let err = Error::SignatureInvalid {
                 command: Command::Read,
                 message_id: crate::types::MessageId(42),
