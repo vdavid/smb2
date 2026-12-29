@@ -574,6 +574,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_name_running_into_the_next_entry_fails_the_listing_and_closes_the_handle() {
+        let next = 96; // The fixed part and a one-character name, 8-byte aligned.
+        let mut data = build_file_both_dir_info("a", 1, false, next);
+        data.extend_from_slice(&build_file_both_dir_info("b", 1, false, 0));
+        data[60..64].copy_from_slice(&4u32.to_le_bytes()); // FileNameLength
+
+        let mock = Arc::new(MockTransport::new());
+        mock.queue_response(build_create_response(DIR, 0));
+        mock.queue_response(build_query_directory_response(NtStatus::SUCCESS, data));
+        mock.queue_response(build_close_response());
+
+        let conn = setup_connection(&mock);
+        let mut reader = test_tree()
+            .open_directory_reader(conn, "somedir")
+            .await
+            .unwrap();
+        let err = reader.next_batch().await.unwrap_err();
+
+        assert_eq!(err.kind(), crate::ErrorKind::InvalidData, "{err}");
+        assert_eq!(
+            sent_commands(&mock),
+            [Command::Create, Command::QueryDirectory, Command::Close]
+        );
+        mock.assert_fully_consumed();
+    }
+
+    #[tokio::test]
     async fn dropping_next_batch_mid_query_keeps_that_batch() {
         // QUERY_DIRECTORY is stateful: the server's cursor moved when it
         // answered. A reader that sent a fresh query after a `select!` arm lost

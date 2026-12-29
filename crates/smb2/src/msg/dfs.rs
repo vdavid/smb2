@@ -1028,6 +1028,40 @@ mod tests {
         );
     }
 
+    /// `count` V3 entries whose three offsets all point at one string.
+    fn referral_sharing_one_string(count: u16, string: &str) -> Vec<u8> {
+        let entry_size: u16 = 34;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0u16.to_le_bytes()); // path_consumed
+        buf.extend_from_slice(&count.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes()); // header_flags
+        for i in 0..count {
+            let string_offset = (count - i) * entry_size;
+            buf.extend_from_slice(&3u16.to_le_bytes()); // version
+            buf.extend_from_slice(&entry_size.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes()); // server_type
+            buf.extend_from_slice(&0u16.to_le_bytes()); // flags
+            buf.extend_from_slice(&600u32.to_le_bytes()); // ttl
+            for _ in 0..3 {
+                buf.extend_from_slice(&string_offset.to_le_bytes());
+            }
+            buf.extend_from_slice(&[0u8; 16]); // service_site_guid
+        }
+        buf.extend_from_slice(&encode_null_utf16(string));
+        buf
+    }
+
+    /// Servers do share the DFS path between a link's targets, so many entries
+    /// with one long string have to stay well inside the cap.
+    #[test]
+    fn many_targets_may_share_a_long_path() {
+        let path = format!(r"\dom\ns\{}", "x".repeat(250));
+        let data = referral_sharing_one_string(1000, &path);
+        let resp = RespGetDfsReferral::unpack(&mut ReadCursor::new(&data)).unwrap();
+        assert_eq!(resp.entries.len(), 1000);
+        assert_eq!(resp.entries[999].dfs_path(), Some(path.as_str()));
+    }
+
     /// Every entry reads the ones after it as its strings, so the first of these
     /// replies took 80 MiB for 16 KiB.
     #[test]
