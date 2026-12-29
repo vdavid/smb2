@@ -14,12 +14,12 @@ The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- **A small reply from a hostile server can no longer use up memory** ([#94](https://github.com/vdavid/smb2/pull/94), thanks to [@Danielv123](https://github.com/Danielv123)). Entries in folder listings, change notifications, and named stream lists could each claim everything after them as their name, and entries in a DFS referral could all share one long string, so a 256 KiB listing took about 700 MiB. Such replies are now refused. So is a folder listing or stream list that points past its own end, which used to come back with entries missing.
 - **A connect timeout of `Duration::MAX` waits as long as it takes**, and no longer panics.
 
 ### Security
 
 - **A request sent back to the client no longer counts as the server's answer** ([#93](https://github.com/vdavid/smb2/pull/93), thanks to [@Danielv123](https://github.com/Danielv123)). On a session signed with AES-CMAC or HMAC-SHA256, someone on the network path could do that to make calls like `rename` and `delete_file` report success for work the server never did. They now fail with `Error::SignatureInvalid` and the new `SignatureFailure::NotAResponse`.
+- **A small reply from a hostile server can no longer use up memory** ([#94](https://github.com/vdavid/smb2/pull/94), thanks to [@Danielv123](https://github.com/Danielv123)). Entries in folder listings, change notifications, and named stream lists could each claim everything after them as their name, and entries in a DFS referral could all share one long string, so a 256 KiB listing took about 700 MiB. Such replies are now refused. So is a folder listing or stream list that points past its own end, which used to come back with entries missing.
 
 ## [0.46.0] - 2026-12-27
 
