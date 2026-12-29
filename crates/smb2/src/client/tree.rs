@@ -5696,6 +5696,41 @@ mod tests {
         assert!(req.desired_access.contains(FileAccessMask::DELETE));
     }
 
+    /// An attacker drops the rename and sends its own bytes back as the answer.
+    /// These algorithms sign both directions alike, so the signatures verify.
+    #[tokio::test]
+    async fn a_rename_sent_back_to_us_is_not_a_success() {
+        use crate::crypto::signing::SigningAlgorithm::{AesCmac, HmacSha256};
+        use crate::error::SignatureFailure;
+
+        for algorithm in [HmacSha256, AesCmac] {
+            let mock = Arc::new(MockTransport::new());
+            let mut conn = setup_connection(&mock);
+            conn.activate_signing(vec![0xAB; 16], algorithm);
+            let credits = conn.credits();
+            let tree = stat_tree();
+
+            let (result, ()) = tokio::join!(tree.rename(&mut conn, "a", "b"), async {
+                while mock.sent_count() == 0 {
+                    tokio::task::yield_now().await;
+                }
+                mock.queue_response(mock.sent_message(0).unwrap());
+            });
+
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::SignatureInvalid {
+                        reason: SignatureFailure::NotAResponse,
+                        ..
+                    })
+                ),
+                "{algorithm:?}: got {result:?}"
+            );
+            assert!(conn.credits() < credits, "a request grants no credits");
+        }
+    }
+
     /// The `FILE_RENAME_INFORMATION` buffer of the SET_INFO in a sent rename
     /// compound (CREATE + SET_INFO + CLOSE).
     fn sent_rename_info(frame: &[u8]) -> Vec<u8> {

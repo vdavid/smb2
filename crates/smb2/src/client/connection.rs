@@ -1930,7 +1930,7 @@ use crate::crypto::compression::{compress_message, decompress_message, Compresse
 use crate::crypto::encryption::{self, Cipher, NonceGenerator};
 use crate::crypto::kdf::PreauthHasher;
 use crate::crypto::signing::{self, SigningAlgorithm};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, SignatureFailure};
 use crate::msg::close::CloseRequest;
 use crate::msg::create::CreateResponse;
 use crate::msg::echo::EchoRequest;
@@ -4268,9 +4268,6 @@ impl Connection {
         self.inner.preauth_hasher.lock().unwrap().update(&frame.raw);
 
         let resp_header = &frame.header;
-        if !resp_header.is_response() {
-            return Err(Error::invalid_data("expected a response but got a request"));
-        }
         if resp_header.command != Command::Negotiate {
             return Err(Error::invalid_data(format!(
                 "expected Negotiate response, got {:?}",
@@ -8362,6 +8359,23 @@ fn inspect_sub_frame(
         }
     };
 
+    // HMAC-SHA256 and AES-CMAC use one key for both directions, so a request of
+    // ours that an attacker sends back verifies, and its zero status reads as
+    // success. Checked before the credits: a request's are asked for, not granted.
+    if !header.is_response() && header.message_id != MessageId::UNSOLICITED {
+        inner
+            .metrics
+            .signature_failures
+            .fetch_add(1, Ordering::Relaxed);
+        let e = Error::SignatureInvalid {
+            command: header.command,
+            message_id: header.message_id,
+            reason: SignatureFailure::NotAResponse,
+        };
+        warn!("recv: {e}");
+        return Ok(SubFrameVerdict::Route(header.message_id, Err(e)));
+    }
+
     // Bank the grant off every frame, orphans included: the server has
     // released those credits regardless of whether anyone is still waiting for
     // the response that carried them. Interim STATUS_PENDING frames count too.
@@ -8854,7 +8868,6 @@ impl<T: TransportReceive> TransportReceive for Arc<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::SignatureFailure;
     use crate::msg::negotiate::{NegotiateContext, HASH_ALGORITHM_SHA512};
     use crate::transport::MockTransport;
     use crate::types::flags::HeaderFlags;
@@ -11570,8 +11583,8 @@ mod tests {
         let action = prepare_sub_frame(&pack_message(&pending, &body), false, &conn.inner).unwrap();
         assert!(matches!(action, SubFrameAction::Skip), "got {action:?}");
 
+        // Without the response flag: a break answers no request.
         let mut brk = Header::new_request(Command::OplockBreak);
-        brk.flags.set_response();
         brk.message_id = MessageId::UNSOLICITED;
         brk.status = NtStatus::SUCCESS;
         let action = prepare_sub_frame(&pack_message(&brk, &body), false, &conn.inner).unwrap();

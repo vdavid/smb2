@@ -156,7 +156,9 @@ pub(crate) fn sign_message_as_server(
 /// untrusted bytes, so a caller that skips this for an unflagged message
 /// lets anyone clear the bit and rewrite the payload.
 ///
-/// For GMAC, the nonce role bit is set to 1 (server) automatically.
+/// For GMAC, the nonce role bit is set to 1 (server) automatically. The other
+/// algorithms also accept what this client signed, so check
+/// [`Header::is_response`](crate::msg::header::Header::is_response) too.
 pub fn verify_signature(
     message: &[u8],
     key: &[u8],

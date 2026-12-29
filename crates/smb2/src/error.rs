@@ -132,14 +132,14 @@ impl std::fmt::Display for FileChange {
 
 /// What was wrong with a response's signature.
 ///
-/// Both mean the response was refused unread: it can't be shown to come from
+/// All mean the response was refused unread: it can't be shown to come from
 /// the server that holds the session key, so neither its status nor its
 /// payload can be trusted. They're told apart for the person diagnosing it. A
 /// [`Missing`](Self::Missing) signature most often means a server, or
 /// something on the path that strips signatures, sending responses unsigned
 /// on a session that has to sign them. A [`Mismatch`](Self::Mismatch) means
 /// the bytes were altered on the way, or the server derived a different key.
-/// Either can be an attack, which is why neither is retried.
+/// Any of them can be an attack, which is why none is retried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SignatureFailure {
@@ -152,6 +152,9 @@ pub enum SignatureFailure {
     /// The response carries a signature, and it isn't the one the session
     /// key produces for these bytes.
     Mismatch,
+    /// The message is a request, not a response: most likely our own, sent
+    /// back by someone on the path. The server may never have seen it.
+    NotAResponse,
 }
 
 impl std::fmt::Display for SignatureFailure {
@@ -159,6 +162,7 @@ impl std::fmt::Display for SignatureFailure {
         let s = match self {
             Self::Missing => "isn't signed",
             Self::Mismatch => "has a signature that doesn't match",
+            Self::NotAResponse => "is a request, not a response",
         };
         f.write_str(s)
     }
@@ -348,22 +352,23 @@ pub enum Error {
         message: String,
     },
 
-    /// A response on a session that signs failed its signature check, so it
-    /// was refused unread.
+    /// A response on a session that signs failed its signature check, or a
+    /// request came in its place, so it was refused unread.
     ///
     /// On a signed session every response has to verify against the session
     /// key, except the two MS-SMB2 § 3.2.5.1.3 exempts (an interim
     /// `STATUS_PENDING` and an unsolicited oplock break). One that doesn't is
     /// either a broken server or someone on the path rewriting it, and
     /// nothing in it, its status included, can be believed. `reason` says
-    /// whether the signature was absent or wrong.
+    /// what was wrong.
     ///
     /// Two places return it:
     ///
     /// - **Any response on an established signed session**: the request it
     ///   answers fails with this, and the connection stays up. Encrypted
     ///   responses are authenticated by their encryption instead and never
-    ///   reach this check.
+    ///   reach this check. A request sent back in place of the response is
+    ///   refused the same way on every connection, signed or not.
     /// - **The final SESSION_SETUP response of a login that names an
     ///   account**, which decides whether the session signs or encrypts at
     ///   all, so it has to prove itself before its flags are believed. The
@@ -382,7 +387,7 @@ pub enum Error {
         command: Command,
         /// The response's `MessageId`, for matching it against a trace.
         message_id: crate::types::MessageId,
-        /// Whether the signature was absent or wrong.
+        /// What was wrong with it.
         reason: SignatureFailure,
     },
 
@@ -1168,7 +1173,7 @@ pub enum ErrorKind {
     /// [`Error::FileChanged`] has it, and its `change` says how. Not
     /// retryable: open the file afresh.
     FileChanged,
-    /// A response on a signed session had a missing or wrong signature, so it
+    /// A response had a missing or wrong signature, or was a request, so it
     /// was refused: a broken server, or the connection being tampered with.
     /// Only [`Error::SignatureInvalid`] has it, and its `reason` says which.
     /// Not retryable.

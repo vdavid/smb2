@@ -611,7 +611,8 @@ pub struct MetricsSnapshot {
     /// server-initiated notifications). Counted, logged at DEBUG,
     /// skipped — no waiter to route to.
     pub unsolicited_notifications_received: u64,
-    /// Sub-frames whose signature verification failed. The error is
+    /// Sub-frames whose signature verification failed, or that were
+    /// requests instead of responses. The error is
     /// routed to the matching waiter (also ticks
     /// [`Self::responses_routed_err`]); the connection continues.
     pub signature_failures: u64,
