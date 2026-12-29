@@ -29,7 +29,7 @@ use crate::msg::query_info::{InfoType, QueryInfoRequest, QueryInfoResponse};
 use crate::msg::read::{ReadRequest, ReadResponse, SMB2_CHANNEL_NONE};
 use crate::msg::set_info::{InfoType as SetInfoType, SetInfoRequest};
 use crate::msg::write::{WriteRequestRef, WriteResponse};
-use crate::pack::{ReadCursor, Unpack};
+use crate::pack::{take_entry, ReadCursor, Unpack};
 use crate::types::flags::FileAccessMask;
 use crate::types::status::NtStatus;
 use crate::types::{Command, CreditCharge, FileId, OplockLevel};
@@ -97,27 +97,15 @@ pub struct FsAttributes {
 /// Skips the default stream, and any entry that isn't a `$DATA` stream. Stream
 /// names are decoded like every other name off the wire (AGENTS.md pitfall 23).
 pub(crate) fn parse_stream_information(data: &[u8]) -> Result<Vec<StreamInfo>> {
-    const FIXED: usize = 24;
     let mut streams = Vec::new();
-    let mut offset = 0usize;
-    while offset < data.len() {
-        let entry = &data[offset..];
-        if entry.len() < FIXED {
-            return Err(Error::invalid_data(
-                "FILE_STREAM_INFORMATION truncated: not enough bytes for its fixed fields",
-            ));
-        }
-        let next = u32::from_le_bytes(entry[0..4].try_into().unwrap()) as usize;
-        let name_len = u32::from_le_bytes(entry[4..8].try_into().unwrap()) as usize;
-        let size = u64::from_le_bytes(entry[8..16].try_into().unwrap());
-        let allocation_size = u64::from_le_bytes(entry[16..24].try_into().unwrap());
-        let name_bytes = FIXED
-            .checked_add(name_len)
-            .and_then(|end| entry.get(FIXED..end))
-            .ok_or_else(|| {
-                Error::invalid_data("FILE_STREAM_INFORMATION name extends beyond its buffer")
-            })?;
-        let raw = decode_utf16le(name_bytes)?;
+    let mut rest = data;
+    while !rest.is_empty() {
+        let mut cursor = ReadCursor::new(take_entry(&mut rest)?);
+        let _next_entry_offset = cursor.read_u32_le()?;
+        let name_len = cursor.read_u32_le()? as usize;
+        let size = cursor.read_u64_le()?;
+        let allocation_size = cursor.read_u64_le()?;
+        let raw = cursor.read_utf16_le(name_len)?;
         if let Some(name) = named_data_stream(&raw)? {
             streams.push(StreamInfo {
                 name: crate::name::decode_name(name).into_owned(),
@@ -125,17 +113,6 @@ pub(crate) fn parse_stream_information(data: &[u8]) -> Result<Vec<StreamInfo>> {
                 allocation_size,
             });
         }
-        if next == 0 {
-            break;
-        }
-        if next < FIXED {
-            return Err(Error::invalid_data(
-                "FILE_STREAM_INFORMATION next-entry offset points inside its own entry",
-            ));
-        }
-        offset = offset.checked_add(next).ok_or_else(|| {
-            Error::invalid_data("FILE_STREAM_INFORMATION next-entry offset overflows")
-        })?;
     }
     Ok(streams)
 }
@@ -1041,6 +1018,15 @@ mod tests {
         data.truncate(data.len() - 2);
         assert!(parse_stream_information(&data).is_err());
         assert!(parse_stream_information(&[0u8; 10]).is_err());
+    }
+
+    #[test]
+    fn a_stream_name_that_runs_into_the_next_entry_is_refused() {
+        let mut data = stream_entry(":a:$DATA", 1, 40);
+        data.extend(stream_entry(":b:$DATA", 1, 0));
+        assert_eq!(parse_stream_information(&data).unwrap().len(), 2);
+        data[4] += 2; // StreamNameLength
+        assert!(parse_stream_information(&data).is_err());
     }
 
     #[test]

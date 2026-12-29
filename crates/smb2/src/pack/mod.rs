@@ -182,6 +182,27 @@ impl<'a> ReadCursor<'a> {
     }
 }
 
+/// Take the first entry off a chain in which each one starts with the offset of
+/// the next (0 on the last).
+///
+/// ❌ Don't read an entry from the rest of the buffer instead. Each one could
+/// then claim everything after it as its name, and the copies would grow with
+/// the square of the reply.
+pub(crate) fn take_entry<'a>(chain: &mut &'a [u8]) -> Result<&'a [u8]> {
+    let len = match ReadCursor::new(chain).read_u32_le()? as usize {
+        0 => chain.len(),
+        next => next,
+    };
+    let (entry, rest) = chain.split_at_checked(len).ok_or_else(|| {
+        Error::invalid_data(format!(
+            "next entry is at {len}, but only {} bytes are left",
+            chain.len()
+        ))
+    })?;
+    *chain = rest;
+    Ok(entry)
+}
+
 // ---------------------------------------------------------------------------
 // WriteCursor
 // ---------------------------------------------------------------------------
@@ -432,6 +453,16 @@ mod tests {
         let slice = cursor.read_bytes(2).unwrap();
         assert_eq!(slice, &[0x0B, 0x0C]);
         assert_eq!(cursor.position(), 3);
+    }
+
+    #[test]
+    fn an_entry_ends_where_the_next_one_starts() {
+        for (next, entry_len) in [(0, Some(5)), (4, Some(4)), (5, Some(5)), (6, None)] {
+            let data = [next, 0, 0, 0, 9];
+            let mut rest = &data[..];
+            assert_eq!(take_entry(&mut rest).ok().map(<[u8]>::len), entry_len);
+            assert_eq!(rest.len(), 5 - entry_len.unwrap_or(0));
+        }
     }
 
     #[test]

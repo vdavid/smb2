@@ -14,7 +14,7 @@
 //! decode site.
 
 use crate::msg::query_directory::FileInformationClass;
-use crate::pack::{FileTime, Pack, ReadCursor, Unpack, WriteCursor};
+use crate::pack::{take_entry, FileTime, Pack, ReadCursor, Unpack, WriteCursor};
 use crate::Result;
 
 /// Size of the fixed part of a class 3 entry, up to `FileName`.
@@ -62,16 +62,16 @@ fn fixed_len(class: FileInformationClass) -> Result<usize> {
 /// Every entry in a QUERY_DIRECTORY output buffer of `class`.
 ///
 /// A tail too short for a whole fixed part ends the walk rather than failing
-/// it, as does a `NextEntryOffset` of 0. A name running past the buffer is an
-/// error.
+/// it, as does a `NextEntryOffset` of 0. A `NextEntryOffset` past the end of
+/// `data` is an error, and so is a name running past its entry.
 pub fn parse_entries(class: FileInformationClass, data: &[u8]) -> Result<Vec<DirectoryInfoEntry>> {
     let fixed = fixed_len(class)?;
     let with_id = fixed == ID_BOTH_FIXED;
     let mut entries = Vec::new();
-    let mut offset = 0usize;
-    while data.len().saturating_sub(offset) >= fixed {
-        let mut cursor = ReadCursor::new(&data[offset..]);
-        let next_entry_offset = cursor.read_u32_le()? as usize;
+    let mut rest = data;
+    while rest.len() >= fixed {
+        let mut cursor = ReadCursor::new(take_entry(&mut rest)?);
+        let _next_entry_offset = cursor.read_u32_le()?;
         let file_index = cursor.read_u32_le()?;
         let creation_time = FileTime::unpack(&mut cursor)?;
         let last_access_time = FileTime::unpack(&mut cursor)?;
@@ -105,10 +105,6 @@ pub fn parse_entries(class: FileInformationClass, data: &[u8]) -> Result<Vec<Dir
             file_id,
             file_name,
         });
-        if next_entry_offset == 0 {
-            break;
-        }
-        offset += next_entry_offset;
     }
     Ok(entries)
 }
@@ -253,6 +249,16 @@ mod tests {
         let mut data = spec_id_both_entry(0, 1, "abc");
         data.truncate(data.len() - 1);
         assert!(parse_entries(ID_BOTH, &data).is_err());
+    }
+
+    #[test]
+    fn a_name_that_runs_into_the_next_entry_is_refused() {
+        for class in [BOTH, ID_BOTH] {
+            let mut data = pack_entries(class, &vec![Default::default(); 2]).unwrap();
+            assert_eq!(parse_entries(class, &data).unwrap().len(), 2);
+            data[60] = 4; // FileNameLength, with at most 2 bytes of padding there
+            assert!(parse_entries(class, &data).is_err());
+        }
     }
 
     #[test]

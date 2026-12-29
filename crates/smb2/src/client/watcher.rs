@@ -27,7 +27,7 @@ use crate::msg::change_notify::{
     FILE_NOTIFY_CHANGE_STREAM_NAME, FILE_NOTIFY_CHANGE_STREAM_SIZE,
     FILE_NOTIFY_CHANGE_STREAM_WRITE, SMB2_WATCH_TREE,
 };
-use crate::pack::{ReadCursor, Unpack};
+use crate::pack::{take_entry, ReadCursor, Unpack};
 use crate::types::status::NtStatus;
 use crate::types::{Command, FileId, MessageId};
 use crate::Error;
@@ -479,57 +479,18 @@ impl Drop for Watcher {
 /// Entries are 4-byte aligned.
 fn parse_notify_information(data: &[u8]) -> Result<Vec<FileNotifyEvent>> {
     let mut events = Vec::new();
-    let mut offset = 0usize;
-
-    if data.is_empty() {
-        return Ok(events);
-    }
-
-    loop {
-        // Need at least 12 bytes for the fixed fields.
-        if offset + 12 > data.len() {
-            return Err(Error::invalid_data(
-                "FILE_NOTIFY_INFORMATION truncated: not enough bytes for fixed fields",
-            ));
-        }
-
-        let next_entry_offset =
-            u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
-        let action_raw = u32::from_le_bytes(data[offset + 4..offset + 8].try_into().unwrap());
-        let filename_length =
-            u32::from_le_bytes(data[offset + 8..offset + 12].try_into().unwrap()) as usize;
-
-        // Filename starts right after the 12-byte fixed header.
-        let filename_start = offset + 12;
-        let filename_end = filename_start + filename_length;
-
-        if filename_end > data.len() {
-            return Err(Error::invalid_data(format!(
-                "FILE_NOTIFY_INFORMATION filename extends beyond buffer: \
-                 need {} bytes at offset {}, buffer is {} bytes",
-                filename_length,
-                filename_start,
-                data.len()
-            )));
-        }
-
-        let filename_bytes = &data[filename_start..filename_end];
-
+    let mut rest = data;
+    while !rest.is_empty() {
+        let mut cursor = ReadCursor::new(take_entry(&mut rest)?);
+        let _next_entry_offset = cursor.read_u32_le()?;
+        let action = FileNotifyAction::from_u32(cursor.read_u32_le()?)?;
+        let name_len = cursor.read_u32_le()? as usize;
         // A recursive watch reports a path, not a bare name, so this decodes
         // per component and hands back `/` separators like every other path
         // the caller deals with.
-        let filename = crate::name::decode_path(&decode_utf16le(filename_bytes)?);
-        let action = FileNotifyAction::from_u32(action_raw)?;
-
+        let filename = crate::name::decode_path(&cursor.read_utf16_le(name_len)?);
         events.push(FileNotifyEvent { action, filename });
-
-        if next_entry_offset == 0 {
-            break;
-        }
-
-        offset += next_entry_offset;
     }
-
     Ok(events)
 }
 
@@ -630,6 +591,18 @@ mod tests {
         let data = vec![0u8; 8];
         let result = parse_notify_information(&data);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_name_that_runs_into_the_next_entry_is_refused() {
+        // Next, Action, FileNameLength, FileName, twice.
+        let chain = |name_len: u32| {
+            [16, 1, name_len, 0x62_0061, 0, 1, 2, 0x63]
+                .map(u32::to_le_bytes)
+                .concat()
+        };
+        assert_eq!(parse_notify_information(&chain(4)).unwrap().len(), 2);
+        assert!(parse_notify_information(&chain(6)).is_err());
     }
 
     #[test]
