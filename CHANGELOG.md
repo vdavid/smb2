@@ -16,6 +16,10 @@ The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **A connect timeout of `Duration::MAX` waits as long as it takes**, and no longer panics.
 
+### Security
+
+- **A request sent back to the client no longer counts as the server's answer.** On a session signed with AES-CMAC or HMAC-SHA256, someone on the network path could do that to make calls like `rename` and `delete_file` report success for work the server never did. They now fail with `Error::SignatureInvalid` and the new `SignatureFailure::NotAResponse`.
+
 ## [0.46.0] - 2026-12-27
 
 A new small file that can't be written is removed again, safely, and you can write one under a temporary name and rename it in two round trips. You can also watch how each request goes. And two failures on Windows servers are gone: files of about 8 MiB, and renames to a one-character name. The CLI gets those two in 0.9.7. If you match on `Error` variants, read **Breaking**.
