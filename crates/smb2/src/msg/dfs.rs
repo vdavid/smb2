@@ -181,7 +181,31 @@ pub enum DfsReferralEntry {
     },
 }
 
+/// About the most memory a referral's strings may take (4 MiB). A thousand
+/// targets with 260-character paths stay well below this.
+const MAX_REFERRAL_STRINGS: usize = 4 * 1024 * 1024;
+
 impl DfsReferralEntry {
+    /// About how much memory the entry's strings take.
+    fn strings_len(&self) -> usize {
+        match self {
+            Self::V1 { share_name, .. } => share_name.len(),
+            Self::Target {
+                dfs_path,
+                dfs_alternate_path,
+                network_address,
+                ..
+            } => dfs_path.len() + dfs_alternate_path.len() + network_address.len(),
+            Self::NameList {
+                special_name,
+                expanded_names,
+                ..
+            } => expanded_names.iter().fold(special_name.len(), |sum, name| {
+                sum + size_of::<String>() + name.len()
+            }),
+        }
+    }
+
     /// The referral version this entry was parsed from.
     pub fn version(&self) -> u16 {
         match self {
@@ -256,6 +280,7 @@ impl Unpack for RespGetDfsReferral {
         // entries actually parse rather than reserving what a hostile server
         // claims.
         let mut entries = Vec::new();
+        let mut strings_len = 0usize;
         let mut offset = 0usize;
 
         for _ in 0..number_of_referrals {
@@ -289,6 +314,15 @@ impl Unpack for RespGetDfsReferral {
             // in the full buffer (not truncated to entry_size, because the
             // strings are in the trailing string buffer).
             let entry = parse_referral_entry(version, entry_data, entry_start)?;
+
+            // Entries may share a string, so thousands of them can each copy
+            // the same long one out of a small reply.
+            strings_len += entry.strings_len();
+            if strings_len > MAX_REFERRAL_STRINGS {
+                return Err(Error::invalid_data(format!(
+                    "DFS referral strings take more than {MAX_REFERRAL_STRINGS} bytes"
+                )));
+            }
             entries.push(entry);
 
             offset = entry_end;
@@ -992,6 +1026,22 @@ mod tests {
             err.contains("unsupported DFS referral version"),
             "error was: {err}"
         );
+    }
+
+    /// Every entry reads the ones after it as its strings, so the first of these
+    /// replies took 80 MiB for 16 KiB.
+    #[test]
+    fn a_small_referral_cant_fill_memory_with_shared_strings() {
+        let target = &[3u16, 4][..]; // Version, Size
+        let v1 = &[1, 4];
+        let name_list = &[3, 18, 0, 2, 0, 0, 0, 255, 0]; // 255 names, short or empty
+        for entry in [target, v1, name_list] {
+            let words = [&[0, 4096, 0, 0], &*entry.repeat(4096 + 8), &[0; 256]].concat();
+            let buf: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            let result = RespGetDfsReferral::unpack(&mut ReadCursor::new(&buf));
+            let err = result.map(drop).unwrap_err();
+            assert!(err.to_string().contains("referral strings"), "{err}");
+        }
     }
 
     #[test]

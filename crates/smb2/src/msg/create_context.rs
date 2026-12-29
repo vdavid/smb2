@@ -34,7 +34,7 @@
 //! *our* open, not merely something at that id.
 
 use crate::error::{Error, Result};
-use crate::pack::{Guid, Pack, ReadCursor, WriteCursor};
+use crate::pack::{take_entry, Guid, Pack, ReadCursor, WriteCursor};
 use crate::types::FileId;
 
 /// `SMB2_CREATE_DURABLE_HANDLE_REQUEST_V2` (MS-SMB2 § 2.2.13.2.11).
@@ -125,33 +125,20 @@ pub fn pack_contexts(contexts: &[CreateContext]) -> Vec<u8> {
 /// how a malformed or hostile response would try to walk us off the buffer.
 pub fn parse_contexts(mut buf: &[u8]) -> Result<Vec<CreateContext>> {
     let mut out = Vec::new();
-    loop {
-        if buf.len() < 16 {
-            if buf.is_empty() {
-                return Ok(out);
-            }
-            return Err(Error::invalid_data(
-                "create context chain ends inside an entry header",
-            ));
-        }
-        let mut cursor = ReadCursor::new(buf);
-        let next = cursor.read_u32_le()? as usize;
+    while !buf.is_empty() {
+        let entry = take_entry(&mut buf)?;
+        let mut cursor = ReadCursor::new(entry);
+        let _next = cursor.read_u32_le()?;
         let name_offset = cursor.read_u16_le()? as usize;
         let name_length = cursor.read_u16_le()? as usize;
         let _reserved = cursor.read_u16_le()?;
         let data_offset = cursor.read_u16_le()? as usize;
         let data_length = cursor.read_u32_le()? as usize;
 
-        let entry_len = if next == 0 { buf.len() } else { next };
-        if next != 0 && next > buf.len() {
-            return Err(Error::invalid_data(
-                "create context Next points past the end of the chain",
-            ));
-        }
         let name_end = name_offset
             .checked_add(name_length)
             .ok_or_else(|| Error::invalid_data("create context name overflows"))?;
-        if name_end > entry_len {
+        if name_end > entry.len() {
             return Err(Error::invalid_data(
                 "create context name runs past the entry",
             ));
@@ -162,23 +149,19 @@ pub fn parse_contexts(mut buf: &[u8]) -> Result<Vec<CreateContext>> {
             let data_end = data_offset
                 .checked_add(data_length)
                 .ok_or_else(|| Error::invalid_data("create context data overflows"))?;
-            if data_end > entry_len {
+            if data_end > entry.len() {
                 return Err(Error::invalid_data(
                     "create context data runs past the entry",
                 ));
             }
-            buf[data_offset..data_end].to_vec()
+            entry[data_offset..data_end].to_vec()
         };
         out.push(CreateContext {
-            name: buf[name_offset..name_end].to_vec(),
+            name: entry[name_offset..name_end].to_vec(),
             data,
         });
-
-        if next == 0 {
-            return Ok(out);
-        }
-        buf = &buf[next..];
     }
+    Ok(out)
 }
 
 /// Find a context by name.

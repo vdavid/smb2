@@ -21,6 +21,7 @@ One sub-module per SMB2 command. Each defines request and response structs with 
 
 - **Pack/Unpack**: All structs implement `pack(&self, &mut WriteCursor)` and `unpack(&mut ReadCursor) -> Result<Self>`. Hand-rolled, no proc macros.
 - **Offset calculation**: All offsets in SMB2 are relative to the start of the SMB2 header (not the body, not the transport frame). When packing variable-length fields, compute `header_size + fixed_body_size` as the base offset.
+- **Chained entries**: Take each one off with `pack::take_entry`, and read its fields and name from that slice only.
 - **StructureSize validation**: `Unpack` implementations read `StructureSize` first and return an error if it doesn't match the expected value.
 - `ReadResponse::data_in` borrows the READ payload from the response body. `WriteRequestRef` borrows the upload payload and packs the same wire format as `WriteRequest`.
 - **`trivial_message!` macro**: Generates Pack/Unpack for 4-byte stub messages (StructureSize=4 + Reserved=0). Used by echo, cancel, logoff, tree_disconnect.
@@ -50,6 +51,7 @@ Built by `Connection::execute_compound`. Each sub-request's header has a `NextCo
 - **`#![allow(missing_docs)]`**: This module opts out of doc requirements because wire format field names are self-documenting from the spec.
 - **Manual offset arithmetic requires careful bounds**: In `dfs.rs`, `parse_referral_entry` uses `ensure_remaining(buf, pos, N)` before raw `buf[pos..]` reads. Count the fixed fields carefully -- V2's body is **18** bytes (server_type+flags+proximity+ttl + three u16 offsets), not 16. An off-by-2 here lets a malformed `entry_size` slip past the initial guard and panic on the last offset read. Fuzz-caught in 0.7.2; regression test `resp_parse_v2_short_entry_returns_clean_error`.
 - **A DFS referral entry has three tails, and `DfsReferralEntry` is a sum type so the wrong one is unrepresentable.** ❌ Don't flatten it back into one struct. **V1** (§ 2.2.5.1) carries its `ShareName` *inline* at entry+8 with no offset, no `DFSPath`, and no TTL, so a V1 response is the one case where a cache key has to come from `PathConsumed` instead. **NameListReferral** (the `0x0002` entry flag, § 2.2.5.3.2) replaces the three path offsets with `SpecialNameOffset` + `NumberOfExpandedNames` + `ExpandedNameOffset`; read as a target it yields plausible-looking strings from wherever those bytes pointed, never an error. The expanded-name count is server-supplied and drives a loop, so the names are read one at a time and nothing pre-allocates for it.
+- **A referral's strings are capped in total, not per entry.** Entries can legally share a string, so there is no bound to hold each one to. Without the 4 MiB cap, a 64 KiB referral took 1.3 GiB.
 - **`ServerType` is not a gate.** Samba answers a namespace-root referral with `ServerType = 0` and header flags `0x02` where Windows answers `1` and `0x03` (verified 2026-09-16). Store it; branching on it silently refuses every Samba namespace.
 
 ## Fuzzing

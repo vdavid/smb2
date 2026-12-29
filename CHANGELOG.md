@@ -14,6 +14,7 @@ The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **A small reply from a hostile server can no longer use up memory.** Entries in folder listings, change notifications, and named stream lists could each claim everything after them as their name, and entries in a DFS referral could all share one long string, so a 256 KiB listing took about 700 MiB. Such replies are now refused. So is a folder listing or stream list that points past its own end, which used to come back with entries missing.
 - **A connect timeout of `Duration::MAX` waits as long as it takes**, and no longer panics.
 
 ### Security
