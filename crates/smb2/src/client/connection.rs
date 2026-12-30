@@ -667,6 +667,9 @@ fn created_file_id(frame: &Frame) -> Option<FileId> {
 /// One frame waiting for the socket.
 struct WriteJob {
     wire: WireBytes,
+    /// Reserved until the writer attempts the send. Dropping a job before
+    /// then gives the credits back to the budget that funded it.
+    credits: CreditReservation,
     /// Counts `bytes` as unsent until the frame is out or discarded.
     unsent: UnsentBytes,
     /// For the log line and the [`Error::SendTimeout`]; the first sub-op's
@@ -1125,6 +1128,7 @@ async fn write_frames(
         let len = bytes.len();
         let started = rt::now();
         outbound.begin_frame();
+        let spent = job.credits.spend();
 
         let sending = async {
             let sending = pin!(sender.send(bytes));
@@ -1207,6 +1211,10 @@ async fn write_frames(
             fail_socket(&strong, &life, by, &Error::Disconnected);
             let _ = job.done.send(result);
             return;
+        }
+        if result.is_err() {
+            // The transport rejected the frame before writing any bytes.
+            spent.refund();
         }
         let _ = job.done.send(result);
     }
@@ -3011,9 +3019,8 @@ impl Inner {
     /// look it up here: a revival may have swapped it since, and a frame of
     /// the dead session must not reach the new socket.
     ///
-    /// `credits` are spent the moment the frame is in the queue, ❌ not once
-    /// this returns: a caller cancelled while it waits here doesn't take the
-    /// frame back. They come back only if the writer says it didn't send it.
+    /// The frame carries its credit reservation into the queue. Once queued,
+    /// the writer settles the credits even if the caller goes away.
     async fn send_and_count(
         self: &Arc<Self>,
         queue: &WriteQueue,
@@ -3037,7 +3044,7 @@ impl Inner {
         timings: Vec<Arc<RequestTiming>>,
         on_queued: impl FnOnce() + Send,
     ) -> Result<()> {
-        let (job, frame) = self.write_job(queue, bytes, command, timings.clone());
+        let (job, frame) = self.write_job(queue, bytes, command, credits, timings.clone());
         let unsent = || {
             let now = rt::now();
             for timing in &timings {
@@ -3050,10 +3057,8 @@ impl Inner {
             return Err(Error::Disconnected);
         }
         on_queued();
-        let spent = credits.spend();
         let sent = frame.settle().await;
         if sent.is_err() {
-            spent.refund();
             unsent();
         }
         sent
@@ -3067,6 +3072,7 @@ impl Inner {
         queue: &WriteQueue,
         bytes: impl Into<WireBytes>,
         command: Command,
+        credits: CreditReservation,
         timings: Vec<Arc<RequestTiming>>,
     ) -> (WriteJob, QueuedFrame) {
         let wire = bytes.into();
@@ -3085,6 +3091,7 @@ impl Inner {
         let job = WriteJob {
             unsent: UnsentBytes::new(&self.unsent_bytes, len),
             wire,
+            credits,
             command,
             queued_at,
             timings,
@@ -5349,7 +5356,9 @@ impl Connection {
 
         if !should_encrypt && self.compression_enabled() && msg_bytes.len() > Header::SIZE {
             if let Some(framed) = compress_frame(&msg_bytes) {
+                let original_len = msg_bytes.len();
                 let framed_len = framed.len();
+                drop(msg_bytes);
                 match self
                     .inner
                     .send_and_count(&queue, framed, command, reservation, timings)
@@ -5361,7 +5370,7 @@ impl Connection {
                         trace!(
                             "execute: cmd={:?}, msg_id={}, credit_charge={}, tree_id={:?}, signed={}, compressed {}->{} bytes",
                             command, msg_id.0, charge, tree_id, should_sign,
-                            msg_bytes.len(), framed_len
+                            original_len, framed_len
                         );
                         return self.await_response(guard, command).await;
                     }
@@ -5608,18 +5617,18 @@ impl Connection {
         if let Some(hook) = self.inner.before_queueing.lock().unwrap().take() {
             hook();
         }
-        let (job, frame) =
-            self.inner
-                .write_job(&request.queue, request.wire, command, request.timings);
+        let (job, frame) = self.inner.write_job(
+            &request.queue,
+            request.wire,
+            command,
+            reservation,
+            request.timings,
+        );
         // Lands behind every frame already handed over and ahead of every
         // one handed over after. The slot works even if the writer has gone
         // since it was reserved; nobody may read the frame then, and
         // `QueuedFrame::settle` reports `Disconnected`.
         slot.send(job);
-        // Spent from here on: the frame goes out, or the connection dies
-        // with the session that funded it. Refunding it now would let the
-        // next request spend a credit this one is about to use.
-        let _ = reservation.spend();
         trace!(
             "dispatch: cmd={:?}, msg_id={}, queued, {}",
             command,
@@ -8882,6 +8891,9 @@ fn compress_frame(message: &[u8]) -> Option<Vec<u8>> {
     frame[..CompressionTransformHeader::SIZE].copy_from_slice(&header.to_bytes());
     frame[CompressionTransformHeader::SIZE..start].copy_from_slice(prefix);
     frame.truncate(start + len);
+    // Release spare output capacity before queueing. The allocator may move
+    // the compressed bytes or retain some spare capacity.
+    frame.shrink_to(start + len);
     Some(frame)
 }
 
@@ -10610,6 +10622,19 @@ mod tests {
         // Decompress and verify roundtrip.
         let decompressed = decompress_response(&framed).expect("should decompress");
         assert_eq!(decompressed, message);
+    }
+
+    #[test]
+    fn a_compressed_frame_releases_spare_capacity() {
+        let message = vec![0; Header::SIZE + 8 * 1024 * 1024];
+        let frame = compress_frame(&message).expect("should compress");
+
+        assert!(
+            frame.capacity() < message.len() / 100,
+            "a {}-byte frame retained {} bytes of capacity",
+            frame.len(),
+            frame.capacity()
+        );
     }
 
     #[test]
@@ -13300,6 +13325,55 @@ mod send_path_liveness_tests {
         }
     }
 
+    struct RejectsSend(Arc<tokio::sync::Notify>);
+
+    #[async_trait::async_trait]
+    impl TransportSend for RejectsSend {
+        async fn send(&self, _: &[u8]) -> Result<()> {
+            self.0.notified().await;
+            Err(Error::invalid_data("frame rejected before writing"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_owned_write_returns_its_credits() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let conn = Connection::from_transport(
+            Box::new(RejectsSend(Arc::clone(&release))),
+            Box::new(MockTransport::new()),
+            "test-server",
+        );
+        conn.set_credits(2);
+        let len = 65537; // Two credits.
+        let file_id = FileId {
+            persistent: 1,
+            volatile: 1,
+        };
+        for await_response in [true, false] {
+            let mut payload = Some(WritePayload::new(len as usize));
+            let request = conn
+                .queue_owned_write(&mut payload, TreeId(1), file_id, 0, len)
+                .await
+                .unwrap()
+                .expect("enough room to queue the WRITE");
+            assert_eq!(conn.credits(), 0);
+
+            if await_response {
+                release.notify_one();
+                let result = request.response().await;
+                assert!(matches!(result, Err(Error::InvalidData { .. })));
+                assert_eq!(conn.credits(), 2);
+            } else {
+                drop(request);
+                assert_eq!(conn.credits(), 0, "the frame is still going out");
+                release.notify_one();
+                wait_for(|| (conn.credits() == 2).then_some(())).await;
+            }
+            assert!(!conn.inner.credits.anything_in_flight());
+            assert!(!conn.is_disconnected());
+        }
+    }
+
     /// A caller that goes away doesn't take its queued frame back: it still
     /// goes out, and the server still charges for it. Its credits used to be
     /// refunded all the same, so with every cancelled request the client
@@ -13972,9 +14046,13 @@ mod send_path_liveness_tests {
         let conn = connection_with_a_session(&Arc::new(MockTransport::new()));
         for round in 0..20_000u64 {
             let (queue, mut rx) = mpsc::channel(1);
-            let (job, frame) = conn
-                .inner
-                .write_job(&queue, vec![0; 10], Command::Echo, Vec::new());
+            let (job, frame) = conn.inner.write_job(
+                &queue,
+                vec![0; 10],
+                Command::Echo,
+                CreditReservation::exempt(),
+                Vec::new(),
+            );
             queue.try_send(job).expect("there is room");
             let settling = tokio::spawn(frame.settle());
             // Vary where in its wait the frame is when the answer comes.

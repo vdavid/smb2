@@ -490,8 +490,9 @@ impl CreditPool {
 /// Credits taken from the pool for one request that has not been sent yet.
 ///
 /// Dropping without [`spend`](Self::spend) refunds them — that is the path
-/// for a request that failed to sign, encrypt, or reach the transport, and for
-/// a caller whose future is dropped before the send. Only
+/// for a request that failed to sign, encrypt, or reach the transport. After
+/// queueing, the writer task owns the reservation and spends it before
+/// attempting the send. Only
 /// [`CreditPool::try_reserve`] and [`CreditPool::reserve`] make one, so it
 /// always holds the budget it debited, and refunds into that one even after a
 /// revival swapped in another (see [`Budget`]).
@@ -566,7 +567,7 @@ impl CreditReservation {
     }
 }
 
-/// Credits of a request handed to the writer task.
+/// Credits of a request the writer task has started sending.
 ///
 /// The opposite default of a [`CreditReservation`]: dropped, they stay spent,
 /// because a caller that goes away doesn't stop its frame from going out.

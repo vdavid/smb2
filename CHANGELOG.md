@@ -5,9 +5,9 @@ All notable changes to smb2 will be documented in this file.
 The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/), and we use
 [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
-## [0.46.1] - 2026-12-30
+## [Unreleased]
 
-Two security fixes, so please update: one against someone on the network between you and the server, one against a hostile server. New: you can wait longer for a server that has gone silent, and ask whether it's still there. The existing API is unchanged. The CLI gets both security fixes in 0.9.8.
+### Added
 
 - **Caller-filled upload chunks.** Use `FileWriter::prepare_chunk` to read directly into a WRITE buffer and `WriteChunk::commit` to queue it. Signing and encryption use the same payload allocation.
 
@@ -15,6 +15,10 @@ Two security fixes, so please update: one against someone on the network between
 
 - Request packing reserves transform headroom and the estimated message size together. LZ4 writes the compressed block directly into its wire frame.
 - Authenticated sessions reuse prepared signing and encryption keys across SMB messages.
+
+## [0.46.1] - 2026-12-30
+
+Two security fixes, so please update: one against someone on the network between you and the server, one against a hostile server. New: you can wait longer for a server that has gone silent, and ask whether it's still there. The existing API is unchanged. The CLI gets both security fixes in 0.9.8.
 
 ### Added
 
