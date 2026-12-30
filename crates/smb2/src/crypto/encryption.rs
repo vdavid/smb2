@@ -480,6 +480,56 @@ mod tests {
             .is_err());
     }
 
+    // ── Published frames ─────────────────────────────────────────────
+
+    /// The two encrypted WRITEs Microsoft published, client to server, from
+    /// "SMB 3.1.1 Encryption in Windows 10", appendix A (Open Specifications
+    /// blog, 2015-09-09): the only check here that doesn't compare our code
+    /// with itself.
+    #[test]
+    fn the_published_windows_frames_decrypt_and_encrypt_to_the_same_bytes() {
+        let hex = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        for (cipher, key, frame) in [
+            (
+                Cipher::Aes128Gcm,
+                "a2f5e80e5d59103034f32e52f698e5ec",
+                "fd534d42bd73d97d2bc9001bcafac0fdff5feebcc7d6822d269caf48904c664c0000000087000000\
+                 0000010025000000001000006ecdd2a7afc7b47763057a041b8fd4daffe990b70c9e09d36c084e02\
+                 d14ef247f8bde38acf6256f8b1d3b56f77fbdeb312fea5e92cbcc1ed8fb2ebbfaa75e49a4a394bb4\
+                 4576545567c24d4c014d47c9fbdfdafd2c4f9b72f8d256452620a299f48e29e53d6b61d1c13a19e9\
+                 1af013f00d17e3abc2fc3d36c8c1b6b93973253852dbd442e46ee8",
+            ),
+            (
+                Cipher::Aes128Ccm,
+                "dfaaa31aae40a2485d47ac4df09fda1d",
+                "fd534d42e89551d666dab8993488f5a97103116c9f6f1eaad7e9f24aacd38f000000000087000000\
+                 00000100210000000010000056a74778199a9d2b6e9c3a376fd88d27680694fed253a313beb07381\
+                 ae8689f973acdb8d716e4477803bce53a92e1b81fa3e965ad9af2c89c08ce66a344664453b8fc881\
+                 18edc9814cf58e92aa465e6efb09958a9fdad96fbd55b36a710c30d5e7c64ad7b9449f9f17edd024\
+                 fe8ba79154f340a82740d1d5180c69b0a2de6a4ba893bd55d3210e",
+            ),
+        ] {
+            let published = hex(frame);
+            let prepared = PreparedCipher::new(cipher, &hex(key)).unwrap();
+            let mut frame = published.clone();
+            prepared.decrypt_in_place(&mut frame).unwrap();
+            assert!(frame.ends_with(b"Smb3 encryption testing"), "{cipher:?}");
+
+            let nonce: [u8; 16] = published[20..36].try_into().unwrap();
+            let session_id = u64::from_le_bytes(published[44..52].try_into().unwrap());
+            frame[..HEADER_SIZE].fill(0);
+            prepared
+                .encrypt_in_place(&mut frame, &nonce, session_id)
+                .unwrap();
+            assert_eq!(frame, published, "{cipher:?}");
+        }
+    }
+
     // ── Nonce generator monotonically increases ──────────────────────
 
     #[test]
