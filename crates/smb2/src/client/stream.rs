@@ -9,6 +9,7 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::future::Future;
 use std::marker::PhantomData;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -1363,14 +1364,17 @@ pub struct FileWriter {
 
 /// A writable chunk for [`FileWriter`] with space reserved for the SMB headers.
 ///
-/// Fill its slice directly from the source, then commit the number of bytes
-/// filled. Dropping the chunk before committing discards it.
+/// [`FileWriter::prepare_chunk`] makes one. Fill its slice directly from the
+/// source, then [`commit`](Self::commit) the number of bytes filled. Dropping
+/// the chunk before committing discards it: nothing is sent, and the next
+/// chunk takes its place in the file.
+#[must_use = "a chunk dropped without `commit` is discarded"]
 pub struct WriteChunk<'a> {
     writer: &'a mut FileWriter,
     payload: WritePayload,
 }
 
-impl WriteChunk<'_> {
+impl<'a> WriteChunk<'a> {
     /// The zero-initialized payload area. It can be filled by an async read.
     pub fn buffer_mut(&mut self) -> &mut [u8] {
         self.payload.data_mut()
@@ -1380,20 +1384,33 @@ impl WriteChunk<'_> {
     ///
     /// Returns once the writer task has accepted the data into its queue.
     /// [`FileWriter::finish`] waits for the server to confirm and flush it.
-    /// If this future is dropped after it was polled, any data still awaiting
-    /// queue admission remains buffered on the writer.
-    pub async fn commit(mut self, len: usize) -> Result<()> {
-        if len > self.payload.remaining().len() {
-            return Err(Error::invalid_data(
-                "write length exceeds the prepared chunk",
-            ));
+    /// Each commit goes out as a WRITE of its own, so fill the chunk as far as
+    /// the source allows: many short ones cost a request each.
+    ///
+    /// The writer has the data from this call on, before the future is first
+    /// polled. Dropping the future loses nothing: the data goes out with the
+    /// next chunk or [`FileWriter::finish`]. ❌ Don't commit it again.
+    ///
+    /// A `len` past the end of the chunk is an error that sends nothing and
+    /// leaves the writer usable.
+    pub fn commit(self, len: usize) -> impl Future<Output = Result<()>> + Send + use<'a> {
+        let WriteChunk {
+            writer,
+            mut payload,
+        } = self;
+        let fits = len <= payload.remaining().len();
+        if fits && len > 0 {
+            payload.truncate(len);
+            writer.pending_owned = Some(payload);
         }
-        if len == 0 {
-            return Ok(());
+        async move {
+            if !fits {
+                return Err(Error::invalid_data(
+                    "write length exceeds the prepared chunk",
+                ));
+            }
+            writer.send_pending().await
         }
-        self.payload.truncate(len);
-        self.writer.pending_owned = Some(self.payload);
-        self.writer.send_pending().await
     }
 }
 

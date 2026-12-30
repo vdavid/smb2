@@ -670,6 +670,11 @@ struct WriteJob {
     /// Reserved until the writer attempts the send. Dropping a job before
     /// then gives the credits back to the budget that funded it.
     credits: CreditReservation,
+    /// The waiter (its `MessageId` and `serial`) to mark sent once the frame
+    /// is out, for a [`QueuedRequest`]: nobody may poll one for a long time,
+    /// and until it's marked, no keepalive and no stale-request warning
+    /// covers it. `None` where the caller waits for the write and marks it.
+    marks_sent: Option<(MessageId, u64)>,
     /// Counts `bytes` as unsent until the frame is out or discarded.
     unsent: UnsentBytes,
     /// For the log line and the [`Error::SendTimeout`]; the first sub-op's
@@ -929,7 +934,6 @@ impl QueuedRequest {
             }
             return (Err(e), None);
         }
-        conn.inner.mark_sent([&guard]);
         let response = conn.await_response_in_place(&mut guard, command).await;
         (response, guard.arrived_at())
     }
@@ -1168,6 +1172,9 @@ async fn write_frames(
             // diagnostic, so the tally keeps both: time in the queue means an
             // earlier frame is slow, time in the write means this socket is.
             strong.send_tally.record(len, queued_for, wrote_in);
+            if job.marks_sent.is_some() {
+                strong.mark_waiters_sent(job.marks_sent);
+            }
         }
         trace!(
             "send: cmd={:?}, msg_id={}, {} bytes, {:?} queued + {:?} writing",
@@ -3092,6 +3099,7 @@ impl Inner {
             unsent: UnsentBytes::new(&self.unsent_bytes, len),
             wire,
             credits,
+            marks_sent: None,
             command,
             queued_at,
             timings,
@@ -3235,14 +3243,20 @@ impl Inner {
     /// Also restarts the response deadline: the clock measures the server's
     /// silence, and the server has only now been asked.
     fn mark_sent<'a>(&self, guards: impl IntoIterator<Item = &'a WaiterGuard>) {
+        self.mark_waiters_sent(guards.into_iter().map(|g| (g.msg_id, g.serial)));
+    }
+
+    /// [`mark_sent`](Self::mark_sent) for whoever has no guard at hand: each
+    /// waiter by its `MessageId` and `serial`.
+    fn mark_waiters_sent(&self, sent: impl IntoIterator<Item = (MessageId, u64)>) {
         let now = rt::now();
         let heard = self.last_heard();
         let mut waiters = self.waiters.lock().unwrap();
-        for guard in guards {
+        for (msg_id, serial) in sent {
             // Not one from before a revival, whose `MessageId` may be a new
             // request's by now.
-            let ours = |w: &&mut Waiter| w.serial == guard.serial;
-            if let Some(w) = waiters.get_mut(&guard.msg_id).filter(ours) {
+            let ours = |w: &&mut Waiter| w.serial == serial;
+            if let Some(w) = waiters.get_mut(&msg_id).filter(ours) {
                 w.sent_at = Some(now);
                 w.last_activity = now;
                 if w.command == Command::Echo {
@@ -3317,8 +3331,8 @@ impl Inner {
     /// Reserve `charge` credits for a request that is about to be sent.
     ///
     /// The reservation is refunded on drop, so a request that fails to sign,
-    /// encrypt, or reach the transport gives its credits back; `spend` it
-    /// once the frame is queued.
+    /// encrypt, or reach the transport gives its credits back. The writer task
+    /// `spend`s it when it starts sending the frame.
     ///
     /// Waiting is bounded four ways, because an unbounded wait would trade
     /// the over-spend hang for a starvation hang:
@@ -4857,6 +4871,9 @@ impl Connection {
     }
 
     /// Install protection only after session setup authenticates the server.
+    /// It replaces all of an earlier session's: ❌ never keep a key when this
+    /// session brings none, or a guest setup after a signed one goes on
+    /// signing with a key the server no longer holds.
     /// Staged encryption can decrypt incoming frames immediately. A share
     /// that requires encryption can activate it for outgoing frames.
     pub(crate) fn install_session_crypto(
@@ -5617,13 +5634,14 @@ impl Connection {
         if let Some(hook) = self.inner.before_queueing.lock().unwrap().take() {
             hook();
         }
-        let (job, frame) = self.inner.write_job(
+        let (mut job, frame) = self.inner.write_job(
             &request.queue,
             request.wire,
             command,
             reservation,
             request.timings,
         );
+        job.marks_sent = Some((request.guard.msg_id, request.guard.serial));
         // Lands behind every frame already handed over and ahead of every
         // one handed over after. The slot works even if the writer has gone
         // since it was reserved; nobody may read the frame then, and
@@ -6296,7 +6314,9 @@ impl Connection {
         let mut msg_bytes =
             pack_message_with_headroom(&header, &body, encryption_headroom(should_encrypt));
 
-        // GMAC includes the CANCEL bit in the per-message nonce.
+        // `is_cancel = true`: the AES-GMAC nonce carries a bit for it (MS-SMB2
+        // § 3.1.4.1). A server refuses a CANCEL signed without it, silently,
+        // so the request stays outstanding and the client never learns.
         protection.protect(&mut msg_bytes, session_id, original_msg_id, true)?;
         self.inner
             .send_and_count(&queue, msg_bytes, Command::Cancel, credits, Vec::new())

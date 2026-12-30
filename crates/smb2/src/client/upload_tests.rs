@@ -516,6 +516,45 @@ async fn a_filled_chunk_splits_if_the_credit_ceiling_falls() {
     mock.assert_fully_consumed();
 }
 
+/// `sent_at` is what the keepalive and the stale-request warning go by, so a
+/// committed chunk has to get it from the writer task. Nobody polls its answer
+/// until the producer comes back with more data.
+#[tokio::test(start_paused = true)]
+async fn a_committed_chunk_counts_as_sent_while_its_producer_is_away() {
+    let mock = Arc::new(MockTransport::new());
+    let conn = setup_connection(&mock);
+    let mut writer = FileWriter::new(test_tree(), conn.clone(), test_file_id(), 64 * KIB);
+    let mut chunk = writer.prepare_chunk().await.unwrap();
+    chunk.buffer_mut()[..5].copy_from_slice(b"owned");
+    chunk.commit(5).await.unwrap();
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(sent_writes(&mock), [(0, 5)]);
+    let outstanding = conn.outstanding_requests();
+    assert_eq!(outstanding.len(), 1);
+    assert!(
+        outstanding[0].sent_age >= Some(Duration::from_secs(2)),
+        "on the wire for 3 s, reported as {:?}",
+        outstanding[0].sent_age
+    );
+}
+
+/// A `select!` can drop a future it never polled.
+#[tokio::test(start_paused = true)]
+async fn a_commit_dropped_before_its_first_poll_loses_nothing() {
+    let mock = Arc::new(MockTransport::new());
+    let conn = setup_connection(&mock);
+    let mut writer = FileWriter::new(test_tree(), conn, test_file_id(), 64 * KIB);
+    let mut chunk = writer.prepare_chunk().await.unwrap();
+    chunk.buffer_mut()[..5].copy_from_slice(b"owned");
+    drop(chunk.commit(5));
+
+    answer_writes(&mock, 1, 5);
+    answer_finish(&mock);
+    assert_eq!(writer.finish().await.unwrap(), 5);
+    assert_eq!(sent_writes(&mock), [(0, 5)]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn discarded_owned_chunks_send_nothing() {
     let mock = Arc::new(MockTransport::new());
