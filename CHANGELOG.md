@@ -5,20 +5,22 @@ All notable changes to smb2 will be documented in this file.
 The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/), and we use
 [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.46.2] - 2026-12-31
+
+Uploads can skip copying your data with the new `FileWriter::prepare_chunk`, and signing, encrypting, and compressing cost a little less CPU. The existing API is unchanged. The CLI gets the CPU savings in 0.9.9.
 
 ### Added
 
-- **`FileWriter::prepare_chunk` lends you the upload buffer, which saves copying your data into it.** Read from your source straight into `WriteChunk::buffer_mut`, then `commit` how much you filled. Keep using `write_chunk` when you already have the data. The new way is for a source that can read into a buffer you give it, when CPU time matters: about 10% less of it on a signed connection, nothing measurable on an encrypted one, and a few MB more memory at the peak. Fill the chunk before you commit it, since a short one goes out as a small WRITE. You can mix the two, and the `FileWriter` docs show both.
+- **`FileWriter::prepare_chunk` lends you the upload buffer, which saves copying your data into it** ([#97](https://github.com/vdavid/smb2/pull/97), thanks to [@IvanKuzavkov](https://github.com/IvanKuzavkov)). Read from your source straight into `WriteChunk::buffer_mut`, then `commit` how much you filled. Keep using `write_chunk` when you already have the data. The new way is for a source that can read into a buffer you give it, when CPU time matters: about 10% less of it on a signed connection, nothing measurable on an encrypted one, and a few MB more memory at the peak. Fill the chunk before you commit it, since a short one goes out as a small WRITE. You can mix the two, and the `FileWriter` docs show both.
 
 ### Changed
 
-- **Signing or encrypting a message costs 50–150 ns less.** The keys are prepared once per session instead of for every message. You'd notice on many small requests at most; a transfer runs as fast as before.
-- **Compressing an upload takes ~16% less CPU, and less memory.** LZ4 writes straight into the frame that goes out, and the uncompressed copy is freed before the frame waits for the network.
+- **Signing or encrypting a message costs 50–150 ns less** ([#97](https://github.com/vdavid/smb2/pull/97), thanks to [@IvanKuzavkov](https://github.com/IvanKuzavkov)). The keys are prepared once per session instead of for every message. You'd notice on many small requests at most; a transfer runs as fast as before.
+- **Compressing an upload takes ~16% less CPU, and less memory** ([#97](https://github.com/vdavid/smb2/pull/97), thanks to [@IvanKuzavkov](https://github.com/IvanKuzavkov)). LZ4 writes straight into the frame that goes out, and the uncompressed copy is freed before the frame waits for the network.
 
 ### Fixed
 
-- **A request the transport refused to send gives its credits back even if its caller is gone.** They used to stay spent, so the connection had a little less room for requests from then on.
+- **A request the transport refused to send gives its credits back even if its caller is gone** ([#97](https://github.com/vdavid/smb2/pull/97), thanks to [@IvanKuzavkov](https://github.com/IvanKuzavkov)). They used to stay spent, so the connection had a little less room for requests from then on.
 
 ## [0.46.1] - 2026-12-30
 
