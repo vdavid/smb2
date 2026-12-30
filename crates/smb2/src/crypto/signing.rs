@@ -368,7 +368,7 @@ impl PreparedSigningKey {
                 let tag = cipher
                     .encrypt_inout_detached((&nonce).into(), message, InOutBuf::from(&mut [][..]))
                     .map_err(|e| {
-                        Error::invalid_data(format!("AES-256-GMAC encryption error: {e}"))
+                        Error::invalid_data(format!("AES-128-GMAC encryption error: {e}"))
                     })?;
                 Ok(tag.into())
             }
