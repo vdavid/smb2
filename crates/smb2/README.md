@@ -409,7 +409,10 @@ For when you want to do one thing and get the result:
 - `client.open_file_download(&share, path)`: The same download, holding the client for the open only, so you can spawn it and keep using the client
 - `client.upload(&share, path, data)`: Streaming upload with progress
 - `client.write_file_streamed(&mut share, path, callback)`: Write from a streaming source (memory-efficient, pipelined)
-- `client.create_file_writer(&share, path)`: A writer you push chunks into at your own pace. `writer.flush_checkpoint()`
+- `client.create_file_writer(&share, path)`: A writer you push chunks into at your own pace with
+  `writer.write_chunk(data)`. If CPU time matters and your source can read into a buffer you give it,
+  `writer.prepare_chunk()` saves copying the data
+  ([which one to use](https://docs.rs/smb2/latest/smb2/client/stream/struct.FileWriter.html#write_chunk-or-prepare_chunk)). `writer.flush_checkpoint()`
   makes everything so far durable without closing it and returns a `WriteCheckpoint` to persist (with the `serde` feature it's
   `Serialize` + `Deserialize`)
 - `client.resume_file_writer(&share, path, &checkpoint)`: Carry on an interrupted upload after a crash or a reconnect.

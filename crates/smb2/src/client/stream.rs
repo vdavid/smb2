@@ -1299,6 +1299,75 @@ impl Drop for FileUpload<'_> {
 /// and get the total confirmed byte count, or [`abort`](FileWriter::abort) to
 /// give up on the file.
 ///
+/// # `write_chunk` or `prepare_chunk`
+///
+/// Use [`write_chunk`](FileWriter::write_chunk) by default. It takes any slice,
+/// so it fits whenever you already have the data:
+///
+/// ```no_run
+/// # use tokio::io::{AsyncRead, AsyncReadExt};
+/// # async fn example(
+/// #     mut source: impl AsyncRead + Unpin,
+/// #     mut writer: smb2::FileWriter,
+/// # ) -> Result<(), Box<dyn std::error::Error>> {
+/// let mut data = Vec::new();
+/// loop {
+///     data.clear();
+///     let mut part = (&mut source).take(writer.chunk_size().into());
+///     if part.read_to_end(&mut data).await? == 0 {
+///         break;
+///     }
+///     writer.write_chunk(&data).await?;
+/// }
+/// writer.finish().await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Use [`prepare_chunk`](FileWriter::prepare_chunk) and
+/// [`commit`](WriteChunk::commit) when CPU time matters and your source can
+/// read into a buffer you give it. The source then fills the outgoing message
+/// itself, which saves the copies `write_chunk` makes:
+///
+/// ```no_run
+/// # use tokio::io::{AsyncRead, AsyncReadExt};
+/// # async fn example(
+/// #     mut source: impl AsyncRead + Unpin,
+/// #     mut writer: smb2::FileWriter,
+/// # ) -> Result<(), Box<dyn std::error::Error>> {
+/// loop {
+///     let mut chunk = writer.prepare_chunk().await?;
+///     let buffer = chunk.buffer_mut();
+///     let mut filled = 0;
+///     while filled < buffer.len() {
+///         match source.read(&mut buffer[filled..]).await? {
+///             0 => break,
+///             n => filled += n,
+///         }
+///     }
+///     if filled == 0 {
+///         break;
+///     }
+///     chunk.commit(filled).await?;
+/// }
+/// writer.finish().await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// What to expect, from uploading 1 GB in 512 KiB chunks to a local Samba:
+///
+/// - On a signed connection, 0.02 to 0.09 s less CPU time (about 10%).
+/// - On an encrypted connection, no measurable gain.
+/// - A few MB more memory at the peak: 7 to 11 MB instead of about 5.
+///
+/// Both loops fill the chunk before sending it, because either way a short
+/// one goes out as a small WRITE, and each WRITE is a request of its own.
+/// A single `read` often returns less than you asked for.
+///
+/// You can mix the two on one writer. The data lands in the file in the order
+/// of the calls.
+///
 /// # Dropping it
 ///
 /// A writer dropped without `finish` or `abort` (or whose `finish` failed
@@ -1368,6 +1437,10 @@ pub struct FileWriter {
 /// source, then [`commit`](Self::commit) the number of bytes filled. Dropping
 /// the chunk before committing discards it: nothing is sent, and the next
 /// chunk takes its place in the file.
+///
+/// If you already have the data in a slice, [`FileWriter::write_chunk`] is the
+/// one to use: see
+/// [which one to use](FileWriter#write_chunk-or-prepare_chunk).
 #[must_use = "a chunk dropped without `commit` is discarded"]
 pub struct WriteChunk<'a> {
     writer: &'a mut FileWriter,
@@ -1781,6 +1854,10 @@ impl FileWriter {
     /// time, with the same bytes at the same offset.
     ///
     /// Empty chunks are no-ops.
+    ///
+    /// This is the default way to upload. For a source that can read into a
+    /// buffer you give it, [`prepare_chunk`](Self::prepare_chunk) saves CPU
+    /// time: see [which one to use](FileWriter#write_chunk-or-prepare_chunk).
     pub async fn write_chunk(&mut self, data: &[u8]) -> Result<()> {
         if data.is_empty() {
             return Ok(());
@@ -1800,6 +1877,10 @@ impl FileWriter {
     /// limit falls before admission, the writer can split the filled data
     /// into smaller requests. Compression, when used, creates a wire buffer
     /// for the compressed representation.
+    ///
+    /// Use it when CPU time matters and your source can read into a buffer you
+    /// give it. Otherwise use [`write_chunk`](Self::write_chunk): see
+    /// [which one to use](FileWriter#write_chunk-or-prepare_chunk).
     pub async fn prepare_chunk(&mut self) -> Result<WriteChunk<'_>> {
         if self.done {
             return Err(Error::invalid_data("file writer is closed"));

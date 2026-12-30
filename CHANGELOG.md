@@ -9,7 +9,7 @@ The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- **`FileWriter::prepare_chunk` lends you the upload buffer, which saves copying your data into it.** Read from your source straight into `WriteChunk::buffer_mut`, then `commit` how much you filled. It's signed or encrypted where it sits; only compression still makes a second buffer. `write_chunk` works as before, and you can mix the two.
+- **`FileWriter::prepare_chunk` lends you the upload buffer, which saves copying your data into it.** Read from your source straight into `WriteChunk::buffer_mut`, then `commit` how much you filled. Keep using `write_chunk` when you already have the data. The new way is for a source that can read into a buffer you give it, when CPU time matters: about 10% less of it on a signed connection, nothing measurable on an encrypted one, and a few MB more memory at the peak. Fill the chunk before you commit it, since a short one goes out as a small WRITE. You can mix the two, and the `FileWriter` docs show both.
 
 ### Changed
 
